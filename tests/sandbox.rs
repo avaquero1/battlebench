@@ -323,3 +323,46 @@ fn floats_round_half_away_from_zero() {
         assert_eq!(pos_of(f), Some(v));
     }
 }
+
+#[test]
+fn odd_scripts_never_break_the_engine() {
+    // each line is a tick body; none may crash or hang the engine, and each gets an outcome
+    let bodies = [
+        "return { get drive() { throw new Error('getter') } }",
+        "return { get drive() { for (;;) {} } }",
+        "return new Proxy({}, { get() { return 1 }, ownKeys() { throw 1 } })",
+        "return new Proxy({}, { get(t, k) { return k === 'marks' ? [1, 2] : 0.5 } })",
+        "return { drive: 10n, body: Symbol('x'), turret: {}, fire: 'yes', marks: { length: 1e9 } }",
+        "const a = []; a.length = 2 ** 32 - 1; return { marks: a }",
+        "return { marks: [{ x: 1, y: 1, text: { toString() { throw new Error('t') } } }] }",
+        "return { marks: [{ x: 1, y: 1, text: '\\u{1F600}'.repeat(500) + '\\ud800' }] }",
+        "throw { toString() { for (;;) {} } }",
+        "throw Symbol('s')",
+        "throw null",
+        "console.log('x'.repeat(100000)); return {}",
+        "for (let i = 0; i < 2000; i++) console.log(i); return {}",
+        "Promise.reject(new Error('later')); return {}",
+        "(async () => { for (;;) await 0 })(); return {}",
+        "Object.defineProperty(globalThis, 'tick', { get() { throw 1 } }); return {}",
+        "globalThis.tick = 5; return {}",
+        "JSON.parse = null; Object.prototype.drive = 1; return {}",
+        "return Object.create(null)",
+        "return [1, 2, 3]",
+        "return function () {}",
+        "eval('for(;;){}')",
+        "new Function('return 1')(); return { drive: -Infinity, body: 1e308, turret: -1e-320 }",
+    ];
+    for (i, b) in bodies.iter().enumerate() {
+        let src = format!("function tick(v) {{ {b} }}");
+        let mut s = script(&src);
+        s.setup(&game(1));
+        for t in 0..3 {
+            let r = s.tick(&view(t));
+            if std::env::var("SHOW").is_ok() && t == 0 {
+                eprintln!("{i:2} {:?} ops {} err {:?} warn {:?} orders {:?} log {} lines", r.outcome, r.ops, r.error.as_deref().map(|e| e.lines().next().unwrap_or("").chars().take(70).collect::<String>()), r.warnings, (r.orders.drive, r.orders.body, r.orders.turret, r.orders.marks.len()), r.log.len());
+            }
+            assert!(r.ops > 0 || r.outcome == Outcome::Ok || r.outcome == Outcome::Dead, "case {i} tick {t}: {r:?}");
+            assert!(r.log.iter().map(|l| l.len() + 1).sum::<usize>() <= 64 * 1024, "case {i}: log over the cap");
+        }
+    }
+}

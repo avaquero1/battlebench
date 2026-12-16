@@ -2,6 +2,7 @@
 name = "battlebench"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.98" # wasmtime 51 needs it; built and tested with rustc 1.99.0
 description = "Battle Bench (bb1): tank duels between scripts. Headless engine, map generator and record writer."
 publish = false
 

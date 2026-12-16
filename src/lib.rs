@@ -2,6 +2,7 @@
 
 pub mod api;
 pub mod bots;
+pub mod calibrate;
 pub mod engine;
 pub mod fmt;
 pub mod geom;

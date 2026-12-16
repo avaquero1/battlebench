@@ -472,6 +472,12 @@ __attribute__((export_name("bb_call"))) int32_t bb_call(int32_t which, int64_t f
         int k = JS_ExecutePendingJob(rt, &c1);
         if (k == 0)
             break;
+        if (bb_fuel() < soft_floor) { /* many tiny jobs poll the interrupt handler too rarely */
+            interrupted = 1;
+            JS_FreeValue(ctx, r);
+            puts_("{\"st\":\"soft\",\"err\":\"out of ops\"}");
+            return finish();
+        }
         if (k < 0) {
             JS_FreeValue(ctx, r);
             put_status_error();

@@ -52,7 +52,7 @@ strip=-Wl,--strip-all
 # memory.copy would cost 1 op whatever its size). Wasmtime is set to refuse bulk-memory code (src/sandbox.rs).
 # -ffile-prefix-map keeps local paths out of the binary, so the bytes don't depend on where it was built.
 "$sdk/bin/clang" --target=wasm32-wasip1 --sysroot="$sysroot" -mcpu=mvp -mmutable-globals \
-  -O2 -std=gnu11 -D_GNU_SOURCE -D_WASI_EMULATED_PROCESS_CLOCKS -D_WASI_EMULATED_SIGNAL \
+  -O2 -std=gnu11 -DNDEBUG -D_GNU_SOURCE -D_WASI_EMULATED_PROCESS_CLOCKS -D_WASI_EMULATED_SIGNAL \
   -ffile-prefix-map="$tc"=. -ffile-prefix-map="$here"=. \
   -Wno-implicit-const-int-float-conversion -Wno-unused-parameter \
   -I"$qjs" \

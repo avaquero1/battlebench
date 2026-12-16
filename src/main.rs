@@ -31,6 +31,8 @@ battlebench (bb1): the engine core and the script sandbox
   battlebench map --seed N [--json]      A map from a seed, its checks and its picture (also: battlebench arena map).
   battlebench maps [--from N] [--count C] Generates and checks C maps; prints draws, cover and openness.
   battlebench bots                       The Rust test bots.
+  battlebench calibrate [--tick-ops N] [--maps M]
+                                         What the ops budget buys (a full-arena path search) and how fast battles run.
 
 Seeds are whole numbers (decimal or 0x hex).";
 
@@ -149,6 +151,12 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
             if failed > 0 {
                 return Err("some maps failed".into());
             }
+            Ok(())
+        }
+        "calibrate" => {
+            let tick_ops = arg(rest, "--tick-ops").map(|s| num(&s)).transpose()?.unwrap_or(sandbox::Limits::BB1.tick_ops);
+            let maps = arg(rest, "--maps").map(|s| num(&s)).transpose()?.unwrap_or(5);
+            say!("{}", battlebench::calibrate::run(tick_ops, maps));
             Ok(())
         }
         "bots" => {
