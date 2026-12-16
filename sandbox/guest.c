@@ -20,7 +20,6 @@
 #define TEXT_MAX_BYTES 256
 #define ERR_MAX_BYTES 2048
 #define MEM_LIMIT (64 * 1024 * 1024)
-#define STACK_LIMIT (1024 * 1024)
 
 __attribute__((import_module("bb"), import_name("fuel"))) int64_t bb_fuel(void);
 __attribute__((import_module("bb"), import_name("log"))) void bb_log(const char *p, int32_t len);
@@ -354,13 +353,13 @@ static int on_interrupt(JSContext *c, void *opaque) {
 
 /* ---- exports ---- */
 
-/* A new VM. `seed` is game.seed (53 bits); it seeds Math.random. */
-__attribute__((export_name("bb_init"))) int32_t bb_init(int64_t seed) {
+/* A new VM. `seed` is game.seed (53 bits); it seeds Math.random. `stack_limit`: bytes of C stack QuickJS may use. */
+__attribute__((export_name("bb_init"))) int32_t bb_init(int64_t seed, int32_t stack_limit) {
     rt = JS_NewRuntime();
     if (!rt)
         return -1;
     JS_SetMemoryLimit(rt, MEM_LIMIT);
-    JS_SetMaxStackSize(rt, STACK_LIMIT);
+    JS_SetMaxStackSize(rt, (size_t)stack_limit);
     JS_SetInterruptHandler(rt, on_interrupt, NULL);
     ctx = JS_NewContext(rt);
     if (!ctx)

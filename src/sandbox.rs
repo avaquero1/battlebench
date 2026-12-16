@@ -11,7 +11,7 @@
 //! - The API's numbers are floats; the engine's are integers. Positions and drive are x1000 and headings x10, rounded
 //!   half away from zero. Bad orders are dropped with a warning (`Reply.warnings`); the rest of the orders apply.
 
-use std::sync::OnceLock;
+use std::sync::{mpsc, OnceLock};
 
 use wasmtime::{Caller, Config, Engine, Extern, Instance, Linker, Memory, Module, OptLevel, ResourceLimiter, Store, TypedFunc, Val};
 
@@ -29,6 +29,7 @@ pub struct Limits {
     pub hard_num: u64,  // the hard stop is at budget x hard_num / hard_den
     pub hard_den: u64,
     pub memory: u64,    // the Wasm linear memory cap; QuickJS's own heap limit (64 MiB) is in guest.c
+    pub js_stack: u32,  // bytes of the guest's C stack QuickJS may use before a RangeError
     pub restarts: u32,  // this many restarts in a round make a dead script
     pub source_bytes: usize,
 }
@@ -40,6 +41,7 @@ impl Limits {
         hard_num: 3,
         hard_den: 2,
         memory: 80 << 20,
+        js_stack: 1 << 20,
         restarts: 100,
         source_bytes: 256 << 10,
     };
@@ -56,6 +58,8 @@ const FULL_ERRORS_KEPT: u32 = 50;
 const MARK_TEXT_CHARS: usize = 40;
 const BUF_SIZE: usize = 1024 * 1024;
 const OUT_SIZE: usize = 64 * 1024;
+const WASM_STACK: usize = 8 << 20;
+const THREAD_STACK: usize = 16 << 20;
 
 /// The one Wasmtime engine and the compiled guest, made once per process.
 pub fn engine_and_module() -> &'static (Engine, Module) {
@@ -71,7 +75,11 @@ pub fn engine_and_module() -> &'static (Engine, Module) {
         c.wasm_relaxed_simd(false);
         c.wasm_bulk_memory(false);
         c.wasm_multi_memory(false);
-        c.max_wasm_stack(2 << 20);
+        // The guest's native stack. QuickJS's own limit (1 MiB of its C stack in linear memory, a RangeError) comes first:
+        // a JS call takes about 350 bytes there and about 700 here, so 8 MiB leaves a wide margin. The calls run on
+        // the script's own thread, whose stack is larger still, so a deep recursion can never reach the host's stack.
+        c.max_wasm_stack(WASM_STACK);
+        c.async_stack_size(WASM_STACK);
         let engine = Engine::new(&c).expect("wasmtime config");
         let module = Module::new(&engine, WASM).expect("sandbox/quickjs.wasm compiles");
         (engine, module)
@@ -196,7 +204,7 @@ fn linker(engine: &Engine, module: &Module) -> Linker<Host> {
 }
 
 impl Vm {
-    fn new(mem_cap: u64, seed53: u64, log_bytes: usize) -> Result<Vm, String> {
+    fn new(mem_cap: u64, stack: u32, seed53: u64, log_bytes: usize) -> Result<Vm, String> {
         let (engine, module) = engine_and_module();
         let mut store = Store::new(engine, Host { clock_ms: 0, log: vec![], log_bytes, log_dropped: 0, mem_cap });
         store.limiter(|h| h as &mut dyn ResourceLimiter);
@@ -209,8 +217,8 @@ impl Vm {
         }
         let buf = f0(&mut store, "bb_buf")?.call(&mut store, ()).map_err(|e| e.to_string())? as u32 as usize;
         let out = f0(&mut store, "bb_out")?.call(&mut store, ()).map_err(|e| e.to_string())? as u32 as usize;
-        let init = inst.get_typed_func::<i64, i32>(&mut store, "bb_init").map_err(|e| e.to_string())?;
-        let r = init.call(&mut store, seed53 as i64).map_err(|e| format!("the VM didn't start: {e}"))?;
+        let init = inst.get_typed_func::<(i64, i32), i32>(&mut store, "bb_init").map_err(|e| e.to_string())?;
+        let r = init.call(&mut store, (seed53 as i64, stack as i32)).map_err(|e| format!("the VM didn't start: {e}"))?;
         if r != 0 {
             return Err(format!("the VM didn't start (bb_init {r})"));
         }
@@ -412,9 +420,69 @@ fn orders_of(a: &serde_json::Value, warnings: &mut Vec<String>) -> Orders {
     o
 }
 
-/// A tank driven by a JavaScript file.
+/// A tank driven by a JavaScript file. Its VM lives on its own thread (see the stack note in `engine_and_module`).
 pub struct Script {
     name: String,
+    jobs: mpsc::Sender<Job>,
+    replies: mpsc::Receiver<Reply>,
+}
+
+enum Job {
+    Setup(Box<Game>),
+    Tick(Box<View>),
+}
+
+impl Script {
+    /// `name` goes into the record (the battle command uses `js:` and the script's hash).
+    pub fn new(name: &str, source: &[u8], limits: Limits) -> Script {
+        let (jobs, job_rx) = mpsc::channel::<Job>();
+        let (reply_tx, replies) = mpsc::channel::<Reply>();
+        let mut core = Core::new(source, limits);
+        std::thread::Builder::new()
+            .name(format!("script {name}"))
+            .stack_size(THREAD_STACK)
+            .spawn(move || {
+                for job in job_rx {
+                    let r = match job {
+                        Job::Setup(g) => core.setup(&g),
+                        Job::Tick(v) => core.tick(&v),
+                    };
+                    if reply_tx.send(r).is_err() {
+                        break;
+                    }
+                }
+            })
+            .expect("a thread for the script");
+        Script { name: name.to_string(), jobs, replies }
+    }
+
+    /// `js:` and the first 12 hex digits of the script's SHA-256.
+    pub fn hash_name(source: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        let h: String = Sha256::digest(source).iter().take(6).map(|b| format!("{b:02x}")).collect();
+        format!("js:{h}")
+    }
+
+    fn ask(&self, job: Job) -> Reply {
+        self.jobs.send(job).expect("the script's thread is gone");
+        self.replies.recv().expect("the script's thread is gone")
+    }
+}
+
+impl Controller for Script {
+    fn name(&self) -> String {
+        self.name.clone()
+    }
+    fn setup(&mut self, game: &Game) -> Reply {
+        self.ask(Job::Setup(Box::new(game.clone())))
+    }
+    fn tick(&mut self, view: &View) -> Reply {
+        self.ask(Job::Tick(Box::new(view.clone())))
+    }
+}
+
+/// The script and its VM, on the script's thread.
+struct Core {
     source: Vec<u8>,
     limits: Limits,
     game: Option<(String, u64)>, // the game as JSON, and the Math.random seed
@@ -426,11 +494,9 @@ pub struct Script {
     errors: u32,
 }
 
-impl Script {
-    /// `name` goes into the record (the battle command uses `js:` and the script's hash).
-    pub fn new(name: &str, source: &[u8], limits: Limits) -> Script {
-        Script {
-            name: name.to_string(),
+impl Core {
+    fn new(source: &[u8], limits: Limits) -> Core {
+        Core {
             source: source.to_vec(),
             limits,
             game: None,
@@ -441,20 +507,6 @@ impl Script {
             warnings: 0,
             errors: 0,
         }
-    }
-
-    /// `js:` and the first 12 hex digits of the script's SHA-256.
-    pub fn hash_name(source: &[u8]) -> String {
-        use sha2::{Digest, Sha256};
-        let h: String = Sha256::digest(source).iter().take(6).map(|b| format!("{b:02x}")).collect();
-        format!("js:{h}")
-    }
-
-    pub fn restarts(&self) -> u32 {
-        self.restarts
-    }
-    pub fn dead(&self) -> bool {
-        self.dead
     }
 
     fn reply(&mut self, outcome: Outcome, ops: u64, error: Option<String>, mut warnings: Vec<String>, orders: Orders) -> Reply {
@@ -503,7 +555,7 @@ impl Script {
     /// A new VM: the top level and `setup`, under the setup budget. Ok(ops) or the reply of a failure.
     fn start(&mut self) -> Result<(u64, Option<(Outcome, String)>), Reply> {
         let (game, seed) = self.game.clone().expect("setup first");
-        let vm = Vm::new(self.limits.memory, seed, self.log_bytes);
+        let vm = Vm::new(self.limits.memory, self.limits.js_stack, seed, self.log_bytes);
         let mut vm = match vm {
             Ok(v) => v,
             Err(e) => return Err(self.broke(e, 0)),
@@ -654,11 +706,7 @@ pub fn view_json(v: &View) -> String {
     s
 }
 
-impl Controller for Script {
-    fn name(&self) -> String {
-        self.name.clone()
-    }
-
+impl Core {
     fn setup(&mut self, game: &Game) -> Reply {
         self.game = Some((game_json(game), seed53(game.seed)));
         match self.start() {
