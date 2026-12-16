@@ -6,6 +6,7 @@ use crate::engine::Battle;
 use crate::load;
 use crate::map::generate;
 use crate::record::{files, Pov};
+use crate::sandbox::{Limits, Script};
 
 /// Each file of the record with whether the new run wrote the same bytes.
 pub fn replay(dir: &Path) -> Result<Vec<(String, bool)>, String> {
@@ -25,8 +26,19 @@ pub fn replay(dir: &Path) -> Result<Vec<(String, bool)>, String> {
             return Err(format!("map.json differs from the map its seed {ms} makes"));
         }
     }
-    let mk = |n: &str| crate::bots::by_name(n).ok_or(format!("unknown bot {n:?}"));
-    let rec = Battle::new(&rules, &map, [mk(&west)?, mk(&east)?], seed, round, score).run();
+    let mk = |n: &str, side: &str| -> Result<Box<dyn crate::api::Controller>, String> {
+        if n.starts_with("js:") {
+            // a script: the copy beside the record, checked against the hash in its name
+            let p = dir.join("scripts").join(format!("{side}.js"));
+            let src = std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+            if Script::hash_name(&src) != n {
+                return Err(format!("{} is not the script {n} that played", p.display()));
+            }
+            return Ok(Box::new(Script::new(n, &src, Limits::BB1)));
+        }
+        crate::bots::by_name(n).ok_or(format!("unknown bot {n:?}"))
+    };
+    let rec = Battle::new(&rules, &map, [mk(&west, "west")?, mk(&east, "east")?], seed, round, score).run();
     let mut out = vec![];
     for (name, body) in files(&rec, Pov::Neutral) {
         let old = std::fs::read(dir.join(&name)).unwrap_or_default();

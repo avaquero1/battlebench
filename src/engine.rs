@@ -243,10 +243,12 @@ impl Battle {
                 self.rec.logs.push((tick, slot, line.clone()));
             }
         }
+        self.rec.log_dropped[slot] += r.log_dropped;
         for w in &r.warnings {
             self.rec.events.push(Event { tick, ev: Ev::Warning { tank: slot, message: w.clone() } });
         }
-        if r.outcome != Outcome::Ok {
+        // a dead script's later ticks are not errors of their own (its death was recorded once)
+        if r.outcome != Outcome::Ok && !(r.outcome == Outcome::Dead && r.error.is_none()) {
             let message = r.error.clone().unwrap_or_default();
             self.rec.events.push(Event { tick, ev: Ev::Error { tank: slot, outcome: r.outcome, message } });
         }

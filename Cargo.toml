@@ -8,6 +8,8 @@ publish = false
 [dependencies]
 serde_json = "1"
 sha2 = "0.10"
+# The script sandbox (step 2). Pinned exactly; see sandbox.md. Cranelift only: no cache, no component model, no WASI crate.
+wasmtime = { version = "=51.0.1", default-features = false, features = ["cranelift", "runtime", "std"] }
 
 [profile.release]
 debug = false

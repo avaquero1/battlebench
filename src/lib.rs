@@ -11,6 +11,7 @@ pub mod record;
 pub mod replay;
 pub mod rng;
 pub mod rules;
+pub mod sandbox;
 pub mod show;
 mod sin_table;
 pub mod trig;

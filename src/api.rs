@@ -94,6 +94,7 @@ pub enum Outcome {
     Error,
     OutOfOps,
     Restart,
+    Dead, // 100 restarts this round: no more orders (design 2.6)
 }
 
 impl Outcome {
@@ -103,6 +104,7 @@ impl Outcome {
             Outcome::Error => "error",
             Outcome::OutOfOps => "out-of-ops",
             Outcome::Restart => "restart",
+            Outcome::Dead => "dead",
         }
     }
 }
@@ -116,11 +118,12 @@ pub struct Reply {
     pub error: Option<String>,
     pub warnings: Vec<String>, // bad orders that were ignored
     pub log: Vec<String>,      // console.log lines
+    pub log_dropped: u32,      // lines the controller already dropped (the sandbox keeps 64 KiB a round)
 }
 
 impl Reply {
     pub fn ok(orders: Orders) -> Reply {
-        Reply { orders, ops: 0, outcome: Outcome::Ok, error: None, warnings: vec![], log: vec![] }
+        Reply { orders, ops: 0, outcome: Outcome::Ok, error: None, warnings: vec![], log: vec![], log_dropped: 0 }
     }
 }
 

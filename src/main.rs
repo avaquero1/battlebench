@@ -13,16 +13,16 @@ macro_rules! sayln {
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use battlebench::engine::play;
+use battlebench::engine::Battle;
 use battlebench::map::{check, generate};
 use battlebench::record::{self, Pov};
 use battlebench::rules::Rules;
-use battlebench::{bots, replay, show};
+use battlebench::{bots, replay, sandbox, show};
 
 const USAGE: &str = "\
-battlebench (bb1), step 1: the engine core
+battlebench (bb1): the engine core and the script sandbox
 
-  battlebench battle --west BOT --east BOT [--seed N] [--map-seed N] [--round K] [--out DIR] [--sides]
+  battlebench battle --west BOT|FILE.js --east BOT|FILE.js [--seed N] [--map-seed N] [--round K] [--out DIR] [--sides]
       Plays one battle and writes its record to DIR (default out/battle-<seed>). --sides also writes each side's own
       view to DIR/west and DIR/east. The map comes from --map-seed (default: the battle's seed).
   battlebench replay DIR                 Plays a record again and checks every file is byte-identical.
@@ -66,8 +66,20 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
             let round = arg(rest, "--round").map(|s| num(&s)).transpose()?.unwrap_or(1) as u32;
             let out = PathBuf::from(arg(rest, "--out").unwrap_or(format!("out/battle-{seed}")));
             let map = generate(&rules, map_seed);
-            let rec = play(&rules, &map, [&west, &east], seed, round)?;
+            let (w, wsrc) = sandbox::controller(&west)?;
+            let (e, esrc) = sandbox::controller(&east)?;
+            let t0 = std::time::Instant::now();
+            let rec = Battle::new(&rules, &map, [w, e], seed, round, [0, 0]).run();
+            let secs = t0.elapsed().as_secs_f64();
             record::write(&out, &rec, Pov::Neutral).map_err(|e| e.to_string())?;
+            // the scripts that played go beside the neutral record, so `replay` can play it again
+            for (slot, src) in [wsrc, esrc].into_iter().enumerate() {
+                if let Some(src) = src {
+                    let d = out.join("scripts");
+                    std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
+                    std::fs::write(d.join(format!("{}.js", battlebench::engine::SIDES[slot])), src).map_err(|e| e.to_string())?;
+                }
+            }
             if rest.iter().any(|a| a == "--sides") {
                 for slot in 0..2 {
                     let d = out.join(battlebench::engine::SIDES[slot]);
@@ -76,7 +88,7 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
             }
             say!("{}", record::summary_md(&rec, Pov::Neutral));
             let replay = std::fs::read(out.join("replay.json")).map_err(|e| e.to_string())?;
-            sayln!("Record: {}  (replay.json sha256 {})", out.display(), sha(&replay));
+            sayln!("Record: {}  (replay.json sha256 {})  played in {secs:.2} s", out.display(), sha(&replay));
             Ok(())
         }
         "replay" => {
