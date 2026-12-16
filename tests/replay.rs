@@ -81,7 +81,8 @@ fn show_draws_a_record() {
     let dir = tmp("show");
     write(&dir, &rec, Pov::Neutral).unwrap();
     write(&dir.join("east"), &rec, Pov::Side(1)).unwrap();
-    let s = battlebench::show::show_record(&dir, 100, 1000.min(rec.ticks.len() as u32 - 1), 450).unwrap();
+    assert!(rec.ticks.len() > 200);
+    let s = battlebench::show::show_record(&dir, 100, 200, 50).unwrap();
     assert!(s.starts_with("tick 100 (0:05.0)  west W @ ("), "{s}");
     assert_eq!(s.lines().filter(|l| l.starts_with(" 0 ") || l.starts_with("23 ")).count(), 2 * 3);
     let e = battlebench::show::show_record(&dir.join("east"), 100, 100, 1).unwrap();
