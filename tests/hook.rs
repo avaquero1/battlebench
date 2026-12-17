@@ -85,7 +85,7 @@ fn the_hook_holds_the_start_and_pauses_and_resumes_a_metered_side() {
     assert_eq!(std::fs::read_to_string(out.join("sides/A/phases/build/prompt-2.txt")).unwrap(), resume);
     // the side's TASK.md is its first message's, filled with this deal's numbers
     let task = std::fs::read_to_string(out.join("sides/A/work/TASK.md")).unwrap();
-    assert!(!task.contains('{') && task.contains("All one rounds are played") && task.contains("a limit of 0.3 minutes and $1."), "{task}");
+    assert!(!task.contains('{') && task.contains("The match has one rounds, and all of them are played") && task.contains("a limit of 0.3 minutes and $1."), "{task}");
     assert!(std::fs::read_to_string(out.join("sides/A/phases/build/prompt-1.txt")).unwrap().ends_with(&task));
     // and its TOOLS.md lists the house bots of this copy of the code
     let tools = std::fs::read_to_string(repo().join("pack/TOOLS.md")).unwrap();

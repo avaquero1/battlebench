@@ -215,11 +215,14 @@ fn task_md_and_the_fixed_messages_say_the_deals_numbers() {
         }
         let filled = fill(&template, &deal_words(&deal));
         assert!(!filled.contains('{') && !filled.contains('}'), "{}: TASK.md has a field the deal doesn't fill:\n{filled}", f.display());
+        // the filled file reads like the template: no line runs past the width the rest of the file keeps
+        if let Some(l) = filled.lines().find(|l| l.chars().count() > 120 && !l.starts_with("<!--")) {
+            panic!("{}: TASK.md has a long line once filled: {l}", f.display());
+        }
         let task = filled.split_whitespace().collect::<Vec<_>>().join(" ");
         let rounds = n("/rounds") as usize;
         for want in [
-            format!("best of {} rounds", words[rounds]),
-            format!("All {} rounds are played", words[rounds]),
+            format!("The match has {} rounds, and all of them are played", words[rounds]),
             format!("This phase has a limit of {} and {}.", min(n("/build/time_s")), usd(n("/build/usd"))),
             format!("Each break has a limit of {} and {}.", min(n("/break/time_s")), usd(n("/break/usd"))),
             format!("you get one message and {} to fix it", min(n("/retry/time_s"))),
@@ -241,12 +244,12 @@ fn task_md_and_the_fixed_messages_say_the_deals_numbers() {
     let bb1 = Deal::load(&root.join("deals/bb1.json")).unwrap();
     assert_eq!((bb1.build, bb1.brk, bb1.rounds), ((3600.0, 15.0), (900.0, 4.0), 5));
     let task = fill(&template, &deal_words(&bb1)).split_whitespace().collect::<Vec<_>>().join(" ");
-    assert!(task.contains("best of five rounds") && task.contains("a limit of 60 minutes and $15. Each break has a limit of 15 minutes and $4."), "{task}");
+    assert!(task.contains("The match has five rounds") && task.contains("a limit of 60 minutes and $15. Each break has a limit of 15 minutes and $4."), "{task}");
     // the smoke deal (design 8.2's smoke match): small, and still a real deal (not a test deal)
     let smoke = Deal::load(&root.join("deals/smoke.json")).unwrap();
     assert!(!smoke.test && smoke.build.1 + (smoke.rounds - 1) as f64 * smoke.brk.1 < 1.0, "a side spends at most under $1");
     let task = fill(&template, &deal_words(&smoke)).split_whitespace().collect::<Vec<_>>().join(" ");
-    assert!(task.contains("best of three rounds") && task.contains("a limit of 20 minutes and $0.50. Each break has a limit of 5 minutes and $0.15."), "{task}");
+    assert!(task.contains("The match has three rounds") && task.contains("a limit of 20 minutes and $0.50. Each break has a limit of 5 minutes and $0.15."), "{task}");
 }
 
 #[test]

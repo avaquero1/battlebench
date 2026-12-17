@@ -199,9 +199,11 @@ fn round_rule(battles: u32) -> String {
         return "A round is one battle.".into();
     }
     let n = WORD_NUMBERS.get(battles as usize).copied().unwrap_or("several");
+    // short sentences, one idea a line, wrapped under the list item the way the rest of TASK.md is
     format!(
-        "A round is {n} battles on its map between the same two scripts; only the seeds of the tanks' `Math.random` change \
-         from battle to battle. A battle won scores 1 point and a draw ½, and the side with more points wins the round. \
+        "A round is {n} battles on its map between the same two scripts.\n   \
+         Only the seeds of the tanks' `Math.random` change from battle to battle.\n   \
+         A battle won scores 1 point, and a draw scores ½. The side with more points wins the round.\n   \
          All {n} battles are played."
     )
 }
