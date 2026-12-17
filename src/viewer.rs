@@ -123,7 +123,9 @@ pub fn side_names(spec: &Value) -> (String, Option<String>, String) {
     let lane = s("lane");
     let effort = spec.get("effort").and_then(Value::as_str).map(String::from);
     let (name, how) = if lane.starts_with("test/") {
-        (format!("stand-in {}", s("model")), "stand-in lane (no model)".to_string())
+        // the plan's name, once: plan "stand-in" is "stand-in", plan "ok" is "stand-in ok"
+        let m = s("model");
+        (if m == "stand-in" || m.starts_with("stand-in ") { m.to_string() } else { format!("stand-in {m}") }, "stand-in lane (no model)".to_string())
     } else if lane.ends_with("/claude") {
         (model_name(s("model")), "Claude Code".to_string())
     } else if lane.ends_with("/codex") {

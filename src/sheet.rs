@@ -54,7 +54,7 @@ pub const GLOSSARY: &[(&str, &str, &str)] = &[
     ("first_hit", "First hit",
      "The tick (and game time) of the tank's first hit on the enemy, and which shot of the round it was. Over the match: the mean of those ticks over the rounds that had a hit."),
     ("dealt", "Damage dealt",
-     "The sum of the damage of the tank's hits on the enemy."),
+     "The sum of the damage of the tank's hits on the enemy, in armour points (a hit takes 10 armour, pack/RULES.md)."),
     ("taken", "Damage taken",
      "The sum of the damage of the enemy's hits on the tank, and apart from it the zone damage. Armour at the start of a round minus armour left equals shell damage taken plus zone damage."),
     ("armour", "Armour left",
@@ -731,7 +731,9 @@ pub fn sheet_data(dir: &Path) -> Result<Value, String> {
         if !one {
             // the battles' results as result.json has them, and the round's points
             rd["battles"] = json!(r["battles"].as_array().into_iter().flatten().map(|b| json!({"battle": b["battle"], "winner": b["winner"], "how": b["how"], "ticks": b["ticks"], "margin": b["margin"]})).collect::<Vec<_>>());
-            rd["points"] = r["points"].clone();
+            // as numbers (result.json writes them as text, "1.5")
+            let pts = |slot: &str| crate::viewer::points_halves(&r["points"][slot]).map_or(Value::Null, |h| if h % 2 == 0 { json!(h / 2) } else { json!(h as f64 / 2.0) });
+            rd["points"] = json!({"A": pts("A"), "B": pts("B")});
         }
         rd["breaks_before"] = brk;
         rounds.push(rd);
@@ -872,16 +874,17 @@ fn block(a: &Value, b: &Value, sh: &Value, whole: bool, out: &mut String) {
 
     sec(out, "Damage");
     let (da, db) = (&a["damage"], &b["damage"]);
-    out.push_str(&row2("dealt", num(i(&da["dealt"])), num(i(&db["dealt"]))));
-    out.push_str(&row2("taken", format!("{}<small>and zone {}</small>", num(i(&da["taken"])), num(i(&da["zone"]))), format!("{}<small>and zone {}</small>", num(i(&db["taken"])), num(i(&db["zone"])))));
-    let left = |d: &Value| format!("{} of {}", num(i(&d["armour_left"])), num(i(&d["armour_start"])));
+    // damage and armour are in armour points (pack/RULES.md: 140 armour, 10 armour a hit)
+    out.push_str(&row2("dealt", format!("{} armour", num(i(&da["dealt"]))), format!("{} armour", num(i(&db["dealt"])))));
+    out.push_str(&row2("taken", format!("{} armour<small>and zone {}</small>", num(i(&da["taken"])), num(i(&da["zone"]))), format!("{} armour<small>and zone {}</small>", num(i(&db["taken"])), num(i(&db["zone"])))));
+    let left = |d: &Value| format!("{} of {} armour", num(i(&d["armour_left"])), num(i(&d["armour_start"])));
     let share = |d: &Value| pct(i(&d["armour_left"]), i(&d["armour_start"]));
     out.push_str(&row("armour", &left(da), &left(db), Some((share(da), share(db)))));
 
     sec(out, "Defence");
     let (ea, eb) = (&a["defence"], &b["defence"]);
     out.push_str(&row("enemy_accuracy", &format!("{}<small>{} of {}</small>", pc(&ea["enemy_accuracy_pct"]), i(&ea["enemy_hits"]), i(&ea["enemy_shots"])), &format!("{}<small>{} of {}</small>", pc(&eb["enemy_accuracy_pct"]), i(&eb["enemy_hits"]), i(&eb["enemy_shots"])), Some((ea["enemy_accuracy_pct"].as_f64(), eb["enemy_accuracy_pct"].as_f64()))));
-    out.push_str(&row2("zone", num(i(&ea["zone_damage"])), num(i(&eb["zone_damage"]))));
+    out.push_str(&row2("zone", format!("{} armour", num(i(&ea["zone_damage"]))), format!("{} armour", num(i(&eb["zone_damage"])))));
     out.push_str(&row_shared("sight", &format!("{} of {} ticks · {}", num(i(&sh["in_sight_ticks"])), num(i(&sh["ticks"])), pc(&sh["in_sight_pct"]))));
 
     sec(out, "Movement and range");
@@ -990,7 +993,7 @@ fn round_title(d: &Value, r: &Value) -> String {
         None => "a draw".to_string(),
     };
     if r["battles"].is_array() {
-        let p = |s: &str| r["points"][s].as_str().unwrap_or("0").to_string();
+        let p = |s: &str| crate::viewer::points_halves(&r["points"][s]).map_or("—".to_string(), crate::viewer::points_text);
         return format!("Round {} · {who} · {} – {} on battle points", i(&r["round"]), p("A"), p("B"));
     }
     format!("Round {} · {who} · {} · {}", i(&r["round"]), html_escape(r["how"].as_str().unwrap_or("")), crate::fmt::clock(i(&r["ticks"]) as u32))
@@ -1183,7 +1186,7 @@ pub fn sheet_page(d: &Value, replay_link: Option<&str>) -> String {
     if d["rounds_played"].as_i64().unwrap_or(0) == 0 {
         body.push_str("<section class=\"card\"><h2>No rounds were played</h2><p class=\"t2\">There is nothing to measure.</p></section>\n");
     } else {
-        let played = if i(&d["battles_played"]) > i(&d["rounds_played"]) { format!("{} rounds of {} battles", i(&d["rounds_played"]), i(&d["battles_played"])) } else { format!("{} rounds", i(&d["rounds_played"])) };
+        let played = if i(&d["battles_played"]) > i(&d["rounds_played"]) { format!("{} rounds, {} battles", i(&d["rounds_played"]), i(&d["battles_played"])) } else { format!("{} rounds", i(&d["rounds_played"])) };
         body.push_str(&format!("<section class=\"card\"><h2>The whole match</h2>\n<p class=\"t3 small\">{played}. Counts are added over the battles; ratios are made from the added counts.</p>\n"));
         body.push_str(&card_head(d));
         block(&d["match"]["A"], &d["match"]["B"], &d["match"]["shared"], true, &mut body);

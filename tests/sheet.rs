@@ -528,6 +528,39 @@ fn a_drawn_round_reads_one_and_a_half_each() {
     assert_eq!(battlebench::viewer::round_score_text(6, 0), "3–0");
 }
 
+#[test]
+fn the_sheet_writes_round_points_as_numbers_and_a_half_for_a_draw() {
+    let (dir, _, _) = played();
+    let s = battlebench::sheet::sheet_data(dir).unwrap();
+    for r in s["rounds"].as_array().unwrap() {
+        assert!(r["points"]["A"].is_number() && r["points"]["B"].is_number(), "{}", r["points"]);
+    }
+    let d = draw_copy("draw-sheet");
+    let s = battlebench::sheet::sheet_data(&d).unwrap();
+    assert_eq!(s["rounds"][0]["points"], json!({"A": 1.5, "B": 1.5}));
+    let sheet = battlebench::sheet::sheet_page(&s, None);
+    assert!(sheet.contains("Round 1 · a draw · 1½ – 1½ on battle points"), "the sheet's round title");
+}
+
+#[test]
+fn the_sheet_says_the_units_and_the_side_name_once() {
+    let (dir, _, _) = played();
+    let s = battlebench::sheet::sheet_data(dir).unwrap();
+    let page = battlebench::sheet::sheet_page(&s, None);
+    assert!(page.contains("5 rounds, 15 battles."), "the whole match");
+    assert!(!page.contains("rounds of 15"));
+    // damage and armour in armour points (the sheet groups thousands with a narrow space)
+    for unit in [" armour</span>", " armour<small>and zone "] {
+        assert!(page.contains(unit), "no {unit:?}");
+    }
+    let start = s["match"]["A"]["damage"]["armour_start"].as_i64().unwrap().to_string();
+    let grouped: String = start.chars().enumerate().flat_map(|(i, c)| if i > 0 && (start.len() - i) % 3 == 0 { vec!['\u{202f}', c] } else { vec![c] }).collect();
+    assert!(page.contains(&format!(" of {grouped} armour")), "armour left has its unit");
+    // a stand-in's name says its plan once: plan "stand-in" is "stand-in", not "stand-in stand-in"
+    let name = |m: &str| battlebench::viewer::side_names(&json!({"kind": "lane", "lane": "test/standin", "model": m})).0;
+    assert_eq!((name("stand-in"), name("ok")), ("stand-in".to_string(), "stand-in ok".to_string()));
+}
+
 /// tools/view-check.mjs on the replay page and the sheet, at a phone's two widths and a desktop's: nothing in the top
 /// bar overlaps or is cut off, nothing runs past the score card, the round scores show, and the sheet (a page with no
 /// playback) gets its full-page screenshots and report. Needs node and chromium; without them the test says so and
