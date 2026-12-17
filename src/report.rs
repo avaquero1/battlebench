@@ -111,12 +111,12 @@ const USAGE: &str = "battlebench report [MATCH_DIR...] [--matches DIR] [--out DI
                   [--gauntlet FILE|none] [--resamples 1000] [--threads 3]
     The season report from the match folders given, else from every match folder under DIR (default: the settings'
     \"matches\"): the ratings (design 5.2) with bootstrap intervals, the gauntlet (5.7) for every script version a model
-    side played (Build, General, each version's score; a script plays once), cost per side (5.3), the failure and limit
-    flags (5.5, 5.6), the table (5.8) and the chart (5.4). Writes NAME-ratings.json (bb1-ratings/1), NAME.md and
-    NAME.html (default NAME: season) to --out (default: the settings' \"views\"); gauntlet results are kept in
-    NAME-gauntlet.jsonl there. --house fixes the house bots' ratings from a ratings file (`battlebench ladder
-    --series`); without it `still` is 0. The gauntlet set is FILE (default: the settings' \"gauntlet\"); none, or no
-    set, leaves Build and General empty.";
+    side played (Build, General, each version's score; a script plays once), Grounded, Running and Size (5.7), cost per
+    side (5.3), the failure and limit flags (5.5, 5.6), the table (5.8) and the chart (5.4). Writes NAME-ratings.json
+    (bb1-ratings/1), NAME.md and NAME.html (default NAME: season) to --out (default: the settings' \"views\"); gauntlet
+    results are kept in NAME-gauntlet.jsonl there. --house fixes the house bots' ratings from a ratings file
+    (`battlebench ladder --series`); without it `still` is 0. The gauntlet set is FILE (default: the settings'
+    \"gauntlet\"); none, or no set, leaves Build and General empty.";
 
 pub fn main(args: &[String]) -> Result<(), String> {
     let mut dirs: Vec<PathBuf> = vec![];
@@ -171,6 +171,9 @@ pub fn main(args: &[String]) -> Result<(), String> {
     // The gauntlet: every script version each side played (a script is played once: results are kept by its SHA-256).
     // Build = the first version's score, General = the last's minus the first's, means over sides.
     let mut extra: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
+    for (key, c) in &cells {
+        extra.entry(key.clone()).or_default().insert("diagnostics".into(), diagnostics(c));
+    }
     let mut gauntlet_note = None;
     let r4 = |v: f64| (v * 10000.0).round() / 10000.0;
     if let Some(set) = &set {
@@ -318,21 +321,33 @@ pub fn markdown(title: &str, cells: &BTreeMap<String, Cell>, played: &[Played], 
         }
         writeln!(s).unwrap();
     }
-    writeln!(s, "## Diagnostics (design 5.7)\n\n| Cell | Build | General | Adapt | Bounce-back | Errors a round | Largest ops a tick |\n|---|---|---|---|---|---|---|").unwrap();
+    let rt = |k: &str| get(k, "rating").map(thousands).unwrap_or("—".into());
+    writeln!(s, "## Diagnostics (design 5.7)\n\nShown beside the rating, never in it; the rating is repeated only to read them against.\n\n### The scripts\n\n| Cell | Rating | Build | General | Gauntlet by version | Adapt | Bounce-back |\n|---|---|---|---|---|---|---|").unwrap();
     for (k, c) in &rows {
         writeln!(
             s,
             "| {} | {} | {} | {} | {} | {} | {} |",
             c.display_name(),
+            rt(k),
             pct_or_dash(get(k, "build")),
             get(k, "general").map(|g| signed(g * 100.0)).unwrap_or("—".into()),
+            season::versions_text(Some(ratings), k),
             c.adapt().map(signed).unwrap_or("—".into()),
             pct_or_dash(c.bounce_back()),
-            if c.rounds_played == 0 { "—".into() } else { format!("{:.1}", c.errors as f64 / c.rounds_played as f64) },
-            if c.rounds_played == 0 { "—".into() } else { format!("{:.1} M", c.ops_max as f64 / 1e6) },
         )
         .unwrap();
     }
+    let diags: Vec<season::DiagText> = rows.iter().map(|(_, c)| season::diag_text(c)).collect();
+    writeln!(s, "\n### How it worked\n\n| Cell | Rating | Read the record first | Battled after the last edit | Errors · soft stops · restarts a round | Ops a tick: median · largest |\n|---|---|---|---|---|---|").unwrap();
+    for ((k, c), d) in rows.iter().zip(&diags) {
+        writeln!(s, "| {} | {} | {} | {} | {} | {} |", c.display_name(), rt(k), d.read_first, d.tested, d.running, d.ops).unwrap();
+    }
+    writeln!(s, "\nGrounded (from the tool log): breaks where the model read that round's record before its first edit of tank.js, and phases where it battled (arena battle, series or ghost) after its last edit; unseen = the script changed but no edit was in the log. Running: ticks a round that ended in an error, a soft stop or a restart; ops a tick against the 100 M budget.").unwrap();
+    writeln!(s, "\n### Size\n\n| Cell | Rating | Lines in tank.js | Lines changed per break | Context per phase |\n|---|---|---|---|---|").unwrap();
+    for ((k, c), d) in rows.iter().zip(&diags) {
+        writeln!(s, "| {} | {} | {} | {} | {} |", c.display_name(), rt(k), d.lines, d.changed, d.context).unwrap();
+    }
+    writeln!(s, "\nLines of each version that played; lines added and removed between one round's script and the next; the largest context of one request in the build and each break (tokens, from the gateway's ledger).").unwrap();
     if let Some(g) = ratings.get("gauntlet") {
         writeln!(s, "\nThe gauntlet: {} maps, every house bot, both sides (set sha256 {}).", g["maps"], &g["set_sha256"].as_str().unwrap_or("")[..12.min(g["set_sha256"].as_str().unwrap_or("").len())]).unwrap();
     } else {
@@ -367,6 +382,31 @@ pub fn markdown(title: &str, cells: &BTreeMap<String, Cell>, played: &[Played], 
         writeln!(s, "- {} ({}, {}): {} {} : {} {}", p.id, p.label, p.ended, p.names[0], p.score[0], p.score[1], p.names[1]).unwrap();
     }
     s
+}
+
+/// Design 5.7's Grounded, Running and Size of one cell, for the ratings file.
+pub fn diagnostics(c: &Cell) -> Value {
+    let r = &c.running;
+    let per = |n: u64| if r.rounds == 0 { Value::Null } else { json!(round1(n as f64 / r.rounds as f64 * 10.0) / 10.0) };
+    let (med, max) = r.ops_median_max().map_or((Value::Null, Value::Null), |(m, x)| (json!(m), json!(x)));
+    let mut v = json!({
+        "running": {"rounds": r.rounds, "errors_a_round": per(r.errors), "soft_stops_a_round": per(r.soft_stops), "restarts_a_round": per(r.restarts), "dead_rounds": r.dead_rounds, "ops_median": med, "ops_max": max},
+    });
+    if !c.house {
+        let sum = |f: fn(&crate::diag::Side) -> [u32; 2]| c.sides.iter().map(f).fold([0, 0], |a, b| [a[0] + b[0], a[1] + b[1]]);
+        v["grounded"] = json!({
+            "logged": c.sides.iter().any(crate::diag::Side::logged),
+            "read_first": sum(crate::diag::Side::read_first),
+            "battled_after_last_edit": sum(crate::diag::Side::tested),
+            "unseen": c.sides.iter().map(|s| s.unseen).sum::<u32>(),
+        });
+        v["size"] = json!(c.sides.iter().map(|s| json!({
+            "lines": s.lines,
+            "changed": s.changed,
+            "context": s.context.iter().map(|(p, n)| json!({"phase": p, "tokens": n})).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>());
+    }
+    v
 }
 
 const LADDER_USAGE: &str = "battlebench ladder [MATCH_DIR...] [--matches DIR] [--series FILE.jsonl,..] [--house FILE] [--resamples 1000]

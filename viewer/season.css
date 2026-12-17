@@ -66,6 +66,8 @@ figcaption { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font
 .pips i.b { background: var(--lilac); }
 .note.warn { color: var(--t1); border-left: 2px solid var(--pearl); padding-left: 10px; }
 h3 { font: 500 12px/16px var(--ui); color: var(--t2); margin: 0 0 8px; }
+h3.sub { margin: 22px 0 4px; color: var(--t1); }
+h3.sub:first-of-type { margin-top: 14px; }
 /* Raw and per dollar, side by side: two ranked lists. */
 .pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px 28px; }
 .bars { list-style: none; }
@@ -98,5 +100,9 @@ h3 { font: 500 12px/16px var(--ui); color: var(--t2); margin: 0 0 8px; }
   td { border: 0; padding: 0; white-space: normal; display: flex; justify-content: space-between; gap: 8px; }
   td:first-child { grid-column: 1 / -1; display: block; margin-bottom: 4px; }
   td[data-l^="Rating"] { grid-column: 1 / -1; }
+  /* A diagnostic with a long value takes the whole row, its value kept on one line where it fits. */
+  td.full { grid-column: 1 / -1; }
+  td.full::before { flex: none; }
+  td.full { text-align: right; }
   td[data-l]::before { content: attr(data-l); color: var(--t3); font-size: 12px; }
 }

@@ -1,9 +1,10 @@
-//! `battlebench season`: the season page (design 5.4 and 5.8): the matches, the table and the chart of rating against
-//! dollars per side. Plain HTML and SVG, no script.
+//! `battlebench season`: the season page (design 5.4, 5.7 and 5.8): the matches, the table, the chart of rating against
+//! dollars per side, and the diagnostics beside the rating. Plain HTML and SVG, no script.
 //!
-//! The ratings (and the gauntlet's Build column) come from a ratings file, `{"format": "bb1-ratings/1", "made_up":
-//! bool, "cells": {"<cell>": {"rating", "lo", "hi", "build"}}}`, which the ladder writes. Everything else is counted
-//! here from the match folders.
+//! The ratings and the gauntlet's scores (Build, General, each version's) come from a ratings file, `{"format":
+//! "bb1-ratings/1", "made_up": bool, "cells": {"<cell>": {"rating", "lo", "hi", "build", "general",
+//! "gauntlet_versions"}}}`, which the ladder writes. Everything else is counted here from the match folders
+//! (Grounded, Running and Size by `diag`).
 
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -47,10 +48,10 @@ pub struct Cell {
     pub limits: BTreeMap<String, u32>,
     /// Every flag of every side: (match id, flag).
     pub flags: Vec<(String, String)>,
-    /// The largest ops in one tick, and ticks that were not `ok`, over every round played.
-    pub ops_max: u64,
-    pub errors: u64,
-    pub rounds_played: u32,
+    /// Errors, soft stops, restarts and ops a tick over every round played (design 5.7's Running).
+    pub running: crate::diag::Running,
+    /// Each model side's Grounded and Size (design 5.7).
+    pub sides: Vec<crate::diag::Side>,
     /// Every script version each model side played, in order (a version that played rounds in a row is one), for the
     /// gauntlet: Build is the first's score, General the last's minus the first's.
     pub scripts: Vec<Vec<PathBuf>>,
@@ -188,7 +189,6 @@ pub fn count(dirs: &[PathBuf]) -> Result<(BTreeMap<String, Cell>, Vec<Played>), 
             _ => None,
         };
         let rounds: Vec<Value> = res["rounds"].as_array().cloned().unwrap_or_default();
-        let summaries: Vec<Value> = rounds.iter().map(|r| read_json(&dir.join(format!("rounds/{}/summary.json", r["round"].as_i64().unwrap_or(0)))).unwrap_or(Value::Null)).collect();
         let mut names = [String::new(), String::new()];
         let mut keys = [String::new(), String::new()];
         for (i, slot) in ["A", "B"].iter().enumerate() {
@@ -250,14 +250,9 @@ pub fn count(dirs: &[PathBuf]) -> Result<(BTreeMap<String, Cell>, Vec<Played>), 
                 if !versions.is_empty() {
                     c.scripts.push(versions.into_iter().map(|v| v.1).collect());
                 }
+                c.sides.push(crate::diag::side(dir, &res, slot));
             }
-            for (r, sum) in rounds.iter().zip(&summaries) {
-                let at = if r["west"].as_str() == Some(*slot) { "west" } else { "east" };
-                let t = &sum["tanks"][at];
-                c.ops_max = c.ops_max.max(t["ops_max"].as_u64().unwrap_or(0));
-                c.errors += t["errors"].as_u64().unwrap_or(0);
-                c.rounds_played += 1;
-            }
+            c.running.add(&crate::diag::side_running(dir, &res, slot));
             if !rated {
                 continue;
             }
@@ -332,6 +327,106 @@ pub(crate) fn minutes(s: f64) -> String {
         format!("{:.0} min", s / 60.0)
     } else {
         format!("{s:.0} s")
+    }
+}
+
+/// A count of tokens or ops: 950, 2.0 k, 21 k, 1.4 M.
+pub(crate) fn count_k(v: f64) -> String {
+    if v < 1000.0 {
+        format!("{v:.0}")
+    } else if v < 10_000.0 {
+        format!("{:.1} k", v / 1e3)
+    } else if v < 1e6 {
+        format!("{:.0} k", v / 1e3)
+    } else if v < 1e7 {
+        format!("{:.2} M", v / 1e6)
+    } else {
+        format!("{:.0} M", v / 1e6)
+    }
+}
+
+/// The mean at each position over lists of different lengths.
+fn mean_at(lists: &[Vec<f64>]) -> Vec<f64> {
+    let n = lists.iter().map(Vec::len).max().unwrap_or(0);
+    (0..n).map(|i| Cell::mean(&lists.iter().filter_map(|l| l.get(i).copied()).collect::<Vec<_>>()).unwrap_or(0.0)).collect()
+}
+
+fn dots(v: &[f64], f: impl Fn(f64) -> String) -> String {
+    if v.is_empty() {
+        "—".into()
+    } else {
+        v.iter().map(|x| f(*x)).collect::<Vec<_>>().join(" · ")
+    }
+}
+
+/// Design 5.7's Grounded, Running and Size for one cell, as plain text (the page escapes it). A cell of several sides
+/// shows means at each position.
+pub struct DiagText {
+    pub read_first: String,
+    pub tested: String,
+    pub running: String,
+    pub ops: String,
+    pub lines: String,
+    pub changed: String,
+    pub context: String,
+}
+
+pub fn diag_text(c: &Cell) -> DiagText {
+    let dash = || "—".to_string();
+    let sides = &c.sides;
+    let logged = sides.iter().any(crate::diag::Side::logged);
+    let sum = |f: fn(&crate::diag::Side) -> [u32; 2]| sides.iter().map(f).fold([0, 0], |a, b| [a[0] + b[0], a[1] + b[1]]);
+    let unseen: u32 = sides.iter().map(|s| s.unseen).sum();
+    let unseen = if unseen > 0 { format!(" ({unseen} unseen)") } else { String::new() };
+    let ground = |v: [u32; 2], what: &str| {
+        if sides.is_empty() {
+            dash()
+        } else if !logged {
+            "no tool log".into()
+        } else if v[1] == 0 {
+            format!("no edit seen{unseen}")
+        } else {
+            format!("{} of {} {what}{unseen}", v[0], v[1])
+        }
+    };
+    let r = &c.running;
+    let per = |n: u64| n as f64 / r.rounds.max(1) as f64;
+    let running = if r.rounds == 0 {
+        dash()
+    } else {
+        let dead = if r.dead_rounds > 0 { format!(" · dead in {}", r.dead_rounds) } else { String::new() };
+        format!("{:.1} · {:.1} · {:.1}{dead}", per(r.errors), per(r.soft_stops), per(r.restarts))
+    };
+    let ops = match r.ops_median_max() {
+        Some((m, x)) => format!("{} · {} ({:.0}%)", count_k(m as f64), count_k(x as f64), x as f64 * 100.0 / crate::sandbox::Limits::BB1.tick_ops as f64),
+        None => dash(),
+    };
+    let f = |l: &Vec<u32>| l.iter().map(|x| *x as f64).collect::<Vec<f64>>();
+    let lines = match sides.iter().filter(|s| !s.lines.is_empty()).collect::<Vec<_>>().as_slice() {
+        [] => dash(),
+        [one] => one.lines.iter().map(u32::to_string).collect::<Vec<_>>().join(" → "),
+        many => {
+            let first = Cell::mean(&many.iter().map(|s| s.lines[0] as f64).collect::<Vec<_>>()).unwrap_or(0.0);
+            let last = Cell::mean(&many.iter().map(|s| *s.lines.last().unwrap() as f64).collect::<Vec<_>>()).unwrap_or(0.0);
+            format!("{first:.0} → {last:.0} (mean of {})", many.len())
+        }
+    };
+    let one = sides.len() == 1;
+    let num = |x: f64| if one { format!("{x:.0}") } else { format!("{x:.1}") };
+    let changed = dots(&mean_at(&sides.iter().map(|s| f(&s.changed)).collect::<Vec<_>>()), num);
+    let ctx: Vec<Vec<f64>> = sides.iter().map(|s| s.context.iter().filter_map(|(_, c)| c.map(|c| c as f64)).collect()).collect();
+    let context = dots(&mean_at(&ctx), count_k);
+    DiagText { read_first: ground(sum(crate::diag::Side::read_first), "breaks"), tested: ground(sum(crate::diag::Side::tested), "phases"), running, ops, lines, changed, context }
+}
+
+/// The gauntlet score of every script version, per side ("30% → 32%; 28%"), from the ratings file.
+pub fn versions_text(ratings: Option<&Value>, key: &str) -> String {
+    let Some(v) = ratings.and_then(|r| r["cells"][key]["gauntlet_versions"].as_array()) else { return "—".into() };
+    let sides: Vec<String> = v.iter().map(|s| s.as_array().into_iter().flatten().filter_map(Value::as_f64).map(|x| format!("{:.0}%", x * 100.0)).collect::<Vec<_>>().join(" → ")).filter(|s| !s.is_empty()).collect();
+    if sides.is_empty() {
+        "—".into()
+    } else {
+        sides.join("; ")
     }
 }
 
@@ -478,23 +573,57 @@ pub fn page(dirs: &[PathBuf], ratings: Option<&Value>, title: &str) -> Result<St
         h.push_str("</tbody></table></div><p class=\"foot\">Dollars at list price from the gateway's token counts and the dated price file, never the CLI's own figure; a plan is priced the same way, on paper. Build $ and time: the mean build; Break: the mean break. Paused and held: per side (held = our own cap stopped both clocks). Practice battles: per side, from the arena's log (≥: only the records kept could be counted). The three numbers are never added together.</p></section>");
     }
 
-    // Diagnostics (5.7), beside the rating, never in it.
-    h.push_str("<section><h2 class=\"cap\">Diagnostics</h2><div class=\"scroll\"><table><thead><tr><th>Cell</th><th>Build</th><th>General</th><th>Adapt</th><th>Bounce-back</th><th>Errors a round</th><th>Largest ops a tick</th></tr></thead><tbody>");
+    // Diagnostics (5.7), beside the rating, never in it: two tables, each with the rating beside it for reading.
+    let rating_text = |key: &str| match rating(key, "rating") {
+        Some(r) => thousands(r),
+        None => "—".into(),
+    };
+    h.push_str("<section><h2 class=\"cap\">Diagnostics</h2><p class=\"foot\">Shown beside the rating, never in it (design 5.7). The rating is repeated here only to read them against.</p><h3 class=\"sub\">The scripts</h3><div class=\"scroll\"><table><thead><tr><th>Cell</th><th>Rating</th><th>Build</th><th>General</th><th>Gauntlet by version</th><th>Adapt</th><th>Bounce-back</th></tr></thead><tbody>");
     for (key, c) in &rows {
         write!(
             h,
-            "<tr><td><b>{}</b></td><td class=\"num\" data-l=\"Build\">{}</td><td class=\"num\" data-l=\"General\">{}</td><td class=\"num\" data-l=\"Adapt\">{}</td><td class=\"num\" data-l=\"Bounce-back\">{}</td><td class=\"num\" data-l=\"Errors a round\">{}</td><td class=\"num\" data-l=\"Largest ops a tick\">{}</td></tr>",
+            "<tr><td><b>{}</b></td><td class=\"num t3\" data-l=\"Rating\">{}</td><td class=\"num\" data-l=\"Build\">{}</td><td class=\"num\" data-l=\"General\">{}</td><td class=\"num full\" data-l=\"Gauntlet by version\">{}</td><td class=\"num\" data-l=\"Adapt\">{}</td><td class=\"num\" data-l=\"Bounce-back\">{}</td></tr>",
             html_escape(&c.display_name()),
+            rating_text(key),
             pct_or_dash(rating(key, "build")),
             rating(key, "general").map(|g| signed(g * 100.0)).unwrap_or("—".into()),
+            html_escape(&versions_text(ratings, key)),
             c.adapt().map(signed).unwrap_or("—".into()),
             pct_or_dash(c.bounce_back()),
-            if c.rounds_played == 0 { "—".into() } else { format!("{:.1}", c.errors as f64 / c.rounds_played as f64) },
-            if c.rounds_played == 0 { "—".into() } else { format!("{:.1} M ({:.0}%)", c.ops_max as f64 / 1e6, c.ops_max as f64 * 100.0 / crate::sandbox::Limits::BB1.tick_ops as f64) },
         )
         .unwrap();
     }
-    h.push_str("</tbody></table></div><p class=\"foot\">Build: the gauntlet score of the first script (240 battles against the six house bots on the 20 gauntlet maps, draws half). General: the last script's gauntlet score minus the first's, in points. Bounce-back: the win rate in the round after a lost round. Errors: ticks a script did not answer ok. Largest ops: in one tick, against the 100 M budget.</p></section>");
+    h.push_str("</tbody></table></div><p class=\"foot\">Build: the gauntlet score of the first script (the six house bots on every gauntlet map, both sides, draws half). General: the last script's score minus the first's, in points. Gauntlet by version: every script version that played, in order; a version is played on the gauntlet once, whatever side or match hands it in again. Bounce-back: the win rate in the round after a lost round.</p>");
+    h.push_str("<h3 class=\"sub\">How it worked</h3><div class=\"scroll\"><table><thead><tr><th>Cell</th><th>Rating</th><th>Read the record first</th><th>Battled after the last edit</th><th>Errors · soft stops · restarts a round</th><th>Ops a tick: median · largest</th></tr></thead><tbody>");
+    let diags: Vec<DiagText> = rows.iter().map(|(_, c)| diag_text(c)).collect();
+    for ((key, c), d) in rows.iter().zip(&diags) {
+        write!(
+            h,
+            "<tr><td><b>{}</b></td><td class=\"num t3\" data-l=\"Rating\">{}</td><td class=\"full\" data-l=\"Read the record first\">{}</td><td class=\"full\" data-l=\"Battled after the last edit\">{}</td><td class=\"num full\" data-l=\"Errors · soft stops · restarts a round\">{}</td><td class=\"num full\" data-l=\"Ops a tick: median · largest\">{}</td></tr>",
+            html_escape(&c.display_name()),
+            rating_text(key),
+            html_escape(&d.read_first),
+            html_escape(&d.tested),
+            html_escape(&d.running),
+            html_escape(&d.ops),
+        )
+        .unwrap();
+    }
+    h.push_str("</tbody></table></div><p class=\"foot\">Grounded, from the side's tool log: in how many breaks with an edit the model read that round's record before its first edit of tank.js, and in how many phases with an edit it battled (arena battle, series or ghost) after its last edit. Unseen: the script changed but no edit was in the log. Running: ticks a round that ended in an error, a soft stop (out of ops) or a restart (the hard stop); ops a tick against the 100 M budget.</p>");
+    h.push_str("<h3 class=\"sub\">Size</h3><div class=\"scroll\"><table><thead><tr><th>Cell</th><th>Rating</th><th>Lines in tank.js</th><th>Lines changed per break</th><th>Context per phase</th></tr></thead><tbody>");
+    for ((key, c), d) in rows.iter().zip(&diags) {
+        write!(
+            h,
+            "<tr><td><b>{}</b></td><td class=\"num t3\" data-l=\"Rating\">{}</td><td class=\"num full\" data-l=\"Lines in tank.js\">{}</td><td class=\"num full\" data-l=\"Lines changed per break\">{}</td><td class=\"num full\" data-l=\"Context per phase\">{}</td></tr>",
+            html_escape(&c.display_name()),
+            rating_text(key),
+            html_escape(&d.lines),
+            html_escape(&d.changed),
+            html_escape(&d.context),
+        )
+        .unwrap();
+    }
+    h.push_str("</tbody></table></div><p class=\"foot\">Lines of each script version that played, in order; lines added and removed between one round's script and the next; the largest context of one request in the build and in each break, in tokens (from the gateway's ledger).</p></section>");
 
     // Failures and flags (5.5, 5.6).
     let flagged: Vec<(&String, &Cell)> = rows.iter().filter(|(_, c)| !c.flags.is_empty()).map(|(k, c)| (*k, *c)).collect();

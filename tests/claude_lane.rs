@@ -343,6 +343,14 @@ fn common(r: &Run, secret: &str, scheme: &str, from: &str) {
     let needles = vec![secret.to_string(), base64(secret.as_bytes())];
     assert_eq!(hits(&r.dir, &r.dir.join("secrets/token"), &needles), Vec::<PathBuf>::new());
     assert!(!needles.iter().any(|n| r.runner_out.contains(n.as_str())));
+    // the diagnostics read the CLI's own tool log (its stream-json in lane.out), and the gateway's ledger for the
+    // context: every request of the fake carries 1,000 + 20,000 cached + 500 written input tokens
+    let [_, (_, house)] = battlebench::diag::match_sides(&r.out).unwrap();
+    assert!(house.is_none());
+    let d = battlebench::diag::match_sides(&r.out).unwrap()[0].1.clone().unwrap();
+    assert!(d.logged(), "{d:#?}");
+    assert_eq!(d.context, [("build".to_string(), Some(21_500)), ("break-1".to_string(), Some(21_500))]);
+    assert!(d.phases[0].edited, "the build's cp into tank.js is an edit");
     // and nothing of ours is left running for this match (the arena scope, the box, the proxy)
     let id = r.result["id"].as_str().unwrap();
     let ps = Command::new("ps").args(["-eo", "args"]).output().unwrap();
@@ -400,8 +408,50 @@ fn plan_lane_with_the_token_from_a_file() {
 #[test]
 fn plan_lane_with_the_token_from_the_environment() {
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some((r, secret)) = play("plan-env", Login::PlanEnv, steps(None), PLAIN) else { return };
+    // Grounded on the CLI's own tool calls. The build copies the example and checks it, with no battle after. The
+    // break first tries an Edit of tank.js whose text isn't there (the CLI answers with an error: not an edit), reads
+    // round 1's record, reads and edits tank.js with the Edit tool, then battles, then writes its note.
+    let mut st = steps(None).as_array().unwrap().clone();
+    let note = st.remove(3);
+    let edit = json!({"tool": "Edit", "input": {"file_path": "/work/tank.js", "old_string": "drive: 0.6", "new_string": "drive: 0.7"}});
+    st.splice(
+        3..3,
+        [
+            json!({"tool": "Edit", "input": {"file_path": "/work/tank.js", "old_string": "no such text", "new_string": "x"}}),
+            json!({"tool": "Read", "input": {"file_path": "/work/rounds/1/summary.md"}}),
+            json!({"tool": "Read", "input": {"file_path": "/work/tank.js"}}),
+            edit,
+            json!({"tool": "Bash", "input": {"command": "arena battle --vs still --map 3 | tail -1"}}),
+            note,
+        ],
+    );
+    let Some((r, secret)) = play("plan-env", Login::PlanEnv, Value::Array(st), PLAIN) else { return };
     common(&r, &secret, "bearer", "env");
+    let side = r.out.join("sides/A");
+    let brk = std::fs::read_to_string(side.join("phases/break-1/lane.out")).unwrap();
+    let results: Vec<Value> = brk.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).filter(|e| e["type"] == "user").flat_map(|e| e["message"]["content"].as_array().cloned().unwrap_or_default()).filter(|b| b["type"] == "tool_result").collect();
+    assert_eq!(results.first().map(|b| b["is_error"] == true), Some(true), "the CLI refused the first edit: {results:#?}");
+    assert!(std::fs::read_to_string(side.join("work/tank.js")).unwrap().contains("drive: 0.7"), "the second edit happened");
+    let d = battlebench::diag::match_sides(&r.out).unwrap()[0].1.clone().unwrap();
+    let per: Vec<(&str, bool, Option<bool>, Option<bool>)> = d.phases.iter().map(|p| (p.phase.as_str(), p.edited, p.read_first, p.tested)).collect();
+    assert_eq!(per, [("build", true, None, Some(false)), ("break-1", true, Some(true), Some(true))], "{d:#?}");
+    assert_eq!((d.read_first(), d.tested(), d.unseen), ([1, 1], [1, 2], 0));
+    assert_eq!(d.changed, [2], "one line replaced: one removed, one added");
+    // and the report says so, beside the rating
+    let views = r.dir.join("views");
+    let o = Command::new("nice")
+        .args(["-n", "19", env!("CARGO_BIN_EXE_battlebench"), "report"])
+        .arg(&r.out)
+        .args(["--gauntlet", "none", "--resamples", "50", "--out"])
+        .arg(&views)
+        .env("BB_CONFIG", r.dir.join("config.json"))
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let md = std::fs::read_to_string(views.join("season.md")).unwrap();
+    let rows: Vec<&str> = md.lines().filter(|l| l.starts_with("| Haiku 5.5 · low |")).collect();
+    assert!(rows.iter().any(|l| l.contains("| 1 of 1 breaks | 1 of 2 phases |")), "{md}");
+    assert!(rows.iter().any(|l| l.ends_with("| 2 | 22 k · 22 k |")), "{md}");
     // the variable went to the lane and its proxy only: the arena's process and the box never had it
     let lane_out = std::fs::read_to_string(r.out.join("sides/A/phases/build/lane.out")).unwrap();
     assert!(!lane_out.contains("BB_CLAUDE_OAUTH_TOKEN"));
