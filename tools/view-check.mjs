@@ -2,7 +2,14 @@
 // port the OS picks), at a phone's or a desktop's viewport. It reports every request the page makes (there must be
 // none), console errors, the page's size, frame times while it plays, and main-thread time; and it saves screenshots.
 //
-//   node tools/view-check.mjs PAGE.html --size 412x915 --dpr 2.625 --out DIR [--play 6] [--speed 4] [--cpu 4]
+//   node tools/view-check.mjs PAGE.html --size 412x915 --dpr 2.625 --out DIR [--play 6] [--speed 4] [--cpu 4] [--round N]
+//
+// It reports the top bar too: any two of its parts that overlap, a part cut off by the screen, and the round scores
+// shown (--round N opens round N first, so the rounds before it count as seen), and any part of the score card that runs
+// past its edge. An overlap, a cut or a spill fails the check.
+//
+// A page with no playback (the stat sheet) gets a screenshot of the whole page, closed and with every <details> open,
+// and the same report of requests, console errors and layout.
 //
 // --cpu N slows the CPU N times (Chromium's throttling), to stand in for a slower phone. Frame times from a headless
 // browser on a desktop are a sanity check, not a phone's numbers.
@@ -21,6 +28,7 @@ const out = resolve(opt("--out", "view-check"));
 const playS = +opt("--play", "6");
 const speed = +opt("--speed", "4");
 const cpu = +opt("--cpu", "1");
+const round = +opt("--round", "0");
 const mobile = W < 820;
 mkdirSync(out, { recursive: true });
 
@@ -80,7 +88,66 @@ const loaded = new Promise((ok) => handlers.push((m) => m.method === "Page.loadE
 await cdp("Page.navigate", { url });
 await loaded;
 await sleep(800);
+// --round N opens round N first (its key), so the rounds before it are seen: their dots and scores show
+if (round > 0) {
+  await evaluate(`document.dispatchEvent(new KeyboardEvent("keydown", { key: "${round}", bubbles: true }))`);
+  await sleep(300);
+}
 await shot("1-start.png");
+
+// A page with no playback (the stat sheet): one screenshot of the whole page, then one with every folded part open.
+if (!(await evaluate(`!!document.getElementById("play")`))) {
+  // the whole page at full scale, in slices (a PNG taller than about 16k pixels fails in Chromium): NAME-1.png, ...
+  const full = async (name) => {
+    const { cssContentSize: c } = await cdp("Page.getLayoutMetrics");
+    const slice = Math.floor(15000 / dpr), files = [];
+    for (let y = 0, n = 1; y < c.height; y += slice, n++) {
+      const { data } = await cdp("Page.captureScreenshot", { format: "png", captureBeyondViewport: true, clip: { x: 0, y, width: c.width, height: Math.min(slice, c.height - y), scale: 1 } });
+      writeFileSync(join(out, `${name}-${n}.png`), Buffer.from(data, "base64"));
+      files.push(`${name}-${n}.png`);
+    }
+    return { height: Math.round(c.height), files };
+  };
+  const closed = await full("2-full");
+  await evaluate(`document.querySelectorAll("details").forEach((d) => { d.open = true; })`);
+  await sleep(300);
+  const open = await full("3-open");
+  const layout = await evaluate(`({ scrollW: document.documentElement.scrollWidth, innerW: innerWidth, scrollH: document.documentElement.scrollHeight, details: document.querySelectorAll("details").length,
+    wider: [...document.querySelectorAll("body *")].filter((e) => e.getBoundingClientRect().right > innerWidth + 0.5).length, fonts: [...document.fonts].filter(f => f.status === "loaded").map(f => f.family) })`);
+  const report = {
+    page: page.split("/").pop(), bytes: statSync(page).size, viewport: `${W}x${H}@${dpr}`, kind: "no playback",
+    requests: requests.filter((u) => u !== url.slice(0, 120) && !u.startsWith("data:")), all_requests: requests.length,
+    errors, layout, screenshots: { closed, open },
+  };
+  writeFileSync(join(out, "report.json"), JSON.stringify(report, null, 1));
+  console.log(JSON.stringify(report, null, 1));
+  ws.close();
+  stop();
+  process.exit(errors.length || report.requests.length || layout.scrollW > layout.innerW ? 1 : 0);
+}
+
+// The top bar: any two of its visible parts that overlap (neither inside the other), and any part cut off by the screen.
+const topCheck = `(() => {
+  const els = [...document.querySelectorAll(".top *")].filter((e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 && getComputedStyle(e).visibility !== "hidden"; });
+  const name = (e) => e.id ? "#" + e.id : e.className ? e.tagName.toLowerCase() + "." + String(e.className).split(" ")[0] : e.tagName.toLowerCase();
+  const overlaps = [], cut = [];
+  for (let i = 0; i < els.length; i++) {
+    const a = els[i].getBoundingClientRect();
+    if (a.left < -0.5 || a.right > innerWidth + 0.5) cut.push(name(els[i]));
+    for (let j = i + 1; j < els.length; j++) {
+      if (els[i].contains(els[j]) || els[j].contains(els[i])) continue;
+      const b = els[j].getBoundingClientRect();
+      const w = Math.min(a.right, b.right) - Math.max(a.left, b.left), h = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+      if (w > 0.5 && h > 0.5) overlaps.push(name(els[i]) + " / " + name(els[j]));
+    }
+  }
+  const rounds = [...document.querySelectorAll("#pips .psc, #rounds .rsc")].map((e) => (e.closest(".pipw")?.querySelector(".pip") || e.closest(".pill")).textContent.replace(e.textContent, "").trim() + ": " + e.textContent).filter((t) => !t.endsWith(": "));
+  // the score card: a part of it that runs past the card's own edge
+  const card = document.getElementById("score")?.getBoundingClientRect();
+  const spill = card ? [...document.querySelectorAll("#score *")].filter((e) => { const r = e.getBoundingClientRect(); return r.width > 0 && (r.right > card.right + 0.5 || r.left < card.left - 0.5); }).map(name) : [];
+  return { overlaps, cut, spill, height: Math.round(document.querySelector(".top").getBoundingClientRect().height), round_scores: rounds };
+})()`;
+const top = await evaluate(topCheck);
 
 const metric = async () => Object.fromEntries((await cdp("Performance.getMetrics")).metrics.map((m) => [m.name, m.value]));
 const layout = await evaluate(`({ scrollW: document.documentElement.scrollWidth, innerW: innerWidth, canvas: [cv.width, cv.height, cv.style.width], fonts: [...document.fonts].filter(f => f.status === "loaded").map(f => f.family) })`);
@@ -119,8 +186,8 @@ if (mobile) {
 }
 const report = {
   page: page.split("/").pop(), bytes: statSync(page).size, viewport: `${W}x${H}@${dpr}`, cpu_throttle: cpu,
-  requests: requests.filter((u) => u !== url && !u.startsWith("data:")), all_requests: requests.length,
-  errors, layout,
+  requests: requests.filter((u) => u !== url.slice(0, 120) && !u.startsWith("data:")), all_requests: requests.length,
+  errors, layout, top,
   playback: { seconds: playS, speed, frames: frames.length, median_ms: q(0.5), p90_ms: q(0.9), p99_ms: q(0.99), over_33ms: frames.filter((d) => d > 33.4).length },
   main_thread_ms: { script: ms("ScriptDuration"), layout: ms("LayoutDuration"), style: ms("RecalcStyleDuration"), task: ms("TaskDuration") },
   heap_mb: +((after.JSHeapUsedSize || 0) / 1e6).toFixed(1), nodes: after.Nodes,
@@ -129,4 +196,4 @@ writeFileSync(join(out, "report.json"), JSON.stringify(report, null, 1));
 console.log(JSON.stringify(report, null, 1));
 ws.close();
 stop();
-process.exit(errors.length || report.requests.length ? 1 : 0);
+process.exit(errors.length || report.requests.length || top.overlaps.length || top.cut.length || top.spill.length ? 1 : 0);
