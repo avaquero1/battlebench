@@ -1,0 +1,5 @@
+# Where LICENSE and LICENSE-docs come from. Each file is a short header, an empty line, then the official text byte for
+# byte; tests/licences.rs checks the text's SHA-256. Fetched 2026-12-16.
+# file          sha256 of the text                                                url
+LICENSE         c0ea4a896d2c8c394b29f9427589996db826cd501c512279ff0ed3ef48fabbe5  https://raw.githubusercontent.com/polyformproject/polyform-licenses/1.0.0/PolyForm-Noncommercial-1.0.0.md
+LICENSE-docs    41003d4a74749c0220e33dd415042164b5a1093ed401f36277234f772d22d3d0  https://creativecommons.org/licenses/by-nc/4.0/legalcode.txt
