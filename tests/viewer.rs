@@ -199,7 +199,7 @@ fn in_progress(name: &str, played: u32) -> PathBuf {
 /// The page of a finished match, as it was before pages of matches in progress existed, for the stand-in against the
 /// house bot `still` (seed 7, a fixed start and end time and one clock for each side). A change to the page itself
 /// (viewer/*) changes this on purpose; then take the new hash from the failure message.
-const FINISHED_PAGE_SHA256: &str = "8453b13eaa72f4828bcfe5497a790058530f6916548ee76ac0f5037edc2ebcc5";
+const FINISHED_PAGE_SHA256: &str = "b35b7c1c8602f2106fedcd9c5d6795b7ee349d781641bb51c654df2f5d94ccec";
 
 #[test]
 fn the_page_of_a_finished_match_is_as_it_was() {
@@ -317,6 +317,7 @@ fn the_season_page_lists_the_matches_with_the_table_and_the_chart() {
     run(&["view", a.to_str().unwrap(), b.to_str().unwrap()], &config);
     run(&["season", a.to_str().unwrap(), b.to_str().unwrap(), "--ratings", repo().join("viewer/example-ratings.json").to_str().unwrap(), "--title", "bb1 · test"], &config);
     let page = std::fs::read_to_string(views.join("season.html")).unwrap();
+    assert!(page.starts_with(&format!("<!doctype html>\n<!-- {} -->\n", battlebench::record::CANARY)), "the season page carries the canary");
     for want in ["standin-vs-house.html", "refused.html", "Rating (interval)", "Points per $", "made-up numbers", "<svg", "class=\"pt on\"", "0 of 1 <span class=\"t3\">(refused)", "bb1 · test"] {
         assert!(page.contains(want), "the season page has no {want:?}");
     }

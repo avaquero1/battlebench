@@ -698,6 +698,7 @@ pub fn match_page_with(dir: &Path, sheet: Option<&str>) -> Result<(String, Value
     // JSON inside <script>: no "</" may end the element early.
     let data = serde_json::to_string(&d).map_err(|e| e.to_string())?.replace("</", "<\\/");
     let page = TEMPLATE
+        .replace("{{CANARY}}", crate::record::CANARY)
         .replace("{{TITLE}}", &html_escape(&title))
         .replace("{{FONTS}}", &fonts_css())
         .replace("{{CSS}}", CSS)

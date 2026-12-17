@@ -228,8 +228,8 @@ fn nothing_is_fetched_and_the_page_is_small() {
 /// The sheet of a fixed match, as it was made when this test was written: the stand-in against `still` (seed 7), with a
 /// fixed start and end time, one clock for each side and one machine description. A change to the sheet (src/sheet.rs,
 /// viewer/sheet.*) changes this on purpose; then take the new hashes from the failure message.
-const FIXTURE_JSON_SHA256: &str = "73ac9c4f745424941408221826073b07c58a02e6927414131274522f0e179bbd";
-const FIXTURE_PAGE_SHA256: &str = "2bdf6f7f68df6ad2d7c564956b27f1e41bccb01c161a7d2d8857dbc27349fd84";
+const FIXTURE_JSON_SHA256: &str = "d19067e09421a42c94055ac3981099a24998021d62f9b73aade809b2e029f995";
+const FIXTURE_PAGE_SHA256: &str = "f07116823271e59847f60a336d5328583897c748b27e98b968670a138a77b64c";
 
 #[test]
 fn the_sheet_of_a_fixed_match_is_as_it_was() {
@@ -526,6 +526,16 @@ fn a_drawn_round_reads_one_and_a_half_each() {
     assert_eq!(battlebench::viewer::round_score_text(4, 2), "2–1");
     assert_eq!(battlebench::viewer::round_score_text(1, 5), "½–2½");
     assert_eq!(battlebench::viewer::round_score_text(6, 0), "3–0");
+}
+
+#[test]
+fn the_replay_page_and_the_sheet_carry_the_canary() {
+    let (dir, _, _) = played();
+    let line = format!("<!-- {} -->", battlebench::record::CANARY);
+    let (page, _) = battlebench::viewer::match_page(dir).unwrap();
+    assert!(page.starts_with(&format!("<!doctype html>\n{line}\n")), "the replay page");
+    let s = battlebench::sheet::sheet_data(dir).unwrap();
+    assert!(battlebench::sheet::sheet_page(&s, None).starts_with(&format!("<!doctype html>\n{line}\n")), "the sheet");
 }
 
 #[test]

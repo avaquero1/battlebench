@@ -1235,6 +1235,7 @@ pub fn sheet_page(d: &Value, replay_link: Option<&str>) -> String {
     }
     body.push_str("</dl></details>\n");
     TEMPLATE
+        .replace("{{CANARY}}", crate::record::CANARY)
         .replace("{{TITLE}}", &html_escape(&title))
         .replace("{{FONTS}}", &crate::viewer::fonts_css())
         .replace("{{CSS}}", CSS)

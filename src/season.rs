@@ -676,11 +676,12 @@ pub fn page_in(dirs: &[PathBuf], ratings: Option<&Value>, title: &str, out: Opti
     let mut h = String::new();
     write!(
         h,
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+        "<!doctype html>\n<!-- {canary} -->\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
          <meta name=\"color-scheme\" content=\"dark\"><title>{t}</title><style>{fonts}{CSS}</style></head><body><main>\
          <header><span class=\"mark\" aria-hidden=\"true\">✦</span><b>Battle Bench</b><span class=\"meta\">{t}</span></header>",
         t = html_escape(title),
         fonts = fonts_css(),
+        canary = crate::record::CANARY,
     )
     .unwrap();
     match ratings {
