@@ -73,7 +73,7 @@ fn api_and_tools_md_have_the_limits() {
         format!("({} million, {} million)", thousands(l.tick_ops * l.hard_num / l.hard_den / 1_000_000), thousands(l.setup_ops * l.hard_num / l.hard_den / 1_000_000)),
         format!("| Memory | {} MiB", JS_HEAP >> 20),
         format!("| Stack | {} MiB |", l.js_stack >> 20),
-        format!("| Restarts | {} in a round |", l.restarts),
+        format!("| Restarts | {} in a battle |", l.restarts),
         format!("at most {} KiB", l.source_bytes >> 10),
         "Running out of memory can't be caught".into(),
         "It sees `Date.now()` as 0".into(),

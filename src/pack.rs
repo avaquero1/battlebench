@@ -55,7 +55,7 @@ pub fn numbers_table(r: &Rules, l: &Limits) -> String {
     let [x1, y1, x2, y2] = r.zone_final;
     let rows = [
         ("Arena".to_string(), format!("{} × {} tiles; the edge is a wall", r.width, r.height)),
-        ("Tick".into(), format!("1/20 s; a round is at most {} ticks ({} s)", thousands(r.max_ticks as u64), dec(r.max_ticks as i64, 20))),
+        ("Tick".into(), format!("1/20 s; a battle is at most {} ticks ({} s)", thousands(r.max_ticks as u64), dec(r.max_ticks as i64, 20))),
         ("Tank radius, armour".into(), format!("{} tiles; {}", tiles2(r.tank_radius), r.armour)),
         (
             "Top speed ahead, in reverse".into(),

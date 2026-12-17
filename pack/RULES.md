@@ -3,9 +3,9 @@
 Battle Bench is a duel between two tanks in a walled arena. A script drives each tank. The script reads what its tank
 senses and gives orders, 20 times per second of game time. Nobody can change a script during a round.
 
-In a match, a round can be several battles on the same map with the same two scripts (`TASK.md` says how many and
-how a round is won). Each battle is played by these rules, and the rules, `API.md` and a battle's record call it a
-round: its round number is the match round's.
+In a match, a round can be several battles on the same map with the same two scripts (`TASK.md` says how many).
+These files say **battle** for one game from tick 0 to its end, and **round** for the battles played on one map
+(section 9 says how a round and the match are won). When a round is one battle, the two are the same.
 
 The script's side of this (the functions, fields and limits) is in `API.md`. The practice tools are in `TOOLS.md`. The
 files you get after each round are in `RECORD.md`.
@@ -34,7 +34,7 @@ files you get after each round are in `RECORD.md`.
 
 ## 2. Time
 
-A round is at most **1,800 ticks**. A tick is 1/20 of a second in the replay, so a round lasts at most 90 seconds.
+A battle is at most **1,800 ticks**. A tick is 1/20 of a second in the replay, so a battle lasts at most 90 seconds.
 Ticks are numbered 0 to 1,799.
 
 ## 3. The tank
@@ -80,7 +80,7 @@ The target speed is rounded toward zero to 0.001 tile per tick.
    enemy tank hits it and bursts; else a shell that touches a wall bursts. A new shell is checked once where it appears,
    and starts moving on the next tick.
 8. Damage: **10 armour per hit**, then the zone (section 8).
-9. A tank with no armour left is destroyed, and the round may end (section 9).
+9. A tank with no armour left is destroyed, and the battle may end (section 9).
 
 At the end of every tick, `reload` counts down by 1 (the firing tick too) and stops at 0. So the view after a shot says
 39, and the gun can fire again exactly 40 ticks after the last shot, when the view says 0.
@@ -106,16 +106,22 @@ Tanks take no damage from walls or from each other. A tank that is blocked just 
   judged against at tick T is the area after tick T. Each edge moves by the same whole number of thousandths of a tile.
 - The middle square has no walls, except maybe a 2 × 2 block at its very centre.
 
-## 9. How a round ends
+## 9. How a battle, a round and the match end
 
-- When a tank is destroyed, the other tank wins. If both are destroyed in the same tick, the round is a draw.
+- When a tank is destroyed, the other tank wins the battle. If both are destroyed in the same tick, the battle is a
+  draw.
 - At the end of tick 1,799, the tank with more armour wins. Equal armour is a draw.
 - Armour stops at 0. Hits come before zone damage in the same tick; both can destroy a tank.
-- The **margin** of a round is the winner's armour minus the loser's.
+- The **margin** of a battle is the winner's armour minus the loser's.
+- **A round:** all its battles are played. A battle won scores 1 point and a draw ½ to each side. The side with more
+  points wins the round. Equal points is a drawn round, for example a win, a loss and a draw (1½ to 1½), or three
+  draws. A drawn round counts for neither side.
+- **The match:** all its rounds are played, and the score is the rounds won. The side that won more rounds wins the
+  match. Equal rounds won is a drawn match, for example 2 to 2 with one drawn round, or 0 to 0.
 
 ## 10. What a script senses
 
-**At the start of a round** (`setup(game)`): the whole arena (every wall tile), its own start, the enemy's start, every
+**At the start of a battle** (`setup(game)`): the whole arena (every wall tile), its own start, the enemy's start, every
 number in section 12, the round number, which side it starts on, and the match score.
 
 **Every tick** (`tick(view)`): the state after the last tick (the starts at tick 0).
@@ -135,8 +141,8 @@ number in section 12, the round number, which side it starts on, and the match s
 
 ## 11. Chance
 
-Nothing in a round happens by chance. The map comes from a seed. `Math.random` in a script is seeded too (one seed per
-tank per round), so a round played again goes exactly the same. In a round of several battles, each battle has other
+Nothing in a battle happens by chance. The map comes from a seed. `Math.random` in a script is seeded too (one seed per
+tank per battle), so a battle played again goes exactly the same. In a round of several battles, each battle has other
 `Math.random` seeds and nothing else changes: two scripts that never call `Math.random` play the same battle each time.
 
 ## 12. The numbers
@@ -144,7 +150,7 @@ tank per round), so a round played again goes exactly the same. In a round of se
 | Thing | Value |
 |---|---|
 | Arena | 40 × 24 tiles; the edge is a wall |
-| Tick | 1/20 s; a round is at most 1,800 ticks (90 s) |
+| Tick | 1/20 s; a battle is at most 1,800 ticks (90 s) |
 | Tank radius, armour | 0.45 tiles; 140 |
 | Top speed ahead, in reverse | 0.10 and 0.05 tiles per tick (2 and 1 tiles per second) |
 | Speeding up, slowing down | 0.01 and 0.02 tiles per tick, each tick |

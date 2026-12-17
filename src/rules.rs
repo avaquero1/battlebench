@@ -5,7 +5,7 @@
 pub struct Rules {
     pub width: i64,          // tiles
     pub height: i64,         // tiles
-    pub max_ticks: u32,      // a round is at most this many ticks
+    pub max_ticks: u32,      // a battle is at most this many ticks
     pub tank_radius: i64,    // milli
     pub armour: i32,
     pub speed_ahead: i64,    // milli per tick at drive 1

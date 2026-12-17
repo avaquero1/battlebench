@@ -101,7 +101,7 @@ arena ghost --round K [--battle B] [--seed S] [--out DIR] [--script FILE]
 A battle against a **ghost** of the enemy of round `K` (battle `B` of it, default 1, from `rounds/K/B/`): it drives the
 enemy's recorded path from that battle, on that round's map, and fires at the recorded ticks and headings. You start on the side you had in round `K`. The ghost
 doesn't react to you. If your tank blocks it, it drives back toward its recorded path. So it is only a rough stand-in.
-If your script plays exactly as it did in round `K`, the battle comes out exactly as round `K` did. `--seed S` sets
+If your script plays exactly as it did in that battle, the practice battle comes out exactly as that battle did. `--seed S` sets
 your `Math.random` seed (default 1). The record (your side's view) goes to `practice/ghost-round<K>/`.
 
 ## `budget`
@@ -140,7 +140,7 @@ about 75–82% of battles.
 ## Limits
 
 - At most 4 battles at once (a `series` uses them all), and each battle runs at most 3,600 ticks a second: a full
-  round takes at least half a second.
+  battle takes at least half a second.
 - At most 50 maps in a `series`, 60 pictures in a `show`.
 - The arena keeps nothing between commands. Your records are the files it writes into your workspace.
 

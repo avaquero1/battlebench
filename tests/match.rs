@@ -284,6 +284,12 @@ fn a_round_goes_to_more_battle_points() {
     // the side's summary.md: after the round west leads 2-0, east starts round 3
     let md = battlebench::runner::round_md(&r, Some(1));
     assert!(md.contains("Match: you 0, the enemy 2. Round 3: you start west."), "{md}");
+    // a win, a loss and a draw: 1½ each, a drawn round, which counts for neither side
+    let r = round_summary(2, 5, [1, 0], &[battle(Some("west")), battle(Some("east")), battle(None)]);
+    assert_eq!((r["result"]["winner"].clone(), r["result"]["points"].clone()), (Value::Null, serde_json::json!({"west": "1.5", "east": "1.5"})));
+    assert!(battlebench::runner::round_md(&r, None).contains("A draw on points (west 1.5, east 1.5)."));
+    assert!(round_sentence(&r, 0).starts_with("a draw on points, 1.5 to 1.5."));
+    assert!(battlebench::runner::round_md(&r, Some(0)).contains("Match: you 1, the enemy 0."), "the score stays as it was");
 }
 
 /// A house match of two `still` bots (deal bb1), played once for the tests below. Two still bots are the same script
@@ -291,6 +297,23 @@ fn a_round_goes_to_more_battle_points() {
 fn still_match() -> &'static PathBuf {
     static M: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     M.get_or_init(|| play_deal("house:still", "house:still", "still-v-still", "bb1").0)
+}
+
+#[test]
+fn a_round_and_a_match_level_on_points_are_draws() {
+    let out = still_match();
+    let r = json(&out.join("result.json"));
+    // all rounds level on points (1½ to 1½) are drawn rounds; a match level on rounds won (0 to 0) is a draw
+    assert_eq!((r["winner"].as_str(), r["score"].clone()), (Some("draw"), serde_json::json!({"A": 0, "B": 0})), "{r:#}");
+    for k in 1..=5 {
+        let round = json(&out.join(format!("rounds/{k}/summary.json")));
+        assert_eq!(round["result"]["winner"], Value::Null, "round {k}");
+        assert_eq!(round["result"]["points"], serde_json::json!({"west": "1.5", "east": "1.5"}), "round {k}");
+        let md = std::fs::read_to_string(out.join(format!("rounds/{k}/summary.md"))).unwrap();
+        assert!(md.contains("A draw on points (west 1.5, east 1.5)."), "{md}");
+    }
+    let md = std::fs::read_to_string(out.join("summary.md")).unwrap();
+    assert!(md.contains("A 0 : 0 B"), "{md}");
 }
 
 #[test]
