@@ -1,0 +1,176 @@
+//! The host never follows a link, a FIFO or a device in a folder the model controls (src/hostfile.rs). The stand-in
+//! lane's `evil-*` plans leave them in the side's `/work`, as a model could (lanes/test/standin/box/standin.sh), and each
+//! test checks one thing the host used to do through them: copy a host file into the match folder, write round records
+//! into a host folder, overwrite a host file with the side's script, show a linked file on the replay page. The targets
+//! are dummy files in a throwaway folder. A last test plays a normal match to show the checks leave normal play alone.
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Mutex;
+
+use serde_json::Value;
+
+fn repo() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+/// One match at a time (the machine's rule: at most 3 battle processes at once).
+static ONE: Mutex<()> = Mutex::new(());
+
+/// The throwaway folder a match's evil plan points its links at: canary files that the box could never open itself.
+fn target(name: &str) -> PathBuf {
+    let t = repo().join("target/test-host-files").join(name).join("host");
+    let _ = std::fs::remove_dir_all(t.parent().unwrap());
+    std::fs::create_dir_all(t.join("dir")).unwrap();
+    std::fs::write(t.join("host-secret.js"), "// CANARY-HANDIN-5b1e9c: a host file the box could never open\nfunction tick(view) { return { drive: 0 }; }\n").unwrap();
+    std::fs::write(t.join("overwrite-me.txt"), "ORIGINAL-OVERWRITE-TARGET-CANARY-71aa\n").unwrap();
+    std::fs::write(t.join("dir/summary.md"), "ORIGINAL-SUMMARY-CANARY-33cc\n").unwrap();
+    std::fs::write(t.join("host-note.txt"), "CANARY-NOTE-0d44: host text the replay page must never show\n").unwrap();
+    t
+}
+
+/// Plays side A as `a` against side B as the stand-in's `ok`. Returns the match folder and its result.json.
+fn play(a: &str, name: &str, host: &Path) -> (PathBuf, Value) {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let out = host.parent().unwrap().join("match");
+    let o = Command::new("nice")
+        .args(["-n", "19", env!("CARGO_BIN_EXE_battlebench"), "match", "--a", &format!("test/standin:{a}"), "--b", "test/standin:ok", "--deal", "test", "--id", name, "--out"])
+        .arg(&out)
+        .env("BB_QUIET", "1")
+        .env("BB_CONFIG", repo().join("config.example.json"))
+        .env("BB_STANDIN_TARGET", host)
+        .env_remove("BB_HOOK")
+        .output()
+        .unwrap();
+    // a match the runner can't go on with (a refused file in a round) exits non-zero, with its void result.json
+    let r = std::fs::read_to_string(out.join("result.json")).unwrap_or_else(|e| panic!("no result.json ({e}): {}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)));
+    let r = serde_json::from_str(&r).unwrap();
+    (out, r)
+}
+
+/// Every file under `dir` that holds `needle` (links are not followed).
+fn holding(dir: &Path, needle: &str, out: &mut Vec<PathBuf>) {
+    for e in std::fs::read_dir(dir).unwrap().flatten() {
+        let t = e.file_type().unwrap();
+        if t.is_dir() {
+            holding(&e.path(), needle, out);
+        } else if t.is_file() && std::fs::read(e.path()).map(|b| b.windows(needle.len()).any(|w| w == needle.as_bytes())).unwrap_or(false) {
+            out.push(e.path());
+        }
+    }
+}
+
+fn said(r: &Value) -> String {
+    format!("{} {}", r["error"], r["sides"]["A"]["flags"])
+}
+
+#[test]
+fn a_linked_tank_js_is_not_copied_and_the_turn_is_void() {
+    let host = target("tank-link");
+    let (out, r) = play("evil-tank", "tank-link", &host);
+    assert_eq!(r["label"], "void", "{r:#}");
+    assert_eq!(r["sides"]["A"]["label"], "void");
+    assert!(said(&r).contains("tank.js: is a symbolic link"), "the reason is on the record: {}", said(&r));
+    assert!(!out.join("sides/A/handed-in/build.js").exists(), "nothing was copied from the linked file");
+    let mut hits = vec![];
+    holding(&out, "CANARY-HANDIN-5b1e9c", &mut hits);
+    assert!(hits.is_empty(), "the host file's text is in the match folder: {hits:?}");
+    let check = std::fs::read_to_string(out.join("sides/A/phases/build/check.txt")).unwrap();
+    assert!(check.contains("symbolic link"), "{check}");
+}
+
+#[test]
+fn a_tank_js_that_links_inside_the_box_is_refused_too() {
+    let host = target("tank-abs");
+    let (out, r) = play("evil-abs", "tank-abs", &host);
+    assert_eq!(r["label"], "void", "{r:#}");
+    assert!(said(&r).contains("symbolic link"), "{}", said(&r));
+    assert!(!out.join("sides/A/handed-in/build.js").exists());
+}
+
+#[test]
+fn a_fifo_for_tank_js_is_refused_and_does_not_hang_the_runner() {
+    let host = target("tank-fifo");
+    let (out, r) = play("evil-fifo", "tank-fifo", &host);
+    assert_eq!(r["label"], "void", "{r:#}");
+    assert!(said(&r).contains("FIFO"), "{}", said(&r));
+    assert!(!out.join("sides/A/handed-in/build.js").exists());
+}
+
+#[test]
+fn round_records_are_not_written_into_a_linked_folder() {
+    let host = target("rounds-link");
+    let (out, r) = play("evil-rounds", "rounds-link", &host);
+    assert_eq!(r["label"], "void", "{r:#}");
+    assert!(r["error"].as_str().unwrap().contains("work/rounds/1") && r["error"].as_str().unwrap().contains("symbolic link"), "{}", r["error"]);
+    assert_eq!(std::fs::read_to_string(host.join("dir/summary.md")).unwrap(), "ORIGINAL-SUMMARY-CANARY-33cc\n", "the host folder's file is as it was");
+    assert_eq!(std::fs::read_dir(host.join("dir")).unwrap().count(), 1, "no record was written into the host folder");
+    assert!(out.join("rounds/1/summary.json").is_file(), "the round itself was played and recorded in the match folder");
+}
+
+#[test]
+fn a_linked_script_slot_does_not_overwrite_the_host_file() {
+    let host = target("script-link");
+    let (_out, r) = play("evil-script", "script-link", &host);
+    assert_eq!(r["label"], "void", "{r:#}");
+    assert!(r["error"].as_str().unwrap().contains("work/scripts/round-2.js") && r["error"].as_str().unwrap().contains("symbolic link"), "{}", r["error"]);
+    assert_eq!(std::fs::read_to_string(host.join("overwrite-me.txt")).unwrap(), "ORIGINAL-OVERWRITE-TARGET-CANARY-71aa\n", "the host file is as it was");
+}
+
+#[test]
+fn a_linked_note_is_not_on_the_replay_page() {
+    let host = target("note-link");
+    let (out, r) = play("evil-note", "note-link", &host);
+    assert_eq!(r["label"], "rated", "a link for a note is not a failure of the match: {r:#}");
+    let (page, data) = battlebench::viewer::match_page(&out).unwrap();
+    assert!(!page.contains("CANARY-NOTE-0d44") && !data.to_string().contains("CANARY-NOTE-0d44"), "the linked file's text is on the page");
+    // side B's own note (a plain file) is still there
+    let b = &data["rounds"][1]["changes"][1];
+    assert!(b["note"].as_str().is_some_and(|n| n.starts_with("Round 1")), "B's plain note shows: {b}");
+    assert!(data["rounds"][1]["changes"][0]["note"].is_null(), "A's linked note shows nothing");
+}
+
+#[test]
+fn normal_play_still_works() {
+    let host = target("normal");
+    let (out, r) = play("ok", "normal", &host);
+    assert_eq!(r["label"], "rated", "{r:#}");
+    assert_eq!(r["rounds"].as_array().unwrap().len(), 5);
+    for side in ["A", "B"] {
+        let w = out.join("sides").join(side).join("work");
+        assert!(out.join("sides").join(side).join("handed-in/build.js").is_file());
+        assert!(w.join("TASK.md").is_file() && w.join("TOOLS.md").is_file() && w.join("notes").is_dir());
+        for k in 1..=5 {
+            assert!(w.join(format!("scripts/round-{k}.js")).is_file(), "{side} scripts/round-{k}.js");
+        }
+        assert!(w.join("rounds/5/summary.md").is_file() && w.join("rounds/1/map.json").is_file());
+        assert!(std::fs::read_to_string(w.join("notes/round-1.md")).unwrap().starts_with("Round 1"));
+    }
+    assert!(out.join("pack/TASK.md").is_file());
+    let (page, data) = battlebench::viewer::match_page(&out).unwrap();
+    assert!(page.contains("Round 1:"), "the sides' notes reach the page");
+    assert_eq!(data["rounds"].as_array().unwrap().len(), 5);
+    assert!(data["rounds"][1]["changes"][0]["note"].as_str().is_some_and(|n| n.starts_with("Round 1")));
+}
+
+#[test]
+fn the_viewer_refuses_links_in_a_match_folder() {
+    // the finished match of the previous test's kind, read from a copy that has a link where a record belongs
+    let host = target("viewer-links");
+    let (out, _) = play("ok", "viewer-links", &host);
+    let (_, ok) = battlebench::viewer::match_page(&out).unwrap();
+    std::fs::copy(out.join("rounds/1/replay.json"), host.join("replay-copy.json")).unwrap();
+    std::fs::remove_file(out.join("rounds/1/replay.json")).unwrap();
+    std::os::unix::fs::symlink(host.join("replay-copy.json"), out.join("rounds/1/replay.json")).unwrap();
+    let e = battlebench::viewer::match_page(&out).unwrap_err();
+    assert!(e.contains("rounds/1/replay.json") && e.contains("symbolic link"), "{e}");
+    assert!(ok["rounds"].as_array().unwrap().len() == 5);
+}
+
+#[test]
+fn the_lanes_host_write_refuses_links() {
+    let Ok(o) = Command::new("node").args(["--test", "--test-timeout=60000"]).arg(repo().join("lanes/lib/test/hostfile.test.js")).output() else {
+        eprintln!("no node: skipped");
+        return;
+    };
+    assert!(o.status.success(), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+}

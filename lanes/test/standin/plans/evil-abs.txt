@@ -1,0 +1,2 @@
+# evil-abs: see box/standin.sh
+build main evil-abs

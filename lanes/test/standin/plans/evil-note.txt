@@ -1,0 +1,2 @@
+# evil-note: see box/standin.sh
+break-1 main evil-note

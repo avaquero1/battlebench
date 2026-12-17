@@ -23,6 +23,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
+const { writeHostFile } = require('./hostfile');
 const sockets = require('./sock');
 
 const LIB = __dirname;
@@ -166,9 +167,8 @@ async function turn(login) {
     const version = (ver.stdout || '').trim().split(' ')[0] || null;
     if (lane.cli.version && version !== lane.cli.version) return fail(`the CLI says ${version}, the lane pins ${lane.cli.version}`);
 
-    const configDir = path.join(E.BB_SIDE, 'home', '.claude');
-    fs.mkdirSync(configDir, { recursive: true });
-    fs.writeFileSync(path.join(configDir, 'settings.json'), JSON.stringify(SETTINGS, null, 1) + '\n');
+    // home/ is the model's (read-write in its box): a link or a FIFO it left there is refused, never followed
+    try { writeHostFile(path.join(E.BB_SIDE, 'home'), '.claude/settings.json', JSON.stringify(SETTINGS, null, 1) + '\n'); } catch (e) { return fail(`home/${e.message}`); }
 
     const sessionFile = path.join(STATE, 'session.json');
     let resumeId = null;

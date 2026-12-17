@@ -1,0 +1,2 @@
+# evil-script: see box/standin.sh
+build main evil-script

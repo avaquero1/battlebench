@@ -26,7 +26,7 @@ case "$what" in
 esac
 req
 if [ "$what" = money ]; then ( while :; do req; sleep 0.2; done ) & fi
-"$BB_BOX_EXE" box "$BB_SIDE" --ro-at "$here/box" /opt/lane --env "BB_DO=$what" --env "BB_PHASE=$BB_PHASE" \
+"$BB_BOX_EXE" box "$BB_SIDE" --ro-at "$here/box" /opt/lane --env "BB_DO=$what" --env "BB_STANDIN_TARGET=${BB_STANDIN_TARGET:-}" --env "BB_PHASE=$BB_PHASE" \
   --env "BB_TURN=$BB_TURN" -- /bin/bash /opt/lane/standin.sh < "$BB_PROMPT" &
 box=$!
 trap 'kill -INT "$box" 2>/dev/null; wait "$box"; exit 0' INT

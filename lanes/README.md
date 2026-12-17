@@ -26,6 +26,12 @@ other than the side's). Each `request` line also has the model the response repo
 variables only it gets. A plan lane's `window_weight` (per model) splits a window two of its sides share: each side's
 real charge is its share of the window (`result.json` sides' `window`).
 
+**The side's folders are the model's.** `work/` and `home/` of a side are read-write in its box, so the model can leave a
+symbolic link, a FIFO or a device where the host expects a plain file. The host never follows one (`src/hostfile.rs`,
+`lanes/lib/hostfile.js`): a lane that writes into `$BB_SIDE/home` or `work` follows the same rule (the Claude lane ends the turn with 75 when it is refused). The
+runner takes `work/tank.js` only as a plain file (a link there voids the turn, with the reason in `check.txt` and the
+flags), and refuses to write a round's records or script into a link (the match is void, with the reason).
+
 ## The tool log
 
 The season report's Grounded column (design 5.7) reads each turn's lane output (`phases/<phase>/lane.out`, the lane's

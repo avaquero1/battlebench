@@ -1,0 +1,330 @@
+//! The host's reads and writes inside a folder the model controls (a side's `work/` or `home/`) or inside a match
+//! folder. A model can leave a symbolic link, a FIFO or a device where the host expects a plain file, and `fs::copy`,
+//! `fs::write` and `read_to_string` follow a link: the host would then write its own files, or show a file the model
+//! can't open. Everything that touches such a folder goes through this module instead.
+//!
+//! The rule: below `base`, every part of the path must be a real folder, and the last part a regular file or a real
+//! folder. A link, a FIFO, a socket, a device, `..` or an absolute `rel` is refused with a reason that names the path.
+//! `base` itself is the host's choice and may be a link (`matches/latest`). The check is an `lstat` of every part,
+//! then the open uses `O_NOFOLLOW` and `O_NONBLOCK`, and the opened file's real path (`/proc/self/fd`) must be the
+//! path asked for under `base`'s real path, so a folder swapped for a link between the check and the open is caught
+//! (a write that was caught this way may have created an empty file in the folder the link points to). The box does not
+//! run while the runner copies a hand-in or a round's records; the viewer may read a match that is still being played.
+
+use std::ffi::OsString;
+use std::fs::{File, Metadata, OpenOptions};
+use std::io::{self, Read};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+use std::path::{Component, Path, PathBuf};
+
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+const O_NOFOLLOW: i32 = 0o100000;
+#[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
+const O_NOFOLLOW: i32 = 0o400000;
+const O_NONBLOCK: i32 = 0o4000;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Want {
+    File,
+    Dir,
+    /// A regular file that may not exist yet (the parts before it must be real folders, or missing).
+    NewFile,
+    /// A real folder that may not exist yet.
+    NewDir,
+}
+
+fn what(m: &Metadata) -> &'static str {
+    let t = m.file_type();
+    if t.is_symlink() {
+        "a symbolic link"
+    } else if t.is_fifo() {
+        "a FIFO"
+    } else if t.is_socket() {
+        "a socket"
+    } else if t.is_block_device() || t.is_char_device() {
+        "a device"
+    } else if t.is_dir() {
+        "a folder"
+    } else {
+        "a file"
+    }
+}
+
+fn refuse(rel: &Path, why: &str) -> String {
+    format!("{}: {why} (refused: the host takes only plain files and folders inside the folder)", rel.display())
+}
+
+/// The names in `rel`, or why it isn't a path inside its base.
+fn names(rel: &Path) -> Result<Vec<OsString>, String> {
+    let mut v = vec![];
+    for c in rel.components() {
+        match c {
+            Component::Normal(n) => v.push(n.to_os_string()),
+            Component::CurDir => {}
+            Component::ParentDir => return Err(refuse(rel, "leaves the folder (..)")),
+            Component::RootDir | Component::Prefix(_) => return Err(refuse(rel, "is an absolute path")),
+        }
+    }
+    Ok(v)
+}
+
+/// `base/rel` and what `lstat` said about its last part (None: it is not there, and `want` allowed that).
+fn check(base: &Path, rel: &Path, want: Want) -> Result<(PathBuf, Option<Metadata>), String> {
+    let parts = names(rel)?;
+    let mut p = base.to_path_buf();
+    let mut shown = PathBuf::new();
+    for (i, n) in parts.iter().enumerate() {
+        p.push(n);
+        shown.push(n);
+        let last = i + 1 == parts.len();
+        match std::fs::symlink_metadata(&p) {
+            Ok(m) if last => {
+                let ok = match want {
+                    Want::File | Want::NewFile => m.is_file(),
+                    Want::Dir | Want::NewDir => m.is_dir(),
+                };
+                return if ok { Ok((p, Some(m))) } else { Err(refuse(&shown, &format!("is {}", what(&m)))) };
+            }
+            Ok(m) if m.is_dir() => {}
+            Ok(m) => return Err(refuse(&shown, &format!("is {}, not a folder", what(&m)))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound && matches!(want, Want::NewFile | Want::NewDir) => {
+                for n in &parts[i + 1..] {
+                    p.push(n);
+                }
+                return Ok((p, None));
+            }
+            Err(e) => return Err(refuse(&shown, &e.to_string())),
+        }
+    }
+    // rel is empty: the base itself
+    match std::fs::metadata(base) {
+        Ok(m) if m.is_dir() && matches!(want, Want::Dir | Want::NewDir) => Ok((p, None)),
+        Ok(_) => Err(refuse(rel, "is not a file")),
+        Err(e) => Err(refuse(rel, &e.to_string())),
+    }
+}
+
+/// `base/rel` when it is a regular file inside `base`.
+pub fn host_file(base: &Path, rel: impl AsRef<Path>) -> Result<PathBuf, String> {
+    check(base, rel.as_ref(), Want::File).map(|c| c.0)
+}
+
+/// `base/rel` when it is a real folder inside `base` (an empty `rel` is `base`).
+pub fn host_dir(base: &Path, rel: impl AsRef<Path>) -> Result<PathBuf, String> {
+    check(base, rel.as_ref(), Want::Dir).map(|c| c.0)
+}
+
+/// Opens `base/rel` for reading: a regular file inside `base`, checked, never a link, never waiting on a FIFO.
+pub fn open_host_file(base: &Path, rel: impl AsRef<Path>) -> Result<File, String> {
+    let rel = rel.as_ref();
+    let (p, m) = check(base, rel, Want::File)?;
+    let m = m.expect("a file that exists");
+    let f = OpenOptions::new().read(true).custom_flags(O_NOFOLLOW | O_NONBLOCK).open(&p).map_err(|e| refuse(rel, &e.to_string()))?;
+    let o = f.metadata().map_err(|e| refuse(rel, &e.to_string()))?;
+    if !o.is_file() || (o.dev(), o.ino()) != (m.dev(), m.ino()) {
+        return Err(refuse(rel, "changed while it was opened"));
+    }
+    opened_here(&f, base, rel)?;
+    Ok(f)
+}
+
+/// The text of `base/rel`, at most `max` bytes of it (bytes that aren't UTF-8 become U+FFFD).
+pub fn read_host_text(base: &Path, rel: impl AsRef<Path>, max: u64) -> Result<String, String> {
+    let rel = rel.as_ref();
+    let mut s = vec![];
+    open_host_file(base, rel)?.take(max).read_to_end(&mut s).map_err(|e| refuse(rel, &e.to_string()))?;
+    Ok(String::from_utf8_lossy(&s).into_owned())
+}
+
+/// Creates (or empties) the regular file `base/rel` and opens it for writing. Missing folders on the way are made.
+pub fn create_host_file(base: &Path, rel: impl AsRef<Path>) -> Result<File, String> {
+    let rel = rel.as_ref();
+    let (p, m) = check(base, rel, Want::NewFile)?;
+    if m.is_none() {
+        make_dirs(base, rel.parent().unwrap_or(Path::new("")))?;
+    }
+    let f = OpenOptions::new().write(true).create(true).truncate(false).custom_flags(O_NOFOLLOW | O_NONBLOCK).open(&p).map_err(|e| refuse(rel, &e.to_string()))?;
+    let o = f.metadata().map_err(|e| refuse(rel, &e.to_string()))?;
+    if !o.is_file() {
+        return Err(refuse(rel, "changed while it was opened"));
+    }
+    opened_here(&f, base, rel)?;
+    f.set_len(0).map_err(|e| refuse(rel, &e.to_string()))?;
+    Ok(f)
+}
+
+/// The open file really is `rel` under `base`'s real path: no folder on the way turned into a link since the check.
+fn opened_here(f: &File, base: &Path, rel: &Path) -> Result<(), String> {
+    use std::os::unix::io::AsRawFd;
+    let real = std::fs::read_link(format!("/proc/self/fd/{}", f.as_raw_fd())).map_err(|e| refuse(rel, &e.to_string()))?;
+    let mut want = std::fs::canonicalize(base).map_err(|e| refuse(rel, &e.to_string()))?;
+    want.extend(names(rel)?);
+    if real == want {
+        Ok(())
+    } else {
+        Err(refuse(rel, "changed while it was opened"))
+    }
+}
+
+/// Writes `bytes` to the regular file `base/rel`.
+pub fn write_host_file(base: &Path, rel: impl AsRef<Path>, bytes: impl AsRef<[u8]>) -> Result<(), String> {
+    use std::io::Write;
+    let rel = rel.as_ref();
+    create_host_file(base, rel)?.write_all(bytes.as_ref()).map_err(|e| refuse(rel, &e.to_string()))
+}
+
+/// Makes the folder `base/rel` and the ones before it. A part that exists must be a real folder.
+pub fn make_dirs(base: &Path, rel: impl AsRef<Path>) -> Result<PathBuf, String> {
+    let rel = rel.as_ref();
+    let (p, m) = check(base, rel, Want::NewDir)?;
+    if m.is_none() {
+        let mut at = base.to_path_buf();
+        for n in names(rel)? {
+            at.push(&n);
+            match std::fs::create_dir(&at) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    check(base, at.strip_prefix(base).unwrap(), Want::Dir)?;
+                }
+                Err(e) => return Err(refuse(rel, &e.to_string())),
+            }
+        }
+    }
+    Ok(p)
+}
+
+/// Copies the host's file `from` to `base/rel`. `from` is the host's own (a pack file, a round's record).
+pub fn copy_into(from: &Path, base: &Path, rel: impl AsRef<Path>) -> Result<(), String> {
+    let rel = rel.as_ref();
+    let mut src = File::open(from).map_err(|e| format!("{}: {e}", from.display()))?;
+    let mut dst = create_host_file(base, rel)?;
+    io::copy(&mut src, &mut dst).map_err(|e| refuse(rel, &e.to_string()))?;
+    Ok(())
+}
+
+/// Copies the host's file `base/rel` (a model's file) to `to`, a path of the host's own.
+pub fn copy_out(base: &Path, rel: impl AsRef<Path>, to: &Path) -> Result<(), String> {
+    let mut src = open_host_file(base, rel)?;
+    let mut dst = File::create(to).map_err(|e| format!("{}: {e}", to.display()))?;
+    io::copy(&mut src, &mut dst).map_err(|e| format!("{}: {e}", to.display()))?;
+    Ok(())
+}
+
+/// Copies the host's folder `from` to `base/rel`. A part of the source that is not a plain file or folder is refused too.
+pub fn copy_tree_into(from: &Path, base: &Path, rel: impl AsRef<Path>) -> Result<(), String> {
+    let rel = rel.as_ref();
+    make_dirs(base, rel)?;
+    for e in std::fs::read_dir(from).map_err(|e| format!("{}: {e}", from.display()))? {
+        let e = e.map_err(|e| e.to_string())?;
+        let t = e.file_type().map_err(|e| e.to_string())?;
+        let to = rel.join(e.file_name());
+        if t.is_dir() {
+            copy_tree_into(&e.path(), base, to)?;
+        } else if t.is_file() {
+            copy_into(&e.path(), base, to)?;
+        } else {
+            return Err(format!("{}: not a plain file or folder (refused)", e.path().display()));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("bb-hostfile-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn mkfifo(p: &Path) {
+        let ok = std::process::Command::new("mkfifo").arg(p).status().map(|s| s.success()).unwrap_or(false);
+        assert!(ok, "mkfifo");
+    }
+
+    #[test]
+    fn plain_files_and_folders_pass() {
+        let b = tmp("plain");
+        std::fs::create_dir_all(b.join("a/b")).unwrap();
+        std::fs::write(b.join("a/b/f.txt"), "hello").unwrap();
+        assert_eq!(read_host_text(&b, "a/b/f.txt", 100).unwrap(), "hello");
+        assert_eq!(read_host_text(&b, "./a/./b/f.txt", 3).unwrap(), "hel");
+        assert_eq!(host_dir(&b, "a/b").unwrap(), b.join("a/b"));
+        assert_eq!(host_dir(&b, "").unwrap(), b);
+        write_host_file(&b, "x/y/z.txt", "new").unwrap();
+        assert_eq!(std::fs::read_to_string(b.join("x/y/z.txt")).unwrap(), "new");
+        write_host_file(&b, "x/y/z.txt", "again").unwrap();
+        assert_eq!(std::fs::read_to_string(b.join("x/y/z.txt")).unwrap(), "again");
+        assert!(host_file(&b, "a/b").is_err(), "a folder is not a file");
+        assert!(host_file(&b, "nope").unwrap_err().contains("nope"));
+    }
+
+    #[test]
+    fn a_base_that_is_itself_a_link_is_the_hosts_choice() {
+        let b = tmp("baselink");
+        std::fs::create_dir_all(b.join("real")).unwrap();
+        std::fs::write(b.join("real/f"), "x").unwrap();
+        symlink(b.join("real"), b.join("latest")).unwrap();
+        assert_eq!(read_host_text(&b.join("latest"), "f", 10).unwrap(), "x");
+    }
+
+    #[test]
+    fn links_fifos_and_paths_out_of_the_base_are_refused() {
+        let b = tmp("refuse");
+        let outside = tmp("refuse-outside");
+        std::fs::write(outside.join("secret.txt"), "SECRET").unwrap();
+        std::fs::create_dir_all(outside.join("dir")).unwrap();
+        std::fs::create_dir_all(b.join("work")).unwrap();
+        symlink(outside.join("secret.txt"), b.join("work/f.js")).unwrap();
+        symlink(outside.join("dir"), b.join("work/d")).unwrap();
+        symlink("f.js", b.join("work/in-box.js")).unwrap();
+        mkfifo(&b.join("work/fifo.js"));
+        let e = read_host_text(&b, "work/f.js", 100).unwrap_err();
+        assert!(e.contains("work/f.js") && e.contains("symbolic link"), "{e}");
+        assert!(read_host_text(&b, "work/in-box.js", 100).unwrap_err().contains("symbolic link"), "a link inside the base is refused too");
+        assert!(read_host_text(&b, "work/d/anything", 100).unwrap_err().contains("work/d: is a symbolic link, not a folder"));
+        assert!(host_dir(&b, "work/d").unwrap_err().contains("symbolic link"));
+        assert!(read_host_text(&b, "work/fifo.js", 100).unwrap_err().contains("FIFO"), "a FIFO is refused, not waited on");
+        assert!(open_host_file(&b, "../refuse-outside/secret.txt").unwrap_err().contains("leaves the folder"));
+        assert!(open_host_file(&b, "/etc/passwd").unwrap_err().contains("absolute"));
+        assert!(open_host_file(&b, "work/../../x").unwrap_err().contains("leaves the folder"));
+        assert!(open_host_file(&b, "/dev/null").is_err());
+    }
+
+    #[test]
+    fn a_write_never_goes_through_a_link() {
+        let b = tmp("write");
+        let outside = tmp("write-outside");
+        std::fs::write(outside.join("target.txt"), "ORIGINAL").unwrap();
+        std::fs::create_dir_all(outside.join("dir")).unwrap();
+        std::fs::create_dir_all(b.join("work")).unwrap();
+        symlink(outside.join("target.txt"), b.join("work/s.js")).unwrap();
+        symlink(outside.join("dir"), b.join("work/rounds")).unwrap();
+        assert!(write_host_file(&b, "work/s.js", "EVIL").unwrap_err().contains("symbolic link"));
+        assert!(write_host_file(&b, "work/rounds/1/a.txt", "EVIL").unwrap_err().contains("work/rounds"));
+        let src = b.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.txt"), "A").unwrap();
+        assert!(copy_tree_into(&src, &b, "work/rounds").unwrap_err().contains("symbolic link"));
+        assert!(make_dirs(&b, "work/rounds/1").is_err());
+        assert_eq!(std::fs::read_to_string(outside.join("target.txt")).unwrap(), "ORIGINAL");
+        assert_eq!(std::fs::read_dir(outside.join("dir")).unwrap().count(), 0, "nothing was written into the linked folder");
+    }
+
+    #[test]
+    fn copy_tree_copies_a_plain_tree_and_refuses_a_link_in_the_source() {
+        let b = tmp("tree");
+        let src = b.join("src");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::write(src.join("a.txt"), "A").unwrap();
+        std::fs::write(src.join("sub/b.txt"), "B").unwrap();
+        copy_tree_into(&src, &b, "out/copy").unwrap();
+        assert_eq!(std::fs::read_to_string(b.join("out/copy/sub/b.txt")).unwrap(), "B");
+        symlink("a.txt", src.join("l")).unwrap();
+        assert!(copy_tree_into(&src, &b, "out/copy2").unwrap_err().contains("not a plain file"));
+    }
+}

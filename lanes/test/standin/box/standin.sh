@@ -27,6 +27,20 @@ case "$BB_DO" in
     fi
     run 'arena check | head -1'
     run budget ;;
+  # What a model could do to the host through its own folder: it leaves a link or a FIFO where the host reads or writes
+  # (tests/host_files.rs). $BB_STANDIN_TARGET is a throwaway folder of the test's, with canary files in it.
+  evil-tank)    # build: tank.js is a link to a host file
+    rm -f tank.js; ln -s "$BB_STANDIN_TARGET/host-secret.js" tank.js ;;
+  evil-abs)     # build: tank.js is a link that is right inside the box and wrong on the host
+    rm -f tank.js; ln -s /work/example/tank.js tank.js ;;
+  evil-fifo)    # build: tank.js is a FIFO
+    rm -f tank.js; mkfifo tank.js ;;
+  evil-script)  # build: a good script, and round 2's script is a link to a host file
+    cp example/tank.js tank.js; ln -s "$BB_STANDIN_TARGET/overwrite-me.txt" scripts/round-2.js ;;
+  evil-rounds)  # build: a good script, and round 1's records folder is a link to a host folder
+    cp example/tank.js tank.js; rm -rf rounds/1; ln -s "$BB_STANDIN_TARGET/dir" rounds/1 ;;
+  evil-note)    # a break: its note for the page is a link to a host file
+    rm -f "notes/round-$k.md"; ln -s "$BB_STANDIN_TARGET/host-note.txt" "notes/round-$k.md" ;;
   blind)   # edits before it reads the record, then battles
     run "printf '// blind in break %s\\n' $k >> tank.js"
     run "head -1 rounds/$k/summary.md"
