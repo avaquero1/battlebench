@@ -7,8 +7,10 @@
 //     variable (--token-env NAME, then removed from this process's environment). It is never logged; only the first
 //     12 hex of its sha256 are recorded. The auth module puts it on every forwarded request; whatever login the box's
 //     CLI sent is dropped first. The secret never enters the box.
-//   - Forwards only POST /v1/messages and /v1/messages/count_tokens, under the upstream's own path (an upstream of
-//     https://host/anthropic gets /anthropic/v1/messages). Everything else gets 404 (logged).
+//   - Forwards only the model's endpoints, under the upstream's own path (an upstream of https://host/anthropic gets
+//     /anthropic/v1/messages). Everything else gets 404 (logged). The endpoints and what a request and a response carry
+//     are the protocol's: --protocol anthropic (the default: POST /v1/messages and /v1/messages/count_tokens) or
+//     --protocol responses (OpenAI's Responses API, for Codex: POST /responses; responses.js).
 //   - With --model, forwards requests for that model only: a side uses its own model alone, and a request for any other
 //     (a CLI's background "small model" request) is refused and written to the ledger as `off-model`.
 //   - Refuses provider-side tools (any tool with a `type` other than "custom": web search, web fetch, code execution…),
@@ -29,12 +31,14 @@
 //     when the provider counts them apart (usage.output_tokens_details.thinking_tokens; they are in `output` too).
 //
 // The auth module exports `apply(headers, secret)` (sets the login headers on a request whose login headers were
-// removed), optionally `planLimit(status, headers, error)` (null, or {reset_unix, claim, hold, why}; `error` is the
+// removed), optionally `read(file)` (a login that is more than one line, such as a Codex sign-in's auth.json: it reads
+// the file, with the checks of login-file.js, and returns what `apply` needs; the proxy calls it again for each request,
+// so a login renewed on disk is used; with `fingerprint(secret)` for the log), optionally `planLimit(status, headers, error)` (null, or {reset_unix, claim, hold, why}; `error` is the
 // error body's JSON when there is one) and optionally `meter` ({path, parse(json)}: a plan's usage meter, read with
 // --meter).
 //
 // Usage: node proxy.js --listen SOCK --upstream https://…|unix:/path --auth AUTH.js (--token-file F | --token-env NAME)
-//          --ledger F --limit-usd N --prices prices.json --control DIR --log F [--tools Bash,Read,...] [--model ID]
+//          [--protocol anthropic|responses] --ledger F --limit-usd N --prices prices.json --control DIR --log F [--tools Bash,Read,...] [--model ID]
 //        node proxy.js --meter --upstream URL --auth AUTH.js --token-file F
 //          reads the plan's meter once (GET the auth module's meter.path on the upstream's host, with the login) and
 //          prints one JSON line: the reading, or {"error": why} with exit 1. The login is never printed.
@@ -45,6 +49,8 @@ const crypto = require('crypto');
 const path = require('path');
 const prices = require('./prices');
 const sock = require('./sock');
+const loginFile = require('./login-file');
+const responses = require('./responses');
 
 function args(argv) {
     const o = {};
@@ -57,6 +63,7 @@ function args(argv) {
     const need = o.meter ? ['upstream', 'auth'] : ['listen', 'upstream', 'auth', 'ledger', 'limitUsd', 'prices', 'control', 'log'];
     for (const k of need) if (!o[k]) throw new Error(`proxy: need --${k.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`);
     if (!o.tokenFile === !o.tokenEnv) throw new Error('proxy: need --token-file or --token-env (one of them)');
+    if (o.protocol && !PROTOCOLS[o.protocol]) throw new Error(`proxy: --protocol ${o.protocol} (anthropic or responses)`);
     return o;
 }
 
@@ -70,10 +77,7 @@ function envToken(name) {
 
 /** Read the token file: it must be a regular file (not a link), owned by us, mode 600 or stricter. Never printed. */
 function readToken(file) {
-    const st = fs.lstatSync(file);
-    if (!st.isFile()) throw new Error(`${file} is not a regular file`);
-    if (st.uid !== process.getuid()) throw new Error(`${file} is not owned by this user`);
-    if (st.mode & 0o077) throw new Error(`${file} is readable by others (mode ${(st.mode & 0o777).toString(8)}): chmod 600 it`);
+    loginFile.check(file);
     const t = fs.readFileSync(file, 'utf8').trim();
     if (!t || /\s/.test(t)) throw new Error(`${file} must hold the token on one line and nothing else`);
     return t;
@@ -140,6 +144,27 @@ function sseUsage() {
     };
 }
 
+/** What differs between the model APIs a lane can speak: its endpoints, what a request carries, what a response says. */
+const PROTOCOLS = {
+    anthropic: {
+        modelPath: (p) => p === '/v1/messages' || p === '/v1/messages/count_tokens',
+        isCount: (p) => p.endsWith('count_tokens'),
+        parseBody: (raw) => JSON.parse(raw.toString('utf8')),
+        describe: (j) => ({ effort: (j.output_config && j.output_config.effort) || null, thinking: (j.thinking && j.thinking.type) || null, maxTokens: j.max_tokens || null }),
+        refuseBody, sseUsage,
+        jsonUsage: (r) => ({ tokens: tokensOf(r.usage), thinking: thinkingOf(r.usage), model: r.model || null }),
+        modelHeader: null,
+    },
+    responses: {
+        modelPath: (p) => p === '/responses',
+        isCount: () => false,
+        parseBody: (raw, req) => responses.parseBody(raw, req.headers['content-encoding']),
+        describe: (j) => ({ effort: (j.reasoning && j.reasoning.effort) || null, thinking: null, maxTokens: j.max_output_tokens || null }),
+        refuseBody: responses.refuseBody, sseUsage: responses.sseUsage, jsonUsage: responses.jsonUsage,
+        modelHeader: 'openai-model',
+    },
+};
+
 /** Where the upstream is: {mod, host, port, socketPath, base (its path, without a trailing /)}. */
 function upstreamOf(u) {
     if (u.startsWith('unix:')) return { socketPath: u.slice(5), mod: http, host: 'localhost', base: '' };
@@ -150,9 +175,9 @@ function upstreamOf(u) {
 /** --meter: one reading of the plan's meter, printed as one JSON line. The login goes only on the request. */
 function meterMain(o) {
     const done = (x, code) => { process.stdout.write(JSON.stringify(x) + '\n'); process.exit(code); };
-    let token;
-    try { token = o.tokenEnv ? envToken(o.tokenEnv) : readToken(o.tokenFile); } catch (e) { return done({ error: `the login can't be used: ${e.message}` }, 1); }
     const auth = require(path.resolve(o.auth));
+    let token;
+    try { token = o.tokenEnv ? envToken(o.tokenEnv) : auth.read ? auth.read(o.tokenFile) : readToken(o.tokenFile); } catch (e) { return done({ error: `the login can't be used: ${e.message}` }, 1); }
     if (!auth.meter) return done({ error: 'this lane has no meter' }, 1);
     const up = upstreamOf(o.upstream);
     const h = { accept: 'application/json' };
@@ -179,14 +204,17 @@ function main() {
     const iso = () => new Date().toISOString();
     const logLine = (x) => fs.appendFileSync(o.log, JSON.stringify(Object.assign({ t: iso() }, x)) + '\n');
     const ledger = (x) => fs.appendFileSync(o.ledger, JSON.stringify(Object.assign({ t: iso() }, x)) + '\n');
+    const auth = require(path.resolve(o.auth));
+    const proto = PROTOCOLS[o.protocol || 'anthropic'];
+    // The login: one line (a token), or what the auth module's read() makes of the file, read again for each request.
+    const dynamic = !!auth.read && !!o.tokenFile;
     let token;
-    try { token = o.tokenEnv ? envToken(o.tokenEnv) : readToken(o.tokenFile); } catch (e) {
+    try { token = o.tokenEnv ? envToken(o.tokenEnv) : dynamic ? auth.read(o.tokenFile) : readToken(o.tokenFile); } catch (e) {
         logLine({ event: 'no-login', why: e.message });
         console.error(`proxy: the benchmark login can't be used: ${e.message}`);
         process.exit(3);
     }
-    const auth = require(path.resolve(o.auth));
-    const tokenSha = crypto.createHash('sha256').update(token).digest('hex').slice(0, 12);
+    const tokenSha = auth.fingerprint ? auth.fingerprint(token) : crypto.createHash('sha256').update(token).digest('hex').slice(0, 12);
     const P = prices.load(o.prices);
     const limitUsd = +o.limitUsd;
     if (!(limitUsd >= 0)) throw new Error(`proxy: --limit-usd ${o.limitUsd} is not a number`);
@@ -204,7 +232,7 @@ function main() {
     const server = http.createServer((req, res) => {
         const id = ++n, t0 = Date.now();
         const p = req.url.split('?')[0];
-        if (req.method !== 'POST' || !(p === '/v1/messages' || p === '/v1/messages/count_tokens')) {
+        if (req.method !== 'POST' || !proto.modelPath(p)) {
             logLine({ id, method: req.method, path: p, status: 404, why: 'not a model endpoint' });
             req.resume();
             return refuse(res, 404, 'not_found_error', `only the model endpoints are forwarded (${req.method} ${p})`);
@@ -214,16 +242,16 @@ function main() {
         req.on('end', () => {
             const raw = Buffer.concat(chunks);
             let j;
-            try { j = JSON.parse(raw.toString('utf8')); } catch (e) { logLine({ id, path: p, status: 400, why: 'body is not JSON' }); return refuse(res, 400, 'invalid_request_error', 'the body is not JSON'); }
-            const count = p.endsWith('count_tokens');
-            const effort = (j.output_config && j.output_config.effort) || null;
-            const base = { id, path: p, model: j.model || null, effort, thinking: (j.thinking && j.thinking.type) || null, maxTokens: j.max_tokens || null };
+            try { j = proto.parseBody(raw, req); } catch (e) { logLine({ id, path: p, status: 400, why: `body is not JSON (${e.message})` }); return refuse(res, 400, 'invalid_request_error', 'the body is not JSON'); }
+            const count = proto.isCount(p);
+            const { effort, thinking: thinkingSent, maxTokens } = proto.describe(j);
+            const base = { id, path: p, model: j.model || null, effort, thinking: thinkingSent, maxTokens };
             if (fs.existsSync(closedFile)) {
                 const why = fs.readFileSync(closedFile, 'utf8').trim() || 'closed';
                 logLine(Object.assign(base, { status: 400, why: `closed: ${why}` }));
                 return refuse(res, 400, 'invalid_request_error', `the benchmark stopped requests for this turn: ${why}`);
             }
-            const bad = refuseBody(j, allowed);
+            const bad = proto.refuseBody(j, allowed);
             if (bad) {
                 logLine(Object.assign(base, { status: 400, why: `refused: ${bad}` }));
                 ledger({ type: 'blocked', why: bad });
@@ -256,7 +284,15 @@ function main() {
                 if (['host', 'authorization', 'x-api-key', 'connection', 'keep-alive', 'proxy-authorization', 'proxy-connection', 'transfer-encoding', 'content-length', 'accept-encoding', 'te', 'upgrade'].includes(k)) continue;
                 h[k] = v;
             }
-            auth.apply(h, token);
+            let login = token;
+            if (dynamic) {
+                try { login = auth.read(o.tokenFile); } catch (e) {
+                    logLine(Object.assign(base, { status: 500, why: `the login can't be read: ${e.message}` }));
+                    ledger({ type: 'infra', what: `the benchmark login can't be read: ${e.message}` });
+                    return refuse(res, 500, 'api_error', "the benchmark login can't be read");
+                }
+            }
+            auth.apply(h, login);
             h['accept-encoding'] = 'identity';
             h['content-length'] = raw.length;
             if (!up.socketPath) h.host = up.host;
@@ -266,7 +302,7 @@ function main() {
                 delete rh.connection; delete rh['transfer-encoding'];
                 res.writeHead(st, rh);
                 const isSse = /text\/event-stream/.test(ures.headers['content-type'] || '');
-                const sse = sseUsage();
+                const sse = proto.sseUsage();
                 const body = [];
                 let done = false;
                 const finish = (partial) => {
@@ -289,18 +325,19 @@ function main() {
                     if (st === 200) {
                         let tokens = {}, thinking = null, reported = null;
                         if (isSse) ({ tokens, thinking, model: reported } = sse.get());
-                        else { try { const r = JSON.parse(Buffer.concat(body).toString('utf8')); tokens = tokensOf(r.usage); thinking = thinkingOf(r.usage); reported = r.model || null; } catch (e) { /* no usage */ } }
+                        else { try { ({ tokens, thinking, model: reported } = proto.jsonUsage(JSON.parse(Buffer.concat(body).toString('utf8')))); } catch (e) { /* no usage */ } }
+                        if (proto.modelHeader && ures.headers[proto.modelHeader]) reported = ures.headers[proto.modelHeader];
                         if (sseErr && !Object.keys(tokens).some((k) => tokens[k]) && planLimit(st, sseErr)) return;
                         const line = { type: 'request', model, effort: effort || 'none', tokens };
                         if (base.thinking) line.thinkingSent = base.thinking;
                         if (thinking !== null) line.thinking = thinking;
-                        if (j.max_tokens) line.maxTokens = j.max_tokens;
+                        if (base.maxTokens) line.maxTokens = base.maxTokens;
                         if (model !== j.model) line.modelSent = j.model;
                         if (reported) line.modelReported = reported; // the model id the response itself gives
                         if (partial) line.partial = true;
                         if (sseErr) line.streamError = ((sseErr.error && sseErr.error.message) || '').slice(0, 200);
                         ledger(line);
-                        if (isSse && sse.get().stop === 'max_tokens') ledger({ type: 'max-tokens', maxTokens: j.max_tokens || null, thinking });
+                        if (isSse && sse.get().stop === 'max_tokens') ledger({ type: 'max-tokens', maxTokens: base.maxTokens || null, thinking });
                         if (isSse && sse.get().stop === 'refusal') ledger({ type: 'refused', why: 'the provider stopped a reply with stop_reason "refusal"' });
                         logLine(Object.assign(base, { status: st, ms, tokens, partial: !!partial }));
                         return;
@@ -344,4 +381,4 @@ function main() {
 }
 
 if (require.main === module) main();
-module.exports = { refuseBody, tokensOf, thinkingOf, sseUsage, priceId, readToken, envToken, upstreamOf };
+module.exports = { PROTOCOLS, refuseBody, tokensOf, thinkingOf, sseUsage, priceId, readToken, envToken, upstreamOf };
