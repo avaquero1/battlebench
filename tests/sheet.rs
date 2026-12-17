@@ -228,8 +228,8 @@ fn nothing_is_fetched_and_the_page_is_small() {
 /// The sheet of a fixed match, as it was made when this test was written: the stand-in against `still` (seed 7), with a
 /// fixed start and end time, one clock for each side and one machine description. A change to the sheet (src/sheet.rs,
 /// viewer/sheet.*) changes this on purpose; then take the new hashes from the failure message.
-const FIXTURE_JSON_SHA256: &str = "d19067e09421a42c94055ac3981099a24998021d62f9b73aade809b2e029f995";
-const FIXTURE_PAGE_SHA256: &str = "f07116823271e59847f60a336d5328583897c748b27e98b968670a138a77b64c";
+const FIXTURE_JSON_SHA256: &str = "1a35f82e14e32b14e126a1670f7706c8b4e78933dcefee96542e62e1e24df4a4";
+const FIXTURE_PAGE_SHA256: &str = "345210c59baa8c17e94545fc9e81143050a7a10eee40bfde26b89a1abf018da8";
 
 #[test]
 fn the_sheet_of_a_fixed_match_is_as_it_was() {
@@ -569,6 +569,27 @@ fn the_sheet_says_the_units_and_the_side_name_once() {
     // a stand-in's name says its plan once: plan "stand-in" is "stand-in", not "stand-in stand-in"
     let name = |m: &str| battlebench::viewer::side_names(&json!({"kind": "lane", "lane": "test/standin", "model": m})).0;
     assert_eq!((name("stand-in"), name("ok")), ("stand-in".to_string(), "stand-in ok".to_string()));
+}
+
+#[test]
+fn the_sheet_uses_plain_words_for_ops_endings_flying_shells_and_ticks() {
+    let (dir, _, _) = played();
+    let s = battlebench::sheet::sheet_data(dir).unwrap();
+    let page = battlebench::sheet::sheet_page(&s, None);
+    // ops: a unit and one decimal (the model's median is in the tens of thousands or millions), the largest "in one tick"
+    assert!(page.contains(" ops<small>most ") && page.contains(" in one tick</small>"), "ops row");
+    assert!(!page.contains(".0<small>most ") && !page.contains(".5<small>most "), "a raw ops median");
+    // how a battle ended: words, not the engine's "destroyed" or "time"
+    assert!(page.contains("Battle 1: "), "a round's battle lines");
+    for raw in [" · destroyed · ", " · time · ", " · both-destroyed · "] {
+        assert!(!page.contains(raw), "{raw:?} on the page");
+    }
+    assert!(page.contains("by destroying the enemy (") || page.contains("on armour at the time limit (") || page.contains("a draw"), "an ending in words");
+    // shells in the air at the end
+    assert!(page.contains("more still in the air at the end") && !page.contains("still flying"));
+    // ticks: a pointer to the Time entry
+    assert!(page.contains("A tick is 1/20 of a second: see <a href=\"#glossary\">Time in the glossary</a>"), "the pointer to Time");
+    assert!(page.contains("<dt>Time</dt>"), "and the entry it points to");
 }
 
 /// tools/view-check.mjs on the replay page and the sheet, at a phone's two widths and a desktop's: nothing in the top
