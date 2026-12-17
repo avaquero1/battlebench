@@ -56,6 +56,8 @@ fn play_deal(a: &str, b: &str, name: &str, deal: &str) -> (PathBuf, Value) {
 fn a_whole_match_with_stand_ins_on_both_sides() {
     let (out, r) = play("test/standin:plan-a", "test/standin:plan-b", "whole");
     assert_eq!(r["label"], "rated", "{r:#}");
+    assert_eq!(r["canary"], battlebench::record::CANARY, "result.json carries the canary");
+    assert_eq!(json(&out.join("rounds/1/summary.json"))["canary"], battlebench::record::CANARY);
     assert_eq!(r["rounds"].as_array().unwrap().len(), 5, "all five rounds are played");
     let west: Vec<&str> = r["rounds"].as_array().unwrap().iter().map(|x| x["west"].as_str().unwrap()).collect();
     assert_eq!(west, ["A", "B", "A", "B", "A"], "sides swap every round");

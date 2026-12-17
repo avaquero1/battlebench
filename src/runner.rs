@@ -1411,6 +1411,8 @@ impl Runner {
     }
 
     fn write_result(&mut self, v: Value) -> Result<Value, String> {
+        let mut v = v;
+        v["canary"] = json!(crate::record::CANARY);
         std::fs::write(self.out.join("result.json"), serde_json::to_string_pretty(&v).unwrap() + "\n").map_err(|e| e.to_string())?;
         std::fs::write(self.out.join("summary.md"), summary_md(&v)).map_err(|e| e.to_string())?;
         self.hook("event", &json!({"event": "match-end", "match": self.id, "result": v}));
