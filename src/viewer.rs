@@ -568,7 +568,7 @@ pub fn fonts_css() -> String {
 }
 
 /// The page's text for readers without scripts: the score and the rounds.
-fn plain_summary(d: &Value) -> String {
+fn plain_summary(d: &Value, sheet: Option<&str>) -> String {
     let name = |i: usize| html_escape(d["sides"][i]["name"].as_str().unwrap_or(""));
     let mut s = format!(
         "<p><b>{}</b> {} : {} <b>{}</b> · {}</p><ul>",
@@ -589,6 +589,9 @@ fn plain_summary(d: &Value) -> String {
     if d.get("live").is_some() {
         s.push_str(&format!("<p>{}</p>", html_escape(&live_line(&d["live"]))));
     }
+    if let Some(f) = sheet {
+        s.push_str(&format!("<p><a href=\"{}\">Stat sheet</a></p>", html_escape(f)));
+    }
     s.push_str("<p>The replay needs JavaScript.</p>");
     s
 }
@@ -605,6 +608,11 @@ fn live_line(l: &Value) -> String {
 
 /// The page for one match folder.
 pub fn match_page(dir: &Path) -> Result<(String, Value), String> {
+    match_page_with(dir, None)
+}
+
+/// The page for one match folder, with a link to its stat sheet (the file name, beside the page) when there is one.
+pub fn match_page_with(dir: &Path, sheet: Option<&str>) -> Result<(String, Value), String> {
     let d = match_data(dir)?;
     let title = format!(
         "{} vs {} · Battle Bench",
@@ -617,7 +625,8 @@ pub fn match_page(dir: &Path) -> Result<(String, Value), String> {
         .replace("{{TITLE}}", &html_escape(&title))
         .replace("{{FONTS}}", &fonts_css())
         .replace("{{CSS}}", CSS)
-        .replace("{{NOSCRIPT}}", &plain_summary(&d))
+        .replace("{{SHEET}}", &sheet.map_or(String::new(), |f| format!("<a class=\"pill\" style=\"margin-left:4px;text-decoration:none\" href=\"{}\">Stat sheet</a>", html_escape(f))))
+        .replace("{{NOSCRIPT}}", &plain_summary(&d, sheet))
         .replace("{{DATA}}", &data)
         .replace("{{JS}}", JS);
     // A match in progress gets one more script, after the page's own; a finished match's page has none of it.
@@ -698,7 +707,19 @@ pub fn main(args: &[String]) -> Result<(), String> {
     }
     let out = out_dir(out)?;
     for dir in dirs {
-        let (page, d) = match_page(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        // a finished match gets its stat sheet beside the page, and the page links to it
+        let sheet = if dir.join("result.json").exists() {
+            match crate::sheet::write(&dir, &out) {
+                Ok((html, _)) => html.file_name().map(|f| f.to_string_lossy().to_string()),
+                Err(e) => {
+                    eprintln!("view: no stat sheet for {}: {e}", dir.display());
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let (page, d) = match_page_with(&dir, sheet.as_deref()).map_err(|e| format!("{}: {e}", dir.display()))?;
         let file = write_page(&out, &page_name(&d, &dir), &page)?;
         println!("{} ({} KB)", file.display(), page.len().div_ceil(1024));
         if open {

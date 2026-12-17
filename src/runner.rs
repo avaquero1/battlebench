@@ -1340,10 +1340,28 @@ impl Runner {
                 self.log(&format!("the runner failed: {e}"));
                 let v = self.result(&[], [0, 0], Some(&e));
                 std::fs::write(self.out.join("result.json"), serde_json::to_string_pretty(&v).unwrap() + "\n").map_err(|e| e.to_string())?;
+                self.write_sheet();
                 return Err(e);
             }
         };
+        self.write_sheet();
         Ok(result)
+    }
+
+    /// The match's stat sheet (src/sheet.rs), made from its records: `sheet.html` and `sheet.json` beside result.json,
+    /// and `<id>-sheet.html` and `<id>-sheet.json` in the settings' `views` folder (where the replay page goes, and
+    /// links to it). A sheet that can't be made is logged and never changes the match's result.
+    fn write_sheet(&mut self) {
+        match crate::sheet::write_in_folder(&self.out) {
+            Ok(()) => self.log("stat sheet: sheet.html and sheet.json written"),
+            Err(e) => return self.log(&format!("stat sheet: not written: {e}")),
+        }
+        if let Some(views) = self.cfg.path("/views") {
+            match crate::sheet::write(&self.out, &views) {
+                Ok((html, _)) => self.log(&format!("stat sheet: {}", html.display())),
+                Err(e) => self.log(&format!("stat sheet: not written to the views folder: {e}")),
+            }
+        }
     }
 
     fn play(&mut self, maps: &[u64], seed: u64) -> Result<Value, String> {

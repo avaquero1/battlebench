@@ -1,4 +1,4 @@
-//! The stat sheet (src/sheet.rs): made from real stand-in match folders by the command. The numbers
+//! The stat sheet (src/sheet.rs): made from real stand-in match folders, by the command and by the runner. The numbers
 //! are checked against the records' own summaries, the same folder gives the same bytes (and a pinned fixture its
 //! hash), the match folder is only read, and the runner writes the sheet when a match ends.
 use std::path::{Path, PathBuf};
@@ -58,13 +58,43 @@ fn played() -> &'static (PathBuf, PathBuf, PathBuf) {
         let (config, views) = settings("runner");
         let dir = repo().join("target/test-sheet/runner/matches/standin-vs-house");
         run_ok(&["match", "--a", "test/standin:ok", "--b", &format!("house:{}", common::top_bot()), "--deal", "test", "--id", "standin-vs-house", "--out", dir.to_str().unwrap()], &config);
-        run_ok(&["sheet", dir.to_str().unwrap(), "--out", views.to_str().unwrap()], &config);
         (dir, views, config)
     })
 }
 
 fn f64_of(v: &Value) -> f64 {
     v.as_f64().unwrap()
+}
+
+#[test]
+fn the_runner_writes_the_sheet_when_a_match_ends() {
+    let (dir, views, _) = played();
+    // beside result.json, and in the views folder (the replay page's folder)
+    for f in ["sheet.html", "sheet.json"] {
+        assert!(dir.join(f).is_file(), "{f} beside result.json");
+    }
+    for f in ["standin-vs-house-sheet.html", "standin-vs-house-sheet.json", "OFL.txt"] {
+        assert!(views.join(f).is_file(), "{f} in the views folder");
+    }
+    let log = std::fs::read_to_string(dir.join("runner.log")).unwrap();
+    assert!(log.contains("stat sheet: sheet.html and sheet.json written"), "{log}");
+    // the sheet is the page of this match: its sides, five rounds, the glossary
+    let d = json(&dir.join("sheet.json"));
+    assert_eq!(d["format"], "bb1-sheet/1");
+    assert_eq!(d["id"], "standin-vs-house");
+    assert_eq!(d["rounds"].as_array().unwrap().len(), 5);
+    assert_eq!(d["rounds_played"], 5);
+    assert_eq!(json(&views.join("standin-vs-house-sheet.json")), d, "the same sheet in both places");
+    let page = std::fs::read_to_string(dir.join("sheet.html")).unwrap();
+    for g in d["glossary"].as_array().unwrap() {
+        assert!(page.contains(&battlebench::viewer::html_escape(g["name"].as_str().unwrap())), "the glossary lists {}", g["name"]);
+    }
+    for want in ["Tale of the tape", "The whole match", "Round 1 ·", "The breaks", "Not measured", "Glossary"] {
+        assert!(page.contains(want), "the page has {want:?}");
+    }
+    // the stand-in's notes: first two lines as written ("Round k: ...", "Changed: a comment.")
+    let note = &d["rounds"][1]["breaks_before"]["A"]["note"];
+    assert!(note[0].as_str().unwrap().starts_with("Round 1: ") && note[1] == "Changed: a comment.", "{note}");
 }
 
 #[test]
@@ -217,6 +247,23 @@ fn the_sheet_of_a_fixed_match_is_as_it_was() {
     let (page, text, _) = battlebench::sheet::render(&dir, None).unwrap();
     assert_eq!(sha(text.as_bytes()), FIXTURE_JSON_SHA256, "the sheet's JSON changed");
     assert_eq!(sha(page.as_bytes()), FIXTURE_PAGE_SHA256, "the sheet's page changed");
+}
+
+#[test]
+fn the_replay_page_links_to_the_sheet_made_beside_it() {
+    let (dir, _, config) = played();
+    let (config2, views) = settings("view");
+    let _ = config;
+    run_ok(&["view", dir.to_str().unwrap()], &config2);
+    let page = std::fs::read_to_string(views.join("standin-vs-house.html")).unwrap();
+    assert!(page.contains("href=\"standin-vs-house-sheet.html\""), "the replay page links to the sheet");
+    assert!(views.join("standin-vs-house-sheet.html").is_file() && views.join("standin-vs-house-sheet.json").is_file(), "and the sheet is beside it");
+    // the sheet links back to the replay
+    let sheet = std::fs::read_to_string(views.join("standin-vs-house-sheet.html")).unwrap();
+    assert!(sheet.contains("href=\"standin-vs-house.html\""));
+    // the page of the library call alone, with no sheet, has no link
+    let (plain, _) = battlebench::viewer::match_page(dir).unwrap();
+    assert!(!plain.contains("-sheet.html"));
 }
 
 #[test]
