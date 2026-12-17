@@ -38,6 +38,8 @@ battlebench (bb1): the engine core and the script sandbox
       folder (default views/). --open opens it in the browser.
   battlebench season [MATCH_DIR...] [--matches DIR] [--ratings FILE] [--title T] [--name FILE.html] [--out DIR]
       The season page: the matches, the table and the chart of rating against dollars per side.
+  battlebench gauntlet SCRIPT.js|BOT... [--set FILE] [--threads 3] [--json]
+      A script against the six house bots on every gauntlet map, both sides: its share of battles won (design 5.7).
   battlebench replay DIR                 Plays a record again and checks every file is byte-identical.
   battlebench show DIR --tick T [--to T2] [--every N]
                                          The text picture of a record after tick T .
@@ -165,6 +167,9 @@ fn run(args: Vec<String>) -> Result<(), String> {
     }
     if args.first().map(String::as_str) == Some("season") {
         return battlebench::season::main(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("gauntlet") {
+        return battlebench::gauntlet::main(&args[1..]);
     }
     let cmd = args.first().cloned().unwrap_or_default();
     let rest = &args[1.min(args.len())..];

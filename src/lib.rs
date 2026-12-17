@@ -8,6 +8,7 @@ pub mod boxes;
 pub mod calibrate;
 pub mod engine;
 pub mod fmt;
+pub mod gauntlet;
 pub mod geom;
 pub mod ghost;
 pub mod house;
