@@ -33,6 +33,11 @@ battlebench (bb1): the engine core and the script sandbox
       Plays a whole match (design 4): the build, five rounds and four breaks, and writes the match folder (RUNNER.md).
   battlebench box SIDE_DIR [--ro-at SRC DEST]... [--env K=V]... -- CMD...
       Runs CMD in a side's model box (lanes call it).
+  battlebench view MATCH_DIR... [--out DIR] [--open]
+      Writes the replay page of each match folder (design 6): one self-contained HTML file, to the settings' \"views\"
+      folder (default views/). --open opens it in the browser.
+  battlebench season [MATCH_DIR...] [--matches DIR] [--ratings FILE] [--title T] [--name FILE.html] [--out DIR]
+      The season page: the matches, the table and the chart of rating against dollars per side.
   battlebench replay DIR                 Plays a record again and checks every file is byte-identical.
   battlebench show DIR --tick T [--to T2] [--every N]
                                          The text picture of a record after tick T .
@@ -147,6 +152,12 @@ fn run(args: Vec<String>) -> Result<(), String> {
     }
     if args.first().map(String::as_str) == Some("box") {
         return model_box(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("view") {
+        return battlebench::viewer::main(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("season") {
+        return battlebench::season::main(&args[1..]);
     }
     let cmd = args.first().cloned().unwrap_or_default();
     let rest = &args[1.min(args.len())..];

@@ -1,0 +1,82 @@
+/* Battle Bench season page: the same tokens as the replay page; no script. */
+:root {
+  --bg: #07060B;
+  --fill-1: rgba(255, 255, 255, .045);
+  --fill-2: rgba(255, 255, 255, .075);
+  --fill-3: rgba(255, 255, 255, .11);
+  --hair: rgba(255, 255, 255, .07);
+  --stroke: rgba(255, 255, 255, .12);
+  --t1: #F4F2F9;
+  --t2: rgba(244, 242, 249, .62);
+  --t3: rgba(244, 242, 249, .38);
+  --iris: linear-gradient(120deg, #FFC1DE 0%, #D2C3FF 42%, #A9E3FF 100%);
+  --pearl: #F2E6D3;
+  --lilac: #B9A8EE;
+  --ui: Geist, system-ui, sans-serif;
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { background: var(--bg); color: var(--t1); font: 400 15px/23px var(--ui); -webkit-font-smoothing: antialiased; }
+main { max-width: 1120px; margin: 0 auto; padding: 20px 28px 40px; }
+header { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; margin-bottom: 14px; }
+header .mark { font-size: 22px; background: var(--iris); -webkit-background-clip: text; background-clip: text; color: transparent; }
+header b { font: 600 18px/24px var(--ui); letter-spacing: -.2px; }
+header .meta { font: 400 13px/18px var(--ui); color: var(--t3); }
+.cap { font: 500 11px/14px var(--ui); letter-spacing: .5px; text-transform: uppercase; color: var(--t3); margin: 0 0 10px; }
+section { background: var(--fill-1); border: 1px solid var(--hair); border-radius: 20px; padding: 16px 18px; margin-top: 14px; }
+.note { font: 400 13px/19px var(--ui); color: var(--t2); margin-top: 6px; }
+.note b { color: var(--t1); }
+.foot { font: 400 12px/17px var(--ui); color: var(--t3); margin-top: 10px; }
+.t3 { color: var(--t3); font-weight: 400; }
+.scroll { overflow-x: auto; margin: 0 -18px; padding: 0 18px; }
+table { border-collapse: collapse; width: 100%; font: 400 13px/18px var(--ui); color: var(--t2); }
+th { font: 500 11px/14px var(--ui); letter-spacing: .3px; color: var(--t3); text-align: left; padding: 6px 10px 8px 0; white-space: nowrap; vertical-align: bottom; }
+td { padding: 9px 10px 9px 0; border-top: 1px solid var(--hair); vertical-align: top; white-space: nowrap; }
+td b { color: var(--t1); font-weight: 600; }
+td small { display: block; font: 400 12px/16px var(--ui); color: var(--t3); }
+.num { font-variant-numeric: tabular-nums; }
+td.num { color: var(--t1); }
+.chart { margin: 0; }
+.chart svg { display: block; width: 100%; max-width: 860px; height: auto; }
+.chart.narrow { display: none; }
+.chart .g { stroke: rgba(244, 242, 249, .08); stroke-width: 1; }
+.chart .g.minor { stroke: rgba(244, 242, 249, .04); }
+.chart .g.zero { stroke: rgba(244, 242, 249, .25); stroke-dasharray: 4 4; }
+.chart .ax { fill: var(--t3); font: 400 11px var(--ui); }
+.chart .ax.ttl { font-size: 12px; }
+.chart .err { stroke: rgba(244, 242, 249, .3); stroke-width: 1.5; }
+.chart .pt { fill: var(--bg); stroke: var(--t2); stroke-width: 1.5; }
+.chart .pt.on { fill: var(--t1); stroke: var(--t1); }
+.chart .front { fill: none; stroke: rgba(244, 242, 249, .35); stroke-width: 1.5; stroke-dasharray: 2 4; }
+.chart .lbl { fill: var(--t1); font: 500 12px var(--ui); }
+figcaption { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font: 400 12px/17px var(--ui); color: var(--t3); margin-top: 8px; }
+.key { display: inline-block; width: 10px; height: 10px; border-radius: 50%; border: 1.5px solid var(--t2); margin-left: 6px; }
+.key.on { background: var(--t1); border-color: var(--t1); margin-left: 0; }
+.matches { list-style: none; }
+.matches li + li { border-top: 1px solid var(--hair); }
+.matches a { display: block; padding: 10px 0; color: inherit; text-decoration: none; }
+.who { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font: 500 14px/20px var(--ui); }
+.who b { font-weight: 600; padding: 0 4px; }
+.sub { display: flex; align-items: center; gap: 10px; font: 400 12px/17px var(--ui); color: var(--t3); margin-top: 4px; flex-wrap: wrap; }
+.dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; }
+.dot.a { background: var(--pearl); }
+.dot.b { background: var(--lilac); }
+.pips { display: inline-flex; gap: 4px; }
+.pips i { width: 8px; height: 8px; border-radius: 50%; background: var(--fill-3); }
+.pips i.a { background: var(--pearl); }
+.pips i.b { background: var(--lilac); }
+@media (max-width: 640px) {
+  main { padding: 14px 16px 32px; }
+  section { padding: 14px 16px; }
+  .chart.wide { display: none; }
+  .chart.narrow { display: block; }
+  /* The table as one block per cell: its columns as label and value. */
+  .scroll { margin: 0; padding: 0; overflow: visible; }
+  thead { display: none; }
+  table, tbody { display: block; }
+  tr { display: grid; grid-template-columns: 1fr 1fr; gap: 2px 12px; padding: 10px 0; border-top: 1px solid var(--hair); }
+  tr:first-child { border-top: 0; }
+  td { border: 0; padding: 0; white-space: normal; display: flex; justify-content: space-between; gap: 8px; }
+  td:first-child { grid-column: 1 / -1; display: block; margin-bottom: 4px; }
+  td[data-l^="Rating"] { grid-column: 1 / -1; }
+  td[data-l]::before { content: attr(data-l); color: var(--t3); font-size: 12px; }
+}

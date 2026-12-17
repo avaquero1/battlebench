@@ -1,0 +1,625 @@
+//! `battlebench view`: one self-contained replay page per match (design 6), made from the runner's full record.
+//!
+//! The page carries its own data, fonts, styles and code, so it makes no request at all: the page viewer it opens in is
+//! a sandboxed frame that can't fetch files. The match data is packed (`pack`): each tank's position, headings and
+//! armour per tick as small integer steps, written as text of 6-bit digits.
+
+use serde_json::{json, Map as JMap, Value};
+use std::path::{Path, PathBuf};
+
+use crate::load::{milli, read_json};
+
+const TEMPLATE: &str = include_str!("../viewer/match.html");
+const CSS: &str = include_str!("../viewer/viewer.css");
+const JS: &str = include_str!("../viewer/viewer.js");
+const GEIST: &[u8] = include_bytes!("../viewer/fonts/Geist.woff2");
+const GEIST_MONO: &[u8] = include_bytes!("../viewer/fonts/GeistMono.woff2");
+/// Geist's licence, written beside the pages that embed it.
+pub const OFL: &str = include_str!("../viewer/fonts/OFL.txt");
+
+const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+/// Whole numbers as text: each one zigzagged (0, -1, 1, -2 … become 0, 1, 2, 3 …), then written 5 bits a digit, lowest
+/// first, with the 6th bit set on every digit but the last. Small numbers take one digit.
+pub fn pack(values: &[i64]) -> String {
+    let mut s = String::with_capacity(values.len() * 2);
+    for &v in values {
+        let mut z = ((v << 1) ^ (v >> 63)) as u64;
+        while z >= 32 {
+            s.push(DIGITS[(32 | (z & 31)) as usize] as char);
+            z >>= 5;
+        }
+        s.push(DIGITS[z as usize] as char);
+    }
+    s
+}
+
+/// The inverse of `pack` (the page's `unpack` does the same).
+pub fn unpack(s: &str) -> Vec<i64> {
+    let mut out = vec![];
+    let (mut z, mut shift) = (0u64, 0);
+    for c in s.bytes() {
+        let d = DIGITS.iter().position(|&x| x == c).unwrap_or(0) as u64;
+        z |= (d & 31) << shift;
+        if d & 32 != 0 {
+            shift += 5;
+        } else {
+            out.push(((z >> 1) as i64) ^ -((z & 1) as i64));
+            z = 0;
+            shift = 0;
+        }
+    }
+    out
+}
+
+/// Steps between values (the first is kept as it is).
+fn steps(v: &[i64]) -> Vec<i64> {
+    let mut prev = 0;
+    v.iter()
+        .map(|&x| {
+            let d = x - prev;
+            prev = x;
+            d
+        })
+        .collect()
+}
+
+/// Steps between headings in tenths of a degree, the short way round (-1800..1799).
+fn turn_steps(v: &[i64]) -> Vec<i64> {
+    let mut prev = 0;
+    v.iter()
+        .map(|&x| {
+            let d = (x - prev + 1800).rem_euclid(3600) - 1800;
+            prev = x;
+            d
+        })
+        .collect()
+}
+
+pub fn base64(b: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::with_capacity(b.len() * 4 / 3 + 4);
+    for c in b.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            if i <= c.len() {
+                s.push(A[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                s.push('=');
+            }
+        }
+    }
+    s
+}
+
+pub fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+/// A model id as Siren names models: `claude-opus-5-5` → "Opus 5.5"; anything else as it is.
+pub fn model_name(id: &str) -> String {
+    let Some(rest) = id.strip_prefix("claude-") else { return id.to_string() };
+    let mut parts = rest.split('-');
+    let family = parts.next().unwrap_or("");
+    let version: Vec<&str> = parts.collect();
+    let mut name: String = family.chars().take(1).flat_map(char::to_uppercase).chain(family.chars().skip(1)).collect();
+    if !version.is_empty() {
+        name.push(' ');
+        name.push_str(&version.join("."));
+    }
+    name
+}
+
+/// A side's spec (`result.json` → sides.X.spec) as words: the name, the effort, and how it ran.
+pub fn side_names(spec: &Value) -> (String, Option<String>, String) {
+    let s = |k: &str| spec.get(k).and_then(Value::as_str).unwrap_or("");
+    if s("kind") == "house" {
+        return (s("bot").to_string(), None, "house bot".into());
+    }
+    let lane = s("lane");
+    let effort = spec.get("effort").and_then(Value::as_str).map(String::from);
+    let (name, how) = if lane.starts_with("test/") {
+        (format!("stand-in {}", s("model")), "stand-in lane (no model)".to_string())
+    } else if lane.ends_with("/claude") {
+        (model_name(s("model")), "Claude Code".to_string())
+    } else if lane.ends_with("/codex") {
+        (model_name(s("model")), "Codex CLI".to_string())
+    } else {
+        (model_name(s("model")), lane.to_string())
+    };
+    (name, effort, how)
+}
+
+/// The cell a side plays as (design 5.2): its lane, model and effort, or the house bot.
+pub fn cell_key(spec: &Value) -> String {
+    let s = |k: &str| spec.get(k).and_then(Value::as_str).unwrap_or("");
+    if s("kind") == "house" {
+        return format!("house:{}", s("bot"));
+    }
+    match spec.get("effort").and_then(Value::as_str) {
+        Some(e) => format!("{}:{}:{e}", s("lane"), s("model")),
+        None => format!("{}:{}", s("lane"), s("model")),
+    }
+}
+
+/// Lines added and removed from `old` to `new` (a longest-common-subsequence count).
+pub fn lines_changed(old: &str, new: &str) -> (usize, usize) {
+    let a: Vec<&str> = old.lines().collect();
+    let b: Vec<&str> = new.lines().collect();
+    // Common head and tail first: most edits touch a few lines of a long file.
+    let head = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let tail = a[head..].iter().rev().zip(b[head..].iter().rev()).take_while(|(x, y)| x == y).count();
+    let (a, b) = (&a[head..a.len() - tail], &b[head..b.len() - tail]);
+    let mut row = vec![0u32; b.len() + 1];
+    for x in a {
+        let mut diag = 0;
+        for (j, y) in b.iter().enumerate() {
+            let up = row[j + 1];
+            row[j + 1] = if x == y { diag + 1 } else { up.max(row[j]) };
+            diag = up;
+        }
+    }
+    let common = row[b.len()] as usize;
+    (b.len() - common, a.len() - common)
+}
+
+fn num(v: &Value, k: &str) -> i64 {
+    v.get(k).and_then(Value::as_i64).unwrap_or(0)
+}
+
+fn read_text(p: &Path, limit: usize) -> Option<String> {
+    let t = std::fs::read_to_string(p).ok()?;
+    let t = t.trim();
+    if t.is_empty() {
+        return None;
+    }
+    Some(if t.chars().count() > limit { format!("{}…", t.chars().take(limit).collect::<String>()) } else { t.to_string() })
+}
+
+/// One round's record, packed for the page. `west` is the index (0 = A, 1 = B) of the side that started west.
+fn round_data(dir: &Path, west: usize) -> Result<Value, String> {
+    let r = read_json(&dir.join("replay.json"))?;
+    let map = r.get("map").ok_or("replay.json: map missing")?;
+    let rows = r.get("ticks").and_then(Value::as_array).ok_or("replay.json: ticks missing")?;
+    // ticks rows: [tick, then x, y, hull, speed, turret, armour, reload for west and for east, then sees].
+    let mut tanks = vec![];
+    for t in 0..2 {
+        let col = |i: usize, f: fn(&Value, &str) -> Result<i64, String>| -> Result<Vec<i64>, String> {
+            rows.iter().map(|row| f(&row[1 + 7 * t + i], "ticks")).collect()
+        };
+        let x = col(0, milli)?;
+        let y = col(1, milli)?;
+        let hull = col(2, crate::load::deci)?;
+        let turret = col(4, crate::load::deci)?;
+        let armour = col(5, |v, w| v.as_i64().ok_or(format!("{w}: armour")))?;
+        tanks.push(json!({
+            "x": pack(&steps(&x)), "y": pack(&steps(&y)), "h": pack(&turn_steps(&hull)),
+            "tu": pack(&turn_steps(&turret)), "a": pack(&steps(&armour)),
+        }));
+    }
+    // Sight: the ticks where it changes (unseen at the start).
+    let mut sight = vec![];
+    let mut seen = false;
+    for row in rows {
+        let s = row[15].as_i64() == Some(1);
+        if s != seen {
+            sight.push(row[0].as_i64().unwrap_or(0));
+            seen = s;
+        }
+    }
+    let side = |v: Option<&Value>| -> i64 {
+        match v.and_then(Value::as_str) {
+            Some("west") => 0,
+            Some("east") => 1,
+            _ => -1,
+        }
+    };
+    let mut shells = vec![];
+    for s in r.get("shells").and_then(Value::as_array).into_iter().flatten() {
+        let ended = s.get("ended").and_then(Value::as_i64).unwrap_or(-1);
+        let end = |k: &str| if ended >= 0 { milli(&s[k], k).unwrap_or(0) } else { 0 };
+        shells.push(json!([
+            side(s.get("owner")),
+            num(s, "fired"),
+            milli(&s["x"], "x")?,
+            milli(&s["y"], "y")?,
+            crate::load::deci(&s["heading"], "heading")?,
+            ended,
+            end("end_x"),
+            end("end_y"),
+            if s.get("hit").is_some_and(|h| !h.is_null()) { 1 } else { 0 },
+            num(s, "damage"),
+        ]));
+    }
+    // Events for the list: everything but shots and bursts (the track shows those). A run of zone damage on
+    // consecutive ticks becomes one event: [tick, "zone", tank, damage, last tick, armour after].
+    let mut events: Vec<Value> = vec![];
+    let mut zone_run: [Option<usize>; 2] = [None, None];
+    let mut bumps = [0u32; 2];
+    for e in r.get("events").and_then(Value::as_array).into_iter().flatten() {
+        let tick = num(e, "tick");
+        let tank = side(e.get("tank"));
+        let ty = e.get("type").and_then(Value::as_str).unwrap_or("");
+        match ty {
+            "fired" | "burst" => {}
+            "bump" => {
+                if tank >= 0 {
+                    bumps[tank as usize] += 1;
+                }
+            }
+            "zone" => {
+                let t = tank.max(0) as usize;
+                let dmg = num(e, "damage");
+                let armour = num(e, "armour");
+                if let Some(i) = zone_run[t] {
+                    let ev = events[i].as_array_mut().unwrap();
+                    if ev[4].as_i64() == Some(tick - 1) {
+                        ev[3] = json!(ev[3].as_i64().unwrap_or(0) + dmg);
+                        ev[4] = json!(tick);
+                        ev[5] = json!(armour);
+                        continue;
+                    }
+                }
+                zone_run[t] = Some(events.len());
+                events.push(json!([tick, "zone", tank, dmg, tick, armour]));
+            }
+            "hit" => events.push(json!([tick, "hit", tank, num(e, "damage"), num(e, "armour"), side(e.get("by"))])),
+            "sight-gained" | "sight-lost" => events.push(json!([tick, ty, -1])),
+            "destroyed" => events.push(json!([tick, "destroyed", tank])),
+            "end" => events.push(json!([tick, "end", side(e.get("winner")), e.get("how").cloned().unwrap_or(Value::Null), num(e, "margin")])),
+            "error" | "warning" => {
+                let msg: String = e.get("message").and_then(Value::as_str).unwrap_or("").lines().next().unwrap_or("").chars().take(160).collect();
+                events.push(json!([tick, ty, tank, msg]));
+            }
+            _ => {}
+        }
+    }
+    // Marks: per tank, the ticks (as steps), positions (steps) and texts (an index into `texts`).
+    let mut texts: Vec<String> = vec![];
+    let mut marks = vec![(vec![], vec![], vec![], vec![]), (vec![], vec![], vec![], vec![])];
+    for m in r.get("marks").and_then(Value::as_array).into_iter().flatten() {
+        let t = side(m.get(1));
+        if t < 0 {
+            continue;
+        }
+        let text = m[4].as_str().unwrap_or("").to_string();
+        let i = match texts.iter().position(|x| *x == text) {
+            Some(i) => i,
+            None => {
+                texts.push(text);
+                texts.len() - 1
+            }
+        };
+        let mk = &mut marks[t as usize];
+        mk.0.push(m[0].as_i64().unwrap_or(0));
+        // A mark far outside the arena is drawn at its edge.
+        mk.1.push(milli(&m[2], "mark")?.clamp(-2000, 42000));
+        mk.2.push(milli(&m[3], "mark")?.clamp(-2000, 26000));
+        mk.3.push(i as i64);
+    }
+    let marks: Vec<Value> = marks
+        .iter()
+        .map(|(t, x, y, s)| json!({"t": pack(&steps(t)), "x": pack(&steps(x)), "y": pack(&steps(y)), "s": pack(s)}))
+        .collect();
+    let summary = r.get("summary").cloned().unwrap_or(Value::Null);
+    let res = summary.get("result").cloned().unwrap_or(Value::Null);
+    let st = |t: &str| {
+        let s = &summary["tanks"][t];
+        json!({"shots": num(s, "shots"), "hits": num(s, "hits"), "zone": num(s, "zone_damage"), "errors": num(s, "errors"),
+               "ops_max": num(s, "ops_max"), "ops_median": num(s, "ops_median")})
+    };
+    let winner = match res.get("winner").and_then(Value::as_str) {
+        Some("west") => json!(west),
+        Some("east") => json!(1 - west),
+        _ => Value::Null,
+    };
+    let start = |k: &str| -> Result<Value, String> {
+        let a = &map["starts"][k];
+        Ok(json!([milli(&a[0], "start")?, milli(&a[1], "start")?]))
+    };
+    let rules = map.get("rules").cloned().unwrap_or(Value::Null);
+    let zf: Vec<i64> = rules["zone_final"].as_array().map(|a| a.iter().map(|v| milli(v, "zone").unwrap_or(0)).collect()).unwrap_or_default();
+    Ok(json!({
+        "n": rows.len(),
+        "west": west,
+        "winner": winner,
+        "how": res.get("how").cloned().unwrap_or(Value::Null),
+        "ticks": num(&res, "ticks"),
+        "margin": num(&res, "margin"),
+        "rows": map["rows"],
+        "starts": [start("west")?, start("east")?],
+        "rules": {
+            "w": num(&rules, "width"), "h": num(&rules, "height"), "max": num(&rules, "max_ticks"),
+            "zs": num(&rules, "zone_start"), "ze": num(&rules, "zone_end"), "zf": zf,
+            "armour": num(&rules, "armour"),
+            "radius": milli(&rules["tank_radius"], "radius").unwrap_or(450),
+            "muzzle": milli(&rules["muzzle"], "muzzle").unwrap_or(600),
+            "shell": milli(&rules["shell_speed"], "shell").unwrap_or(400),
+        },
+        "tanks": tanks,
+        "sight": sight,
+        "in_sight": num(&summary, "in_sight_ticks"),
+        "shells": shells,
+        "events": events,
+        "bumps": bumps,
+        "marks": marks,
+        "texts": texts,
+        "stats": [st("west"), st("east")],
+    }))
+}
+
+/// The whole match, for the page.
+pub fn match_data(dir: &Path) -> Result<Value, String> {
+    let m = read_json(&dir.join("match.json"))?;
+    let res = read_json(&dir.join("result.json"))?;
+    let mut sides = vec![];
+    let mut names = vec![];
+    for slot in ["A", "B"] {
+        let s = &res["sides"][slot];
+        let spec = s.get("spec").or_else(|| m["sides"].get(slot)).cloned().unwrap_or(Value::Null);
+        let (name, effort, how) = side_names(&spec);
+        let lane = spec.get("lane").and_then(Value::as_str).unwrap_or("");
+        names.push(name.clone());
+        sides.push(json!({
+            "slot": slot, "name": name, "effort": effort, "how": how, "cell": cell_key(&spec),
+            "house": spec.get("kind").and_then(Value::as_str) == Some("house"),
+            "plan": lane.starts_with("plan/"),
+            "label": s.get("label").cloned().unwrap_or(Value::Null),
+            "usd": s.get("usd").and_then(Value::as_f64).unwrap_or(0.0),
+            "time_s": s.get("time_s").and_then(Value::as_f64).unwrap_or(0.0),
+            "flags": s.get("flags").cloned().unwrap_or(json!([])),
+        }));
+    }
+    // Two sides with one name (a model against itself) get their slot letters.
+    if names[0] == names[1] {
+        for (i, s) in sides.iter_mut().enumerate() {
+            s["name"] = json!(format!("{} ({})", names[i], ["A", "B"][i]));
+        }
+    }
+    let mut rounds = vec![];
+    for r in res.get("rounds").and_then(Value::as_array).into_iter().flatten() {
+        let k = num(r, "round");
+        let west = if r.get("west").and_then(Value::as_str) == Some("B") { 1 } else { 0 };
+        let mut rd = round_data(&dir.join("rounds").join(k.to_string()), west)?;
+        // What each side changed in the break before this round (its build, for round 1).
+        let mut changes = vec![];
+        for slot in ["A", "B"] {
+            let s = &res["sides"][slot];
+            if s.get("label").and_then(Value::as_str) == Some("house") {
+                changes.push(Value::Null);
+                continue;
+            }
+            let script_of = |round: i64| -> Option<(String, String)> {
+                let e = s["scripts"].as_array()?.iter().find(|e| num(e, "round") == round)?;
+                let rel = e["script"].as_str()?;
+                Some((e["sha256"].as_str().unwrap_or("").to_string(), std::fs::read_to_string(dir.join(rel)).unwrap_or_default()))
+            };
+            let phase = if k == 1 { "build".to_string() } else { format!("break-{}", k - 1) };
+            let flags: Vec<String> = s["flags"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter_map(|f| f.strip_prefix(&format!("{phase}: ")).map(String::from))
+                .collect();
+            let mut c = JMap::new();
+            c.insert("phase".into(), json!(phase));
+            c.insert("flags".into(), json!(flags));
+            match (script_of(k), if k > 1 { script_of(k - 1) } else { None }) {
+                (Some((sha, now)), Some((old_sha, old))) => {
+                    let (plus, minus) = lines_changed(&old, &now);
+                    c.insert("plus".into(), json!(plus));
+                    c.insert("minus".into(), json!(minus));
+                    c.insert("same".into(), json!(sha == old_sha));
+                }
+                (Some((_, now)), None) => {
+                    c.insert("lines".into(), json!(now.lines().count()));
+                }
+                _ => {}
+            }
+            if k > 1 {
+                let note = read_text(&dir.join("sides").join(slot).join("work/notes").join(format!("round-{}.md", k - 1)), 600);
+                c.insert("note".into(), json!(note));
+            }
+            changes.push(Value::Object(c));
+        }
+        rd["k"] = json!(k);
+        rd["changes"] = json!(changes);
+        rounds.push(rd);
+    }
+    let score = |s: &str| res["score"].get(s).and_then(Value::as_i64).unwrap_or(0);
+    let winner = match res.get("winner").and_then(Value::as_str) {
+        Some("A") => json!(0),
+        Some("B") => json!(1),
+        _ => Value::Null,
+    };
+    Ok(json!({
+        "format": "bb1-view/1",
+        "id": res.get("id").or(m.get("id")).cloned().unwrap_or(Value::Null),
+        "created": m.get("created").cloned().unwrap_or(Value::Null),
+        "ended": res.get("ended").cloned().unwrap_or(Value::Null),
+        "deal": m["deal"].get("name").cloned().unwrap_or(Value::Null),
+        "test": m["deal"].get("test").and_then(Value::as_bool).unwrap_or(false),
+        "of": m["deal"].get("rounds").and_then(Value::as_i64).unwrap_or(5),
+        "label": res.get("label").cloned().unwrap_or(Value::Null),
+        "error": res.get("error").cloned().unwrap_or(Value::Null),
+        "score": [score("A"), score("B")],
+        "winner": winner,
+        "sides": sides,
+        "rounds": rounds,
+    }))
+}
+
+fn fonts_css() -> String {
+    format!(
+        "@font-face{{font-family:Geist;font-weight:100 900;font-display:block;src:url(data:font/woff2;base64,{})format('woff2')}}\n\
+         @font-face{{font-family:'Geist Mono';font-weight:100 900;font-display:block;src:url(data:font/woff2;base64,{})format('woff2')}}\n",
+        base64(GEIST),
+        base64(GEIST_MONO)
+    )
+}
+
+/// The page's text for readers without scripts: the score and the rounds.
+fn plain_summary(d: &Value) -> String {
+    let name = |i: usize| html_escape(d["sides"][i]["name"].as_str().unwrap_or(""));
+    let mut s = format!(
+        "<p><b>{}</b> {} : {} <b>{}</b> · {}</p><ul>",
+        name(0),
+        d["score"][0],
+        d["score"][1],
+        name(1),
+        html_escape(d["label"].as_str().unwrap_or(""))
+    );
+    for r in d["rounds"].as_array().into_iter().flatten() {
+        let who = match r["winner"].as_u64() {
+            Some(i) => format!("{} won", name(i as usize)),
+            None => "a draw".into(),
+        };
+        s.push_str(&format!("<li>Round {}: {who} ({}, {} ticks)</li>", r["k"], html_escape(r["how"].as_str().unwrap_or("")), r["ticks"]));
+    }
+    s.push_str("</ul><p>The replay needs JavaScript.</p>");
+    s
+}
+
+/// The page for one match folder.
+pub fn match_page(dir: &Path) -> Result<(String, Value), String> {
+    let d = match_data(dir)?;
+    let title = format!(
+        "{} vs {} · Battle Bench",
+        d["sides"][0]["name"].as_str().unwrap_or("A"),
+        d["sides"][1]["name"].as_str().unwrap_or("B")
+    );
+    // JSON inside <script>: no "</" may end the element early.
+    let data = serde_json::to_string(&d).map_err(|e| e.to_string())?.replace("</", "<\\/");
+    let page = TEMPLATE
+        .replace("{{TITLE}}", &html_escape(&title))
+        .replace("{{FONTS}}", &fonts_css())
+        .replace("{{CSS}}", CSS)
+        .replace("{{NOSCRIPT}}", &plain_summary(&d))
+        .replace("{{DATA}}", &data)
+        .replace("{{JS}}", JS);
+    Ok((page, d))
+}
+
+/// Where pages go: `--out`, else the settings' `views` (default `views/` in the repository).
+pub fn out_dir(given: Option<PathBuf>) -> Result<PathBuf, String> {
+    if let Some(p) = given {
+        return Ok(p);
+    }
+    let root = crate::boxes::root();
+    let cfg = crate::boxes::Config::load(&root)?;
+    Ok(cfg.path("/views").unwrap_or_else(|| root.join("views")))
+}
+
+/// The settings' `view_links`: a folder that gets a link to each page written (a web server's uploads, say).
+pub fn links_dir() -> Option<PathBuf> {
+    let root = crate::boxes::root();
+    crate::boxes::Config::load(&root).ok()?.path("/view_links")
+}
+
+/// Writes `name` into `out` (and OFL.txt beside it), and links it into the links folder when there is one.
+pub fn write_page(out: &Path, name: &str, page: &str) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
+    let file = out.join(name);
+    std::fs::write(&file, page).map_err(|e| format!("{}: {e}", file.display()))?;
+    std::fs::write(out.join("OFL.txt"), OFL).map_err(|e| format!("{}: {e}", out.display()))?;
+    if let Some(links) = links_dir() {
+        std::fs::create_dir_all(&links).map_err(|e| format!("{}: {e}", links.display()))?;
+        let abs = std::path::absolute(&file).map_err(|e| e.to_string())?;
+        let link = links.join(name);
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&abs, &link).map_err(|e| format!("{}: {e}", link.display()))?;
+        let lic = links.join("OFL.txt");
+        let _ = std::fs::remove_file(&lic);
+        std::os::unix::fs::symlink(std::path::absolute(out.join("OFL.txt")).map_err(|e| e.to_string())?, &lic).map_err(|e| e.to_string())?;
+    }
+    Ok(file)
+}
+
+/// The file name of a match's page.
+pub fn page_name(d: &Value, dir: &Path) -> String {
+    let id = d["id"].as_str().map(String::from).unwrap_or_else(|| dir.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or("match".into()));
+    let safe: String = id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '-' }).collect();
+    format!("{safe}.html")
+}
+
+const VIEW_USAGE: &str = "battlebench view MATCH_DIR... [--out DIR] [--open]
+    Writes one replay page per match folder (design 6) to DIR (default: the settings' \"views\", else views/), with
+    OFL.txt beside it, and links it into the settings' \"view_links\" folder when that is set. --open opens the page
+    (BB_OPEN, else xdg-open).";
+
+/// `battlebench view MATCH_DIR... [--out DIR] [--open]`.
+pub fn main(args: &[String]) -> Result<(), String> {
+    let mut dirs = vec![];
+    let (mut out, mut open) = (None, false);
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" => {
+                out = Some(PathBuf::from(args.get(i + 1).ok_or(VIEW_USAGE)?));
+                i += 1;
+            }
+            "--open" => open = true,
+            "-h" | "--help" => return Err(VIEW_USAGE.into()),
+            a if a.starts_with("--") => return Err(format!("view: unknown option {a}\n{VIEW_USAGE}")),
+            a => dirs.push(PathBuf::from(a)),
+        }
+        i += 1;
+    }
+    if dirs.is_empty() {
+        return Err(VIEW_USAGE.into());
+    }
+    let out = out_dir(out)?;
+    for dir in dirs {
+        let (page, d) = match_page(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let file = write_page(&out, &page_name(&d, &dir), &page)?;
+        println!("{} ({} KB)", file.display(), page.len().div_ceil(1024));
+        if open {
+            let cmd = std::env::var("BB_OPEN").unwrap_or_else(|_| "xdg-open".into());
+            std::process::Command::new(&cmd)
+                .arg(&file)
+                .stdin(std::process::Stdio::null())
+                .spawn()
+                .map_err(|e| format!("--open: {cmd}: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pack_round_trips() {
+        let v = vec![0, -1, 1, 31, -32, 1000, -40000, 1 << 40, -(1 << 40), 3510, 0, 0];
+        assert_eq!(unpack(&pack(&v)), v);
+        assert_eq!(pack(&[0, -1, 1, 15]).len(), 4);
+    }
+
+    #[test]
+    fn headings_turn_the_short_way() {
+        assert_eq!(turn_steps(&[3590, 10, 3500]), vec![-10, 20, -110]);
+    }
+
+    #[test]
+    fn names() {
+        assert_eq!(model_name("claude-opus-5-5"), "Opus 5.5");
+        assert_eq!(model_name("claude-haiku-5-5"), "Haiku 5.5");
+        assert_eq!(model_name("gpt-6.3-astra"), "gpt-6.3-astra");
+    }
+
+    #[test]
+    fn lines() {
+        assert_eq!(lines_changed("a\nb\nc\n", "a\nx\nc\nd\n"), (2, 1));
+        assert_eq!(lines_changed("a\n", "a\n"), (0, 0));
+        assert_eq!(lines_changed("", "a\nb"), (2, 0));
+    }
+
+    #[test]
+    fn b64() {
+        assert_eq!(base64(b"Man"), "TWFu");
+        assert_eq!(base64(b"Ma"), "TWE=");
+        assert_eq!(base64(b"M"), "TQ==");
+    }
+}

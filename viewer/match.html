@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<title>{{TITLE}}</title>
+<style>{{FONTS}}{{CSS}}</style>
+</head>
+<body>
+<noscript><div class="plain">{{NOSCRIPT}}</div></noscript>
+<div id="app" hidden>
+  <header class="top">
+    <div class="brand"><span class="mark" aria-hidden="true">✦</span><b>Battle Bench</b><span class="meta" id="meta"></span></div>
+    <nav class="rounds" id="rounds" aria-label="Rounds"></nav>
+    <span class="roundof" id="roundof"></span>
+  </header>
+  <div class="main" id="main">
+    <section class="stage" id="stage">
+      <div class="arenabox card" id="arenabox"><div class="inner" id="inner"><canvas id="cv" role="img" aria-label="The arena"></canvas></div></div>
+      <div class="ctrl glass" id="ctrl">
+        <button class="play" id="play" aria-label="Play"><svg viewBox="0 0 24 24" aria-hidden="true"><path id="playicon" d="M8 5.5v13l10.5-6.5z"/></svg></button>
+        <div class="time"><span id="tnow">0:00.0</span><span class="t3" id="tend"> / 1:30</span></div>
+        <div class="track" id="track"><svg id="tracksvg" viewBox="0 0 1000 46" preserveAspectRatio="none" aria-hidden="true"></svg><div class="head" id="thead"></div></div>
+        <div class="speeds" id="speeds"><button class="pill" data-s="0.5">½×</button><button class="pill on" data-s="1">1×</button><button class="pill" data-s="4">4×</button></div>
+        <button class="pill" id="speed1" aria-label="Speed">1×</button>
+        <button class="pill" id="layersbtn" aria-expanded="false">Layers</button>
+      </div>
+      <div class="card armour" id="armour">
+        <div class="row"><span class="cap">Armour this round</span><span class="cap" id="armmeta"></span></div>
+        <div class="chartbox" id="chartbox"><canvas id="armcv" aria-hidden="true"></canvas><div class="head" id="ahead"></div></div>
+      </div>
+    </section>
+    <aside class="side" id="side">
+      <div class="card score" id="score">
+        <div class="duo" id="duo"></div>
+        <div class="cap" id="bestof"></div>
+        <h2 id="headline"></h2>
+        <div class="row"><div class="pips" id="pips"></div><span class="q" id="startside"></span></div>
+      </div>
+      <nav class="tabs" id="tabs" aria-label="Panels">
+        <button class="pill on" data-p="events">Events</button><button class="pill" data-p="changes">Changes</button><button class="pill" data-p="stats">Stats</button><button class="pill" data-p="layers">Layers</button>
+      </nav>
+      <div class="panel" id="p-stats"><div id="sidecards"></div></div>
+      <div class="panel card" id="p-changes"></div>
+      <div class="panel card events" id="p-events"></div>
+      <div class="panel card" id="p-layers"></div>
+    </aside>
+  </div>
+</div>
+<script type="application/json" id="data">{{DATA}}</script>
+<script>{{JS}}</script>
+</body>
+</html>
