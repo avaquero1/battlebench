@@ -170,6 +170,52 @@ test('proxy: a socket it can\'t listen on ends it at once (exit 4) with the reas
     fake.stop();
 });
 
+// ---- one model per side -----------------------------------------------------------------------------------------------
+
+const { spawnSync } = require('child_process');
+const LANES = path.resolve(__dirname, '..', '..');
+const SIDE_MODEL = 'claude-opus-5-5';
+const MODEL_VARS = ['ANTHROPIC_SMALL_FAST_MODEL', 'ANTHROPIC_DEFAULT_HAIKU_MODEL', 'ANTHROPIC_DEFAULT_SONNET_MODEL', 'ANTHROPIC_DEFAULT_OPUS_MODEL', 'CLAUDE_CODE_SUBAGENT_MODEL'];
+
+/** What a lane's lane.js hands to claude-turn's run(), read in a child (the lane runs when it is required). */
+function laneLogin(dir) {
+    const code = `const ct = require(${JSON.stringify(path.join(LANES, 'lib', 'claude-turn.js'))});
+        let login; ct.run = (l) => { login = l; };
+        require(${JSON.stringify(path.join(LANES, dir, 'lane.js'))});
+        console.log(JSON.stringify({ login, boxEnv: ct.loginBoxEnv(login, process.env.BB_MODEL), proxyArgs: ct.proxyModelArgs(login, process.env.BB_MODEL) }));`;
+    const env = { PATH: process.env.PATH, BB_LANE_DIR: path.join(LANES, dir), BB_LANE: dir, BB_MODEL: SIDE_MODEL, BB_LEDGER: '/dev/null', BB_LOG: '/dev/null', BB_STATE: '/dev/null' };
+    const r = spawnSync(process.execPath, ['-e', code], { encoding: 'utf8', env });
+    assert.strictEqual(r.status, 0, r.stderr);
+    return JSON.parse(r.stdout);
+}
+
+for (const dir of ['api-key/claude', 'plan/claude', 'plan/minimax']) {
+    test(`${dir}: the CLI's every model setting is the side's model, and the proxy refuses any other model (off-model in the ledger)`, async (t) => {
+        if (!fs.existsSync(path.join(LANES, dir, 'lane.js'))) return t.skip(`lanes/${dir} is private and not in this copy`);
+        const { boxEnv, proxyArgs } = laneLogin(dir);
+        for (const v of MODEL_VARS) assert.ok(boxEnv.includes(`${v}=${SIDE_MODEL}`), `${v} is the side's model`);
+        assert.deepStrictEqual(proxyArgs, ['--model', SIDE_MODEL], 'the proxy is started with the side\'s model');
+        const name = `p-onemodel-${dir.replace('/', '-')}`;
+        const fake = await startFake(name, { steps: [{ text: 'a' }, { text: 'b' }] });
+        const px = await startProxy(name, fake, { auth: path.join(LANES, dir, 'auth.js'), model: proxyArgs[1] });
+        // the CLI's background request for a small model, or a subagent's: refused, and nothing reaches the upstream
+        for (const m of ['claude-haiku-5-5', 'claude-sonnet-5-5', 'claude-fable-5-2']) {
+            const r = await call(px.sock, msg({ model: m }));
+            assert.strictEqual(r.status, 400, `${m} is refused`);
+            assert.match(r.body, new RegExp(`runs ${SIDE_MODEL} only \\(asked: ${m}\\)`));
+        }
+        assert.strictEqual(fake.log().length, 0, 'nothing was forwarded');
+        const off = px.ledger().filter((x) => x.type === 'off-model');
+        assert.deepStrictEqual(off.map((x) => [x.model, x.count]), [['claude-haiku-5-5', false], ['claude-sonnet-5-5', false], ['claude-fable-5-2', false]]);
+        assert.ok(!px.ledger().some((x) => x.type === 'request'), 'a refused request is not a request line');
+        // the side's own model goes through, and is a request line
+        assert.strictEqual((await call(px.sock, msg({ model: SIDE_MODEL }))).status, 200);
+        assert.deepStrictEqual(px.ledger().filter((x) => x.type === 'request').map((x) => x.model), [SIDE_MODEL]);
+        assert.strictEqual(fake.log().length, 1);
+        px.stop(); fake.stop();
+    });
+}
+
 test('after the tests: the test login is in no file the proxies or the fake wrote', () => {
     assert.deepStrictEqual(tokenHits(TMP), []);
 });

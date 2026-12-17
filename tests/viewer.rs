@@ -194,7 +194,7 @@ fn in_progress(name: &str, played: u32) -> PathBuf {
 /// The page of a finished match, as it was before pages of matches in progress existed, for the stand-in against the
 /// house bot `still` (seed 7, a fixed start and end time and one clock for each side). A change to the page itself
 /// (viewer/*) changes this on purpose; then take the new hash from the failure message.
-const FINISHED_PAGE_SHA256: &str = "8d085d703522d07ad5267b71cbef3851027d6d3cd2f4aca96d6d6f45253469fb";
+const FINISHED_PAGE_SHA256: &str = "7e251b867eb92790e450e0974eb7a6b1369f7c29337d47730e21666d463c2bcf";
 
 #[test]
 fn the_page_of_a_finished_match_is_as_it_was() {
@@ -208,8 +208,14 @@ fn the_page_of_a_finished_match_is_as_it_was() {
         f(&mut v);
         std::fs::write(&path, v.to_string()).unwrap();
     };
-    edit("match.json", &|m| m["created"] = "2026-01-01T00:00:00Z".into());
+    // what the match ran on is the machine's (an image or the host's /usr, caps or none): fixed here
+    let ran_on = serde_json::json!({"words": "workbench image 0123456789abcdef · tsc · arena caps systemd (400% CPU, 4G memory, 4 threads)"});
+    edit("match.json", &|m| {
+        m["created"] = "2026-01-01T00:00:00Z".into();
+        m["environment"] = ran_on.clone();
+    });
     edit("result.json", &|r| {
+        r["environment"] = ran_on.clone();
         r["ended"] = "2026-01-01T01:00:00Z".into();
         for slot in ["A", "B"] {
             r["sides"][slot]["time_s"] = 1.0.into();

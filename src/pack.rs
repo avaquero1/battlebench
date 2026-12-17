@@ -1,6 +1,11 @@
 //! The pack a model gets at the start (design 4.3) lives in `pack/`. This module makes the numbers table of
 //! `pack/RULES.md` from `Rules::BB1` and `Limits::BB1`; tests/pack.rs fails when RULES.md doesn't carry it exactly.
-//! It also cuts `pack/TOOLS.md`'s list of house bots to the bots in this copy of the code.
+//! It also cuts `pack/TOOLS.md`'s list of house bots to the bots in this copy of the code, and its `tsc` line to a box
+//! that has `tsc`, and says what a match's box and arena ran on.
+
+use std::path::Path;
+
+use serde_json::{json, Value};
 
 use crate::house::HOUSE;
 use crate::rules::Rules;
@@ -102,10 +107,19 @@ pub fn numbers_table(r: &Rules, l: &Limits) -> String {
 /// made by build.rs from the files there: a public copy may have fewer than six), and its count says how many.
 /// With every bot there the text is unchanged.
 pub fn tools_md(text: &str) -> String {
+    tools_md_for(text, true)
+}
+
+/// `tools_md`, for a box that has `tsc` (the workbench image built with TypeScript, or a host /usr that has it) or has
+/// not: without it TOOLS.md doesn't promise `tsc`.
+pub fn tools_md_for(text: &str, tsc: bool) -> String {
     const WORDS: [&str; 7] = ["No", "One", "Two", "Three", "Four", "Five", "Six"];
     let mut out = String::new();
     let mut bots = false;
     for line in text.split_inclusive('\n') {
+        if !tsc && line.starts_with("- `tsc`") {
+            continue;
+        }
         if line.starts_with("## ") {
             bots = line.trim_end() == "## The house bots";
         }
@@ -125,4 +139,38 @@ pub fn tools_md(text: &str) -> String {
         out.push_str(line);
     }
     out
+}
+
+/// Whether a model's box has the command: in the workbench image's `usr/bin` or `usr/local/bin`, or (no image) in the
+/// host's `/usr`, which the box then uses.
+pub fn box_has(image: Option<&Path>, cmd: &str) -> bool {
+    let usr = image.map_or_else(|| Path::new("/usr").to_path_buf(), |w| w.join("usr"));
+    ["bin", "local/bin"].iter().any(|d| std::fs::symlink_metadata(usr.join(d).join(cmd)).is_ok())
+}
+
+/// What a match's boxes and arenas ran on, for `match.json`, `result.json` and the match page: the system of the model's
+/// box (a workbench image, or the host's /usr), whether it has `tsc`, and how the arena's CPU and memory were capped.
+/// A fallback (no image, or caps asked and not given) is in `words`, so a result shows it ran on one.
+/// `image` is the workbench image's id (None: the host's /usr); `caps` is the runner's arena caps record.
+pub fn environment(image: Option<&str>, tsc: bool, caps: &Value) -> Value {
+    let how = caps["how"].as_str().unwrap_or("none");
+    let asked = caps["asked"].as_str().unwrap_or(how);
+    let system = match image {
+        Some(id) => format!("workbench image {id}"),
+        None => "host /usr (no workbench image)".to_string(),
+    };
+    let capped = if how == "systemd" {
+        format!("arena caps systemd ({}% CPU, {} memory, {} threads)", caps["cpu_quota_pct"], caps["memory_max"].as_str().unwrap_or("?"), caps["threads"])
+    } else if asked == "systemd" {
+        "no arena caps (systemd was asked for and not available)".to_string()
+    } else {
+        "no arena caps (asked for none)".to_string()
+    };
+    json!({
+        "system": if image.is_some() { "workbench image" } else { "host /usr" },
+        "image": image,
+        "tsc": tsc,
+        "arena_caps": how,
+        "words": format!("{system} · {} · {capped}", if tsc { "tsc" } else { "no tsc" }),
+    })
 }

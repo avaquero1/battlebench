@@ -288,3 +288,42 @@ fn tools_md_names_only_commands_the_workbench_image_has() {
     }
     assert!(versions.contains("curl                 (none") && versions.contains("pacman               (none"));
 }
+
+#[test]
+fn tools_md_promises_tsc_only_to_a_box_that_has_it() {
+    let src = pack("TOOLS.md");
+    let line = src.lines().find(|l| l.starts_with("- `tsc`")).expect("TOOLS.md lists tsc");
+    assert_eq!(battlebench::pack::tools_md_for(&src, true), battlebench::pack::tools_md(&src));
+    let without = battlebench::pack::tools_md_for(&src, false);
+    assert!(!without.contains("tsc") && !without.contains("TypeScript"), "{without}");
+    assert_eq!(without.len() + line.len() + 1, battlebench::pack::tools_md_for(&src, true).len(), "only that line is gone");
+    assert!(without.contains("- `python3` (Python 3.14), with no extra packages\n\n## The house bots"), "{without}");
+}
+
+#[test]
+fn the_environment_says_what_the_match_ran_on() {
+    use battlebench::pack::{box_has, environment};
+    use serde_json::json;
+    let caps = json!({"how": "systemd", "asked": "systemd", "cpu_quota_pct": 400, "memory_max": "4G", "threads": 4});
+    let e = environment(Some("5a577196a798e5bb"), true, &caps);
+    assert_eq!(e["words"], "workbench image 5a577196a798e5bb · tsc · arena caps systemd (400% CPU, 4G memory, 4 threads)");
+    assert_eq!((e["system"].as_str(), e["tsc"].as_bool(), e["arena_caps"].as_str()), (Some("workbench image"), Some(true), Some("systemd")));
+    // the fallbacks are said: no image, no tsc, caps asked for and not given
+    let none = json!({"how": "none", "asked": "systemd", "cpu_quota_pct": 400, "memory_max": "4G", "threads": 4});
+    let e = environment(None, false, &none);
+    assert_eq!(e["words"], "host /usr (no workbench image) · no tsc · no arena caps (systemd was asked for and not available)");
+    assert!(e["image"].is_null());
+    // caps asked for none are not a fallback
+    let off = json!({"how": "none", "asked": "none", "cpu_quota_pct": 400, "memory_max": "4G", "threads": 4});
+    assert!(environment(None, true, &off)["words"].as_str().unwrap().ends_with("no arena caps (asked for none)"));
+    // box_has: an image's usr/bin and usr/local/bin (a link counts: `tsc` is a script there), nothing else
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-pack-environment");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("usr/bin")).unwrap();
+    std::fs::create_dir_all(dir.join("usr/local/bin")).unwrap();
+    std::fs::write(dir.join("usr/bin/bash"), "").unwrap();
+    assert!(box_has(Some(&dir), "bash") && !box_has(Some(&dir), "tsc"));
+    std::fs::write(dir.join("usr/local/bin/tsc"), "").unwrap();
+    assert!(box_has(Some(&dir), "tsc"));
+    assert!(box_has(None, "sh"), "no image: the host's /usr");
+}

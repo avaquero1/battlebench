@@ -463,6 +463,7 @@ pub fn match_data(dir: &Path) -> Result<Value, String> {
         "ended": res.get("ended").cloned().unwrap_or(Value::Null),
         "deal": m["deal"].get("name").cloned().unwrap_or(Value::Null),
         "test": m["deal"].get("test").and_then(Value::as_bool).unwrap_or(false),
+        "environment": res.get("environment").filter(|e| !e.is_null()).or(m.get("environment")).and_then(|e| e["words"].as_str()).map_or(Value::Null, |w| json!(w)),
         "of": m["deal"].get("rounds").and_then(Value::as_i64).unwrap_or(5),
         "label": res.get("label").cloned().unwrap_or(Value::Null),
         "error": res.get("error").cloned().unwrap_or(Value::Null),

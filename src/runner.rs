@@ -141,6 +141,11 @@ fn sha_hex(b: &[u8]) -> String {
     Sha256::digest(b).iter().map(|x| format!("{x:02x}")).collect()
 }
 
+/// The workbench image's id: the start of the sha256 of its SHA256SUMS (the image's sums are beside its folder).
+fn workbench_id(w: &Path) -> String {
+    std::fs::read(w.join("../SHA256SUMS")).map(|b| sha_hex(&b)[..16].to_string()).unwrap_or("image".into())
+}
+
 fn random_u64() -> u64 {
     let mut b = [0u8; 8];
     if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
@@ -536,7 +541,7 @@ impl Runner {
             hostfile::write_host_file(&d, "work/TASK.md", fill(&task, &deal_words(&self.deal)))?;
             // and its TOOLS.md lists the house bots this copy of the code has
             let tools = std::fs::read_to_string(pack.join("TOOLS.md")).map_err(|e| e.to_string())?;
-            hostfile::write_host_file(&d, "work/TOOLS.md", crate::pack::tools_md(&tools))?;
+            hostfile::write_host_file(&d, "work/TOOLS.md", crate::pack::tools_md_for(&tools, crate::pack::box_has(wb.as_deref(), "tsc")))?;
             for sub in ["rounds", "scripts", "notes"] {
                 hostfile::make_dirs(&d, format!("work/{sub}"))?;
             }
@@ -562,9 +567,10 @@ impl Runner {
                 "pack": pack_id(&pack),
                 "guest_sha256": crate::sandbox::guest_sha256(),
                 "prices": self.prices_file.file_name().map(|n| n.to_string_lossy().to_string()),
-                "workbench": match &wb { Some(w) => std::fs::read(w.join("../SHA256SUMS")).map(|b| sha_hex(&b)[..16].to_string()).unwrap_or("image".into()), None => "host /usr".into() },
+                "workbench": match &wb { Some(w) => workbench_id(w), None => "host /usr".into() },
             },
             "arena_caps": caps,
+            "environment": crate::pack::environment(wb.as_ref().map(|w| workbench_id(w)).as_deref(), crate::pack::box_has(wb.as_deref(), "tsc"), &caps),
             "hook": self.hook.is_some(),
         });
         std::fs::write(self.out.join("match.json"), serde_json::to_string_pretty(&info).unwrap() + "\n").map_err(|e| e.to_string())?;
@@ -581,7 +587,7 @@ impl Runner {
         let want = self.cfg.v.pointer("/arena/caps").and_then(Value::as_str).unwrap_or("systemd");
         let ok = want == "systemd"
             && Command::new("systemd-run").args(["--user", "--scope", "--quiet", "--collect", "--", "true"]).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
-        json!({"how": if ok { "systemd" } else { "none" }, "cpu_quota_pct": cpu, "memory_max": mem, "threads": threads})
+        json!({"how": if ok { "systemd" } else { "none" }, "asked": want, "cpu_quota_pct": cpu, "memory_max": mem, "threads": threads})
     }
 
     fn start_arena(&mut self, i: usize, caps: &Value) -> Result<Value, String> {
@@ -1555,6 +1561,7 @@ impl Runner {
             "holds": self.holds,
             "sides": sides,
             "prices": self.prices_file.file_name().map(|n| n.to_string_lossy().to_string()),
+            "environment": std::fs::read_to_string(self.out.join("match.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).map_or(Value::Null, |m| m["environment"].clone()),
             "ended": iso_now(),
         })
     }
