@@ -260,8 +260,8 @@ impl Arena {
             "map" => self.map(&r),
             "budget" => self.budget(),
             "status" => Ok(Answer::text(status())),
-            "help" | "--help" | "-h" => Ok(Answer::text(HELP.into())),
-            c => Err(format!("unknown arena command {c:?}\n{HELP}")),
+            "help" | "--help" | "-h" => Ok(Answer::text(help())),
+            c => Err(format!("unknown arena command {c:?}\n{}", help())),
         };
         let mut m: Msg = vec![];
         let mut played = 0;
@@ -646,7 +646,12 @@ fn status() -> String {
     format!("pid {}\ninterfaces {}\nhome {}\n", std::process::id(), ifaces.join(","), if home { "visible" } else { "absent" })
 }
 
-pub const HELP: &str = "\
+/// The arena's help: its commands, and the house bots of this copy of the code (`HOUSE`, from the files there).
+pub fn help() -> String {
+    format!("{COMMANDS}house bots: {}\n", HOUSE.join(", "))
+}
+
+const COMMANDS: &str = "\
 arena commands (TOOLS.md has the details):
   arena check [--script F] [--map S]
   arena battle --vs BOT|FILE.js [--map S] [--round K] [--side west|east] [--out DIR] [--script F]
@@ -656,7 +661,6 @@ arena commands (TOOLS.md has the details):
   arena map --seed N [--json]    arena map --round K [--json]
   arena ghost --round K [--seed S] [--out DIR] [--script F]
   budget
-house bots: still, wander, rush, strafe, sniper, hunter
 ";
 
 /// Runs `battlebench arena serve` in its own bwrap: no network, no view of /home, its own pid namespace, only /usr, the

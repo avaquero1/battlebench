@@ -102,6 +102,32 @@ fn api_and_tools_md_have_the_limits() {
 }
 
 #[test]
+fn tools_md_and_the_arena_help_list_the_house_bots_this_copy_has() {
+    // HOUSE is made by build.rs from the bot files there: a public copy may have three of the six. The TOOLS.md a model
+    // gets (the runner writes it into the side's workspace) and the arena's help list exactly those.
+    use battlebench::house::HOUSE;
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let ladder = ["still", "wander", "rush", "strafe", "sniper", "hunter"];
+    let present: Vec<&str> = ladder.into_iter().filter(|b| root.join(format!("js/house/{b}.js")).is_file()).collect();
+    assert_eq!(HOUSE.to_vec(), present);
+    let src = pack("TOOLS.md");
+    let tools = battlebench::pack::tools_md(&src);
+    for b in ladder {
+        assert_eq!(tools.contains(&format!("| `{b}` | ")), HOUSE.contains(&b), "TOOLS.md and {b}");
+    }
+    let count = ["No", "One", "Two", "Three", "Four", "Five", "Six"][HOUSE.len()];
+    assert!(tools.contains(&format!("\n{count} bot{}, written for v1.", if HOUSE.len() == 1 { "" } else { "s" })), "{tools}");
+    if HOUSE.len() == 6 {
+        assert_eq!(tools, src, "with every bot, TOOLS.md is as written");
+    }
+    let help = battlebench::arena::help();
+    assert_eq!(help.lines().last().unwrap(), format!("house bots: {}", HOUSE.join(", ")), "{help}");
+    for b in ladder.iter().filter(|b| !HOUSE.contains(b)) {
+        assert!(!help.contains(b), "the help names {b}, which this copy doesn't have");
+    }
+}
+
+#[test]
 fn the_pack_has_no_house_code_and_the_files_of_design_4_3() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     for f in ["TASK.md", "RULES.md", "API.md", "TOOLS.md", "RECORD.md", "example/tank.js", "tank.js"] {

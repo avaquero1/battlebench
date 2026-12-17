@@ -541,6 +541,9 @@ impl Runner {
             // the side's TASK.md says this deal's numbers, as its first message does
             let task = std::fs::read_to_string(pack.join("TASK.md")).map_err(|e| e.to_string())?;
             std::fs::write(d.join("work/TASK.md"), fill(&task, &deal_words(&self.deal))).map_err(|e| e.to_string())?;
+            // and its TOOLS.md lists the house bots this copy of the code has
+            let tools = std::fs::read_to_string(pack.join("TOOLS.md")).map_err(|e| e.to_string())?;
+            std::fs::write(d.join("work/TOOLS.md"), crate::pack::tools_md(&tools)).map_err(|e| e.to_string())?;
             for sub in ["rounds", "scripts", "notes"] {
                 std::fs::create_dir_all(d.join("work").join(sub)).map_err(|e| e.to_string())?;
             }

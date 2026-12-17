@@ -1,6 +1,8 @@
 //! The pack a model gets at the start (design 4.3) lives in `pack/`. This module makes the numbers table of
 //! `pack/RULES.md` from `Rules::BB1` and `Limits::BB1`; tests/pack.rs fails when RULES.md doesn't carry it exactly.
+//! It also cuts `pack/TOOLS.md`'s list of house bots to the bots in this copy of the code.
 
+use crate::house::HOUSE;
 use crate::rules::Rules;
 use crate::sandbox::{Limits, JS_HEAP};
 
@@ -94,4 +96,33 @@ pub fn numbers_table(r: &Rules, l: &Limits) -> String {
         s += &format!("| {k} | {v} |\n");
     }
     s
+}
+
+/// `pack/TOOLS.md` as a model gets it. The house bots' section lists only the bots in this copy of the code (`HOUSE`,
+/// made by build.rs from the files there: a public copy may have fewer than six), and its count says how many.
+/// With every bot there the text is unchanged.
+pub fn tools_md(text: &str) -> String {
+    const WORDS: [&str; 7] = ["No", "One", "Two", "Three", "Four", "Five", "Six"];
+    let mut out = String::new();
+    let mut bots = false;
+    for line in text.split_inclusive('\n') {
+        if line.starts_with("## ") {
+            bots = line.trim_end() == "## The house bots";
+        }
+        if bots {
+            if let Some(name) = line.strip_prefix("| `").and_then(|r| r.split('`').next()) {
+                if !HOUSE.contains(&name) {
+                    continue;
+                }
+            }
+            if let Some(rest) = WORDS[1..].iter().find_map(|w| line.strip_prefix(w).and_then(|r| r.strip_prefix(" bots,"))) {
+                let n = HOUSE.len();
+                let count = WORDS.get(n).map(|w| w.to_string()).unwrap_or(n.to_string());
+                out.push_str(&format!("{count} bot{},{rest}", if n == 1 { "" } else { "s" }));
+                continue;
+            }
+        }
+        out.push_str(line);
+    }
+    out
 }
