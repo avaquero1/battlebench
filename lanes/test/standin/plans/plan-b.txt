@@ -1,4 +1,3 @@
 # Side B of the runner's whole-match test (tests/match.rs).
 break-1 main slow
-break-2 main pause
 break-4 main refuse

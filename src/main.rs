@@ -22,11 +22,12 @@ use battlebench::{bots, replay, sandbox, show};
 const USAGE: &str = "\
 battlebench (bb1): the engine core and the script sandbox
 
-  battlebench battle --west BOT|FILE.js --east BOT|FILE.js [--seed N] [--map-seed N] [--round K] [--score W,E]
+  battlebench battle --west BOT|FILE.js --east BOT|FILE.js [--seed N] [--map-seed N] [--round K] [--score W,E] [--rounds N]
                      [--out DIR] [--sides [--secret-map]]
       Plays one battle and writes its record to DIR (default out/battle-<seed>). --sides also writes each side's own
       view to DIR/west and DIR/east (--secret-map: with the map seed left out). The map comes from --map-seed (default:
-      the battle's seed). --score is the match score before this round.
+      the battle's seed). --score is the match score before this round; --rounds N says it is a round of an N-round
+      match (the side summaries then give the score after it and the next round's side).
   battlebench match --a LANE:MODEL[:EFFORT]|house:BOT --b ... [--deal bb1|test|FILE] [--maps S1,..,S5 | --set FILE]
                     [--seed N] [--id ID] [--out DIR] [--wait]
       Plays a whole match (design 4): the build, five rounds and four breaks, and writes the match folder (RUNNER.md).
@@ -224,7 +225,8 @@ fn run(args: Vec<String>) -> Result<(), String> {
             let (w, wsrc) = sandbox::controller(&west)?;
             let (e, esrc) = sandbox::controller(&east)?;
             let t0 = std::time::Instant::now();
-            let rec = Battle::new(&rules, &map, [w, e], seed, round, score).run();
+            let mut rec = Battle::new(&rules, &map, [w, e], seed, round, score).run();
+            rec.meta.rounds = arg(rest, "--rounds").map(|s| num(&s)).transpose()?.unwrap_or(0) as u32;
             let secs = t0.elapsed().as_secs_f64();
             record::write(&out, &rec, Pov::Neutral).map_err(|e| e.to_string())?;
             // the scripts that played go beside the neutral record, so `replay` can play it again

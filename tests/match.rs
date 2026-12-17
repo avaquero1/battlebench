@@ -5,6 +5,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use std::sync::Mutex;
+
 use serde_json::Value;
 
 fn repo() -> PathBuf {
@@ -27,10 +29,18 @@ fn json(p: &Path) -> Value {
 }
 
 fn play(a: &str, b: &str, name: &str) -> (PathBuf, Value) {
+    play_deal(a, b, name, "test")
+}
+
+/// One match at a time (the machine's rule: at most 3 battle processes at once).
+static ONE: Mutex<()> = Mutex::new(());
+
+fn play_deal(a: &str, b: &str, name: &str, deal: &str) -> (PathBuf, Value) {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let out = repo().join("target/test-match").join(name);
     let _ = std::fs::remove_dir_all(&out);
     let o = Command::new("nice")
-        .args(["-n", "19", env!("CARGO_BIN_EXE_battlebench"), "match", "--a", a, "--b", b, "--deal", "test", "--out"])
+        .args(["-n", "19", env!("CARGO_BIN_EXE_battlebench"), "match", "--a", a, "--b", b, "--deal", deal, "--out"])
         .arg(&out)
         .env("BB_QUIET", "1")
         .env("BB_CONFIG", repo().join("config.example.json"))
@@ -64,11 +74,8 @@ fn a_whole_match_with_stand_ins_on_both_sides() {
     assert!(flags.contains("break-3: money") && flags.contains("break-4: kept the previous script"), "{flags}");
     let round5 = r["sides"]["A"]["scripts"].as_array().unwrap().iter().find(|s| s["round"] == 5).unwrap()["script"].as_str().unwrap().to_string();
     assert!(round5.ends_with("break-3.js"), "round 5 played the previous script: {round5}");
-    // B: the time limit, a pause (plan-limit line) and its resume, a refusal in a break (its old script plays)
+    // B: the time limit, a refusal in a break (its old script plays). Pauses: a_pause_stops_both_sides_clocks.
     assert_eq!(row("B", "break-1", "main")["ended"], "time");
-    let p = row("B", "break-2", "main");
-    assert_eq!((p["ended"].as_str(), p["launches"].as_u64()), (Some("turn-ended"), Some(2)), "{p:#}");
-    assert!(p["paused_s"].as_f64().unwrap() > 1.0);
     // the break message is the fixed text with the facts filled in
     let prompt = std::fs::read_to_string(out.join("sides/A/phases/break-1/prompt-1.txt")).unwrap();
     assert!(prompt.starts_with("Round 1 is over: ") && prompt.contains("Round 2 is on a new map, and you start east."), "{prompt}");
@@ -83,6 +90,22 @@ fn a_whole_match_with_stand_ins_on_both_sides() {
             assert!(work.join(format!("scripts/round-{k}.js")).is_file());
         }
         assert!(!work.join("rounds/1/scripts").exists(), "no scripts in a side's round record");
+        // summary.md speaks to the side ("you", "the enemy"), with the score after the round and the next round's side
+        let mut won = 0;
+        for k in 1..=5usize {
+            let rd = &r["rounds"][k - 1];
+            won += u32::from(rd["winner"] == s);
+            let lost = u32::try_from(k).unwrap() - won - (1..=k).filter(|&j| r["rounds"][j - 1]["winner"].is_null()).count() as u32;
+            let md = std::fs::read_to_string(work.join(format!("rounds/{k}/summary.md"))).unwrap();
+            let lines: Vec<&str> = md.lines().collect();
+            assert_eq!(lines.len(), 5, "{md}");
+            let first = if rd["winner"] == s { "you won" } else if rd["winner"].is_null() { "a draw" } else { "you lost" };
+            assert!(lines[0].starts_with(&format!("Round {k}: {first}")), "{md}");
+            assert!(lines[1].starts_with("Armour left: you ") && lines[1].contains(", the enemy "), "{md}");
+            let next = if k == 5 { "That was the last round.".to_string() } else { format!("Round {}: you start {}.", k + 1, if (k % 2 == 1) == (s == "A") { "east" } else { "west" }) };
+            assert!(lines[4].starts_with("Your script: ") && lines[4].ends_with(&format!("Match: you {won}, the enemy {lost}. {next}")), "{md}");
+            assert!(!md.split(|c: char| !c.is_alphabetic()).any(|w| w == "me") && !md.contains("before this round"), "{md}");
+        }
         let mut fs = vec![];
         files(&work, &mut fs);
         for f in fs {
@@ -111,4 +134,42 @@ fn a_side_without_a_playable_script_is_labelled_and_the_match_unrated() {
         assert_eq!(r["label"], "unrated");
         assert!(r["rounds"].as_array().unwrap().is_empty());
     }
+}
+
+#[test]
+fn a_pause_stops_both_sides_clocks() {
+    // Design 4.2: A's lane meets a provider usage limit in break 1 (a plan-limit line that resets 2 s later) while B is
+    // busy until its time limit. Both turns pause, both clocks stop, and both resume together with the fixed message.
+    let deal = repo().join("target/test-match/pause-deal.json");
+    std::fs::create_dir_all(deal.parent().unwrap()).unwrap();
+    let mut d = json(&repo().join("deals/test.json"));
+    d["rounds"] = 2.into();
+    std::fs::write(&deal, d.to_string()).unwrap();
+    let (out, r) = play_deal("test/standin:pause", "test/standin:slow", "pause", deal.to_str().unwrap());
+    assert_eq!(r["label"], "rated", "{r:#}");
+    let row = |s: &str| r["sides"][s]["phases"].as_array().unwrap().iter().find(|p| p["phase"] == "break-1").unwrap().clone();
+    let (a, b) = (row("A"), row("B"));
+    let limit = b["time_limit_s"].as_f64().unwrap();
+    // both paused (A for its limit, B because A paused), both launched again
+    assert_eq!((a["ended"].as_str(), a["launches"].as_u64()), (Some("turn-ended"), Some(2)), "{a:#}");
+    assert_eq!((b["ended"].as_str(), b["launches"].as_u64()), (Some("time"), Some(2)), "{b:#}");
+    assert!(a["paused_s"].as_f64().unwrap() > 1.0, "{a:#}");
+    assert!(b["paused_s"].as_f64().unwrap() > 1.0, "{b:#}");
+    // B's clock stopped: it ran its whole limit of working time, and the pause came on top of it on the wall clock
+    let ledger = std::fs::read_to_string(out.join("sides/B/phases/break-1/ledger.jsonl")).unwrap();
+    assert!(ledger.contains(r#""type":"pause-start""#) && ledger.contains("the other side's pause"), "{ledger}");
+    let b_time = b["time_s"].as_f64().unwrap();
+    assert!(b_time >= limit - 0.5 && b_time < limit + 4.0, "B worked {b_time} s of {limit}");
+    let log = std::fs::read_to_string(out.join("runner.log")).unwrap();
+    assert!(log.contains("side B break-1: pause (the other side's pause: both clocks stop)"), "{log}");
+    // both resumed with the same fixed text, which says nothing of whose limit it was
+    let resume = std::fs::read_to_string(repo().join("prompts/resume-pause.txt")).unwrap();
+    for s in ["A", "B"] {
+        assert_eq!(std::fs::read_to_string(out.join("sides").join(s).join("phases/break-1/prompt-2.txt")).unwrap(), resume);
+    }
+    assert!(!resume.contains("provider") && !resume.contains("limit"));
+    // the resumes were at the same moment: within one poll of each other
+    let at = |s: &str| log.lines().find(|l| l.contains(&format!("side {s} break-1: lane started (launch 2"))).map(|l| l[..20].to_string()).unwrap();
+    let secs = |t: String| -> i64 { t[11..13].parse::<i64>().unwrap() * 3600 + t[14..16].parse::<i64>().unwrap() * 60 + t[17..19].parse::<i64>().unwrap() };
+    assert!((secs(at("A")) - secs(at("B"))).abs() <= 1, "{log}");
 }

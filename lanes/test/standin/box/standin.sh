@@ -22,5 +22,6 @@ case "$BB_DO" in
   bad) printf 'function tick(view) {\n  return { drive: 1 \n' > tank.js; arena check | head -1 ;;
   stall) printf '// stalled\n' >> tank.js; exec sleep 1000 ;;
   idle) exec sleep 1000 ;;
+  work) cp example/tank.js tank.js; while :; do budget | head -2 | tail -1; sleep 0.3; done ;;
   slow|money) printf '// slow\n' >> tank.js; while :; do budget | head -2 | tail -1; sleep 0.3; done ;;
 esac

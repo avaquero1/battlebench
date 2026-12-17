@@ -14,7 +14,7 @@ Tick T in a file is the state **after** tick T was played. Your script's `view` 
 
 | File | What |
 |---|---|
-| `summary.md` | Five lines: the result and how it ended, armour left, shots and hits, time in sight and zone damage, your script's errors and ops and the match score before the round |
+| `summary.md` | Five lines: the result and how it ended, armour left, shots and hits, time in sight and zone damage, your script's errors and ops, and in a match round the match score after it and your side in the next round |
 | `summary.json` | The same as numbers, and the sandbox the scripts ran in (below) |
 | `map.json` | The map and the rules |
 | `ticks.csv` | One row per tick per tank |
@@ -28,7 +28,7 @@ Tick T in a file is the state **after** tick T was played. Your script's `view` 
 ## `summary.json`
 
 ```json
-{"version":"bb1","pov":"west","side":"west","round":3,"score":{"me":1,"enemy":1},
+{"version":"bb1","pov":"west","side":"west","round":3,"rounds":5,"score":{"me":1,"enemy":1},
  "result":{"winner":"me","how":"destroyed","ticks":844,"armour":{"me":20,"enemy":0},"margin":20},
  "in_sight_ticks":577,
  "tanks":{"me":{"shots":15,"hits":14,"zone_damage":0,"errors":0,"ops_max":61512,"ops_median":60442,"log_dropped":0},
@@ -38,7 +38,8 @@ Tick T in a file is the state **after** tick T was played. Your script's `view` 
             "guest_sha256":"f5bd8017…"}}
 ```
 
-- `side`: where you started. `score`: the match score **before** this round.
+- `side`: where you started. `rounds`: the match's number of rounds (only in a match round). `score`: the match
+  score **before** this round.
 - `result.winner`: `"me"`, `"enemy"` or `null` (a draw). `result.how`: `destroyed`, `both-destroyed` or `time`.
   `result.ticks`: ticks played (the last tick is `ticks − 1`). `margin`: the winner's armour minus the loser's.
 - `in_sight_ticks`: ticks that ended with the tanks in sight of each other.

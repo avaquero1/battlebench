@@ -1,0 +1,423 @@
+//! The Claude lanes end to end: the real Claude Code CLI in the model's box, through the lane's proxy, against a FAKE
+//! Anthropic upstream (lanes/lib/test/fake-anthropic.js, on a unix socket). No model is called, no network is used, and
+//! the login is a random test secret in a test folder. One match each (a build, round 1, a break, round 2, against
+//! `house:still`): plan/claude with its token from a file, plan/claude with it from the environment, and api-key/claude
+//! (whose build is cut at its time limit, so the lane's SIGINT to claude in the box runs too).
+//!
+//! Each asserts: every request reached the upstream with the test login (authOk) and the lane's own scheme, at the
+//! effort asked, with exactly the lane's tools; the ledger has one line per answered request; the transcript is in the
+//! side's own CLAUDE_CONFIG_DIR, and the break resumed the build's session; the model's shell saw no host path; and the
+//! secret (or its base64) is in no file of the test folder (the match folder, its records and logs, the fake's log)
+//! and not in the runner's output.
+//!
+//! The CLI comes from BB_CLAUDE_CLI, else the local settings' lanes["plan/claude"].cli. Without a CLI, node or bwrap
+//! the tests say so and pass without running (the lane's pinned sha256 is checked by the lane itself).
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+/// One match at a time (each has an arena and plays rounds; the machine's rule is at most 3 battle processes).
+static ONE: Mutex<()> = Mutex::new(());
+
+fn repo() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn expand(s: &str) -> PathBuf {
+    match (s.strip_prefix("~/"), std::env::var_os("HOME")) {
+        (Some(rest), Some(h)) => PathBuf::from(h).join(rest),
+        _ if Path::new(s).is_absolute() => PathBuf::from(s),
+        _ => repo().join(s),
+    }
+}
+
+/// The Claude Code CLI to test with, or None (the test is skipped and says why).
+fn cli() -> Option<PathBuf> {
+    let from_settings = || -> Option<PathBuf> {
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(repo().join("battlebench.local.json")).ok()?).ok()?;
+        v.pointer("/lanes/plan~1claude/cli").and_then(Value::as_str).map(expand)
+    };
+    let p = std::env::var_os("BB_CLAUDE_CLI").map(PathBuf::from).or_else(from_settings)?;
+    p.is_file().then_some(p)
+}
+
+fn have(cmd: &str) -> bool {
+    Command::new(cmd).arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn base64(b: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::new();
+    for c in b.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            s.push(if i <= c.len() { A[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+        }
+    }
+    s
+}
+
+fn jsonl(p: &Path) -> Vec<Value> {
+    std::fs::read_to_string(p).unwrap_or_default().lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
+}
+
+fn files(dir: &Path, out: &mut Vec<PathBuf>) {
+    for e in std::fs::read_dir(dir).unwrap().flatten() {
+        let t = e.file_type().unwrap();
+        if t.is_dir() {
+            files(&e.path(), out)
+        } else if t.is_file() {
+            out.push(e.path())
+        }
+    }
+}
+
+/// The files under `dir` (but `skip`) whose bytes hold any of the needles.
+fn hits(dir: &Path, skip: &Path, needles: &[String]) -> Vec<PathBuf> {
+    let mut all = vec![];
+    files(dir, &mut all);
+    all.into_iter()
+        .filter(|p| p != skip)
+        .filter(|p| {
+            let b = std::fs::read(p).unwrap_or_default();
+            needles.iter().any(|n| b.windows(n.len()).any(|w| w == n.as_bytes()))
+        })
+        .collect()
+}
+
+/// The fake upstream, stopped when dropped (also when an assert fails half-way).
+struct Fake(Child);
+impl Drop for Fake {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+enum Login {
+    PlanFile,
+    PlanEnv,
+    ApiKey,
+}
+
+struct Run {
+    dir: PathBuf,
+    out: PathBuf,
+    result: Value,
+    fake_log: Vec<Value>,
+    runner_out: String,
+}
+
+/// What a case changes: the build's time limit, the rounds, and the plan hook (its settings, and the clock it reads).
+struct Case {
+    /// The box's system: the workbench image when it is built (workbench/build.sh), else the host's /usr.
+    image: bool,
+    build_s: u32,
+    rounds: u32,
+    plan_hook: Option<Value>,
+    now_ms: Option<i64>,
+}
+
+const PLAIN: Case = Case { image: false, build_s: 120, rounds: 2, plan_hook: None, now_ms: None };
+
+/// Plays one match: side A on the lane against the fake, side B `house:still`. `steps` are the fake's answers, one
+/// per main request in order (byCall).
+fn play(name: &str, login: Login, steps: Value, case: Case) -> Option<(Run, String)> {
+    let Some(cli) = cli() else {
+        eprintln!("no Claude Code CLI (BB_CLAUDE_CLI or lanes[\"plan/claude\"].cli in battlebench.local.json): skipped");
+        return None;
+    };
+    if !have("node") || !have("bwrap") {
+        eprintln!("no node or bwrap: skipped");
+        return None;
+    }
+    let lane = if matches!(login, Login::ApiKey) { "api-key/claude" } else { "plan/claude" };
+    if !repo().join("lanes").join(lane).is_dir() || (case.plan_hook.is_some() && !repo().join("lanes/plan/hook").is_dir()) {
+        eprintln!("lanes/{lane} (or the plan hook) is not in this copy (plan lanes are private): skipped");
+        return None;
+    }
+    let dir = repo().join("target/test-claude-lane").join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("secrets")).unwrap();
+
+    // a random test secret, in a 600 file (the file case) or the runner's environment (the env cases)
+    let mut raw = [0u8; 24];
+    std::fs::File::open("/dev/urandom").unwrap().read_exact(&mut raw).unwrap();
+    let secret = format!("bb1test-{}", hex(&raw));
+    let token_file = dir.join("secrets/token");
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&token_file).unwrap();
+        writeln!(f, "{secret}").unwrap();
+    }
+
+    // the fake upstream
+    let sock = dir.join("fake.sock");
+    let script = json!({
+        "log": dir.join("fake.log"), "tokenSha256": hex(&Sha256::digest(secret.as_bytes())),
+        "model": "claude-haiku-5-5", "byCall": true, "steps": steps, "meterFile": dir.join("meter.json"),
+    });
+    std::fs::write(dir.join("meter.json"), json!({"weekly": 20}).to_string()).unwrap();
+    std::fs::write(dir.join("script.json"), script.to_string()).unwrap();
+    let mut child = Command::new("node").arg(repo().join("lanes/lib/test/fake-anthropic.js")).arg(dir.join("script.json")).arg(&sock).stdout(Stdio::piped()).spawn().unwrap();
+    let mut first = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut first).unwrap();
+    assert_eq!(first.trim(), "ready");
+    let fake = Fake(child);
+
+    // the settings and a short deal: build, round 1, break 1, round 2
+    let mut cfg: Value = serde_json::from_str(&std::fs::read_to_string(repo().join("config.example.json")).unwrap()).unwrap();
+    for l in ["plan/claude", "api-key/claude"] {
+        cfg["lanes"][l]["cli"] = json!(cli);
+    }
+    if matches!(login, Login::PlanFile) {
+        cfg["lanes"]["plan/claude"]["token_file"] = json!(token_file);
+    }
+    if !case.image {
+        cfg["workbench"] = json!(dir.join("no-workbench"));
+    }
+    if let Some(h) = &case.plan_hook {
+        let mut h = h.clone();
+        let t = repo().join("lanes/plan/hook/test");
+        h["usageCommand"] = json!(["node", t.join("fake-meter.js"), dir.join("meter.json")]);
+        h["quietCommand"] = json!(["node", t.join("fake-quiet.js"), dir.join("quiet.json")]);
+        h["stateDir"] = json!(dir.join("plan-state"));
+        cfg["plan_hook"] = h;
+        cfg["hook"] = json!(repo().join("lanes/plan/hook/hook"));
+    }
+    std::fs::write(dir.join("config.json"), serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+    let deal = json!({
+        "format": "bb1-deal/1", "name": "lane-test", "note": "the Claude lane test: two rounds, short limits",
+        "rounds": case.rounds, "build": {"time_s": case.build_s, "usd": 1}, "break": {"time_s": 90, "usd": 0.5}, "retry": {"time_s": 30},
+        "stall_s": 120, "grace_s": 20, "void_resumes": 0, "max_pauses": 0, "meter_every_s": 2,
+    });
+    std::fs::write(dir.join("deal.json"), deal.to_string()).unwrap();
+
+    let out = dir.join("match");
+    let mut c = Command::new("nice");
+    c.args(["-n", "19", env!("CARGO_BIN_EXE_battlebench"), "match", "--a", &format!("{lane}:claude-haiku-5-5:low"), "--b", "house:still", "--deal"])
+        .arg(dir.join("deal.json"))
+        .arg("--out")
+        .arg(&out)
+        .env("BB_QUIET", "1")
+        .env("BB_CONFIG", dir.join("config.json"))
+        .env("BB_CLAUDE_UPSTREAM", format!("unix:{}", sock.display()))
+        .env_remove("BB_HOOK")
+        .env_remove("BB_CLAUDE_CLI")
+        .env_remove("BB_CLAUDE_TOKEN_FILE")
+        .env_remove("BB_CLAUDE_OAUTH_TOKEN")
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("CLAUDE_CODE_OAUTH_TOKEN");
+    if let Some(t) = case.now_ms {
+        c.env("BB_HOOK_NOW_MS", t.to_string());
+    }
+    match login {
+        Login::PlanFile => {}
+        Login::PlanEnv => {
+            c.env("BB_CLAUDE_OAUTH_TOKEN", &secret);
+        }
+        Login::ApiKey => {
+            c.env("ANTHROPIC_API_KEY", &secret);
+        }
+    }
+    let o = c.output().unwrap();
+    drop(fake);
+    let runner_out = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    assert!(o.status.success(), "{runner_out}\n{}", std::fs::read_to_string(out.join("runner.log")).unwrap_or_default());
+    let result: Value = serde_json::from_str(&std::fs::read_to_string(out.join("result.json")).unwrap()).unwrap();
+    let fake_log = jsonl(&dir.join("fake.log"));
+    Some((Run { dir, out, result, fake_log, runner_out }, secret))
+}
+
+/// What every lane run must show.
+fn common(r: &Run, secret: &str, scheme: &str, from: &str) {
+    let a = &r.result["sides"]["A"];
+    assert_eq!(r.result["label"], "rated", "{:#}", r.result);
+    assert_eq!(a["label"], "completed");
+    // the login: every request reached the fake with the test secret, in the lane's scheme
+    let main: Vec<&Value> = r.fake_log.iter().filter(|x| x["main"] == true).collect();
+    assert!(main.len() >= 4, "{:#?}", r.fake_log);
+    assert!(r.fake_log.iter().all(|x| x["authOk"] == true), "a request without the test login: {:#?}", r.fake_log);
+    for x in &main {
+        assert_eq!(x["answer"], 200);
+        assert_eq!(x["effort"], "low", "the effort asked reaches the provider");
+        let mut tools: Vec<String> = x["tools"].as_array().unwrap().iter().map(|t| t.as_str().unwrap().to_string()).collect();
+        tools.sort();
+        assert_eq!(tools, ["Bash", "Edit", "Glob", "Grep", "Read", "Write"], "exactly the lane's tools");
+        let beta: Vec<&str> = x["beta"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        match scheme {
+            "bearer" => assert!(x["authScheme"] == "Bearer" && x["xApiKey"] == false && beta.iter().any(|b| b.starts_with("oauth-")), "{x}"),
+            _ => assert!(x["authScheme"].is_null() && x["xApiKey"] == true && !beta.iter().any(|b| b.starts_with("oauth-")), "{x}"),
+        }
+    }
+    // the ledger: one request line per answered main request, at the model and effort asked
+    let side = r.out.join("sides/A");
+    let mut reqs = vec![];
+    for ph in ["build", "break-1"] {
+        reqs.extend(jsonl(&side.join("phases").join(ph).join("ledger.jsonl")).into_iter().filter(|x| x["type"] == "request"));
+    }
+    assert_eq!(reqs.len(), r.fake_log.iter().filter(|x| x["answer"] == 200).count());
+    assert!(reqs.iter().all(|x| x["model"] == "claude-haiku-5-5" && x["effort"] == "low"));
+    assert!(a["usd"].as_f64().unwrap() > 0.0);
+    // lane-info: the pinned CLI, where the login came from, and only a prefix of its hash
+    let li: Value = serde_json::from_str(&std::fs::read_to_string(side.join("lane/lane-info.json")).unwrap()).unwrap();
+    assert_eq!((li["version"].as_str(), li["login"].as_str()), (Some("2.1.300"), Some(from)));
+    assert_eq!(li["loginSha256"].as_str().unwrap(), &hex(&Sha256::digest(secret.as_bytes()))[..12]);
+    // one session for the match: the build's, resumed at the break, its transcript in the side's own config folder
+    let sid = |ph: &str| -> String {
+        let out = std::fs::read_to_string(side.join("phases").join(ph).join("lane.out")).unwrap();
+        let init = out.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).find(|e| e["type"] == "system" && e["subtype"] == "init").expect("an init line");
+        init["session_id"].as_str().unwrap().to_string()
+    };
+    let s = sid("build");
+    assert_eq!(sid("break-1"), s, "the break resumes the build's session");
+    assert!(std::fs::read_to_string(side.join("phases/break-1/lane.log")).unwrap().contains(&format!("--resume {s}")));
+    let tr = side.join("home/.claude/projects/-work").join(format!("{s}.jsonl"));
+    assert!(tr.is_file(), "{}", tr.display());
+    if let Some(h) = std::env::var_os("HOME") {
+        let projects = PathBuf::from(h).join(".claude/projects");
+        for d in std::fs::read_dir(&projects).into_iter().flatten().flatten() {
+            assert!(!d.path().join(format!("{s}.jsonl")).exists(), "the transcript leaked into {}", d.path().display());
+        }
+    }
+    // the break's message reached the model, and its tool ran in the box
+    assert!(main.iter().any(|x| x["lastUser"].as_str().unwrap_or("").contains("Round 1 is over")), "the break message");
+    assert_eq!(std::fs::read_to_string(side.join("work/notes/round-1.md")).unwrap().trim(), "saw a still tank");
+    // the model's shell: its environment and pid 1 show no host path and no login
+    let build_out = std::fs::read_to_string(side.join("phases/build/lane.out")).unwrap();
+    assert!(build_out.contains("BB_ARENA_SOCKET=/run/arena/arena.sock") && build_out.contains("/opt/lane/inbox.sh"), "the env step ran");
+    let root = repo().to_string_lossy().to_string();
+    let mut host = vec![root.clone()];
+    if let Some(h) = std::env::var_os("HOME") {
+        host.push(h.to_string_lossy().to_string());
+    }
+    for out in ["build", "break-1"].map(|ph| std::fs::read_to_string(side.join("phases").join(ph).join("lane.out")).unwrap()) {
+        for e in out.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).filter(|e| e["type"] == "user") {
+            let text = e["message"].to_string();
+            for h in &host {
+                assert!(!text.contains(h.as_str()), "a host path in a tool result: {text}");
+            }
+            for k in ["BB_CLAUDE_OAUTH_TOKEN", "BB_CLAUDE_TOKEN_FILE", "BB_LEDGER", "BB_STATE"] {
+                assert!(!text.contains(k), "{k} in the box: {text}");
+            }
+        }
+    }
+    assert!(build_out.contains("check: ok"), "arena check ran in the box");
+    // the secret is nowhere: no file of the test folder (the match folder, records, logs, the fake's), no runner output
+    let needles = vec![secret.to_string(), base64(secret.as_bytes())];
+    assert_eq!(hits(&r.dir, &r.dir.join("secrets/token"), &needles), Vec::<PathBuf>::new());
+    assert!(!needles.iter().any(|n| r.runner_out.contains(n.as_str())));
+    // and nothing of ours is left running for this match (the arena scope, the box, the proxy)
+    let id = r.result["id"].as_str().unwrap();
+    let ps = Command::new("ps").args(["-eo", "args"]).output().unwrap();
+    let ps = String::from_utf8_lossy(&ps.stdout);
+    assert!(!ps.lines().any(|l| l.contains(id) || l.contains(&r.dir.to_string_lossy().to_string())), "left running:\n{ps}");
+}
+
+/// The build: copy the example, check it, ask the budget; then print the shell's environment and pid 1's command line.
+/// The break: write the note, then end the turn.
+fn steps(build_extra: Option<Value>) -> Value {
+    let mut s = vec![
+        json!({"tool": "Bash", "input": {"command": "cp example/tank.js tank.js && arena check && budget"}}),
+        json!({"tool": "Bash", "input": {"command": "env; tr '\\0' ' ' < /proc/1/cmdline; echo"}}),
+    ];
+    if let Some(x) = build_extra {
+        s.push(x);
+    }
+    s.push(json!({"text": "Done: tank.js is the example."}));
+    s.push(json!({"tool": "Bash", "input": {"command": "mkdir -p notes && echo 'saw a still tank' > notes/round-1.md && budget"}}));
+    s.push(json!({"text": "Done with the break."}));
+    Value::Array(s)
+}
+
+#[test]
+fn plan_lane_with_the_token_from_a_file() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    // on the workbench image when it is built: the CLI, the bridge (node) and the model's tools run on it alone
+    let Some((r, secret)) = play("plan-file", Login::PlanFile, steps(None), Case { image: true, ..PLAIN }) else { return };
+    common(&r, &secret, "bearer", "file");
+    let m: Value = serde_json::from_str(&std::fs::read_to_string(r.out.join("match.json")).unwrap()).unwrap();
+    if repo().join("workbench/rootfs/usr/bin/bash").exists() {
+        assert_ne!(m["versions"]["workbench"], "host /usr", "{m:#}");
+        let out = std::fs::read_to_string(r.out.join("sides/A/phases/build/lane.out")).unwrap();
+        assert!(!out.contains("LD_LIBRARY_PATH=/opt/claude-lib"), "the image has the CLI's libraries");
+    } else {
+        eprintln!("no workbench image (workbench/build.sh): the box ran on the host's /usr");
+    }
+    assert_eq!(r.result["sides"]["A"]["phases"][0]["ended"], "turn-ended");
+}
+
+#[test]
+fn plan_lane_with_the_token_from_the_environment() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((r, secret)) = play("plan-env", Login::PlanEnv, steps(None), PLAIN) else { return };
+    common(&r, &secret, "bearer", "env");
+    // the variable went to the lane and its proxy only: the arena's process and the box never had it
+    let lane_out = std::fs::read_to_string(r.out.join("sides/A/phases/build/lane.out")).unwrap();
+    assert!(!lane_out.contains("BB_CLAUDE_OAUTH_TOKEN"));
+}
+
+#[test]
+fn api_key_lane_and_a_time_cut() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    // The build's third step sleeps past the build's 25 s: the runner copies tank.js, SIGINTs the lane, and the lane
+    // SIGINTs claude inside the box, which ends the turn before the grace runs out. The copied script plays.
+    let sleep = json!({"tool": "Bash", "input": {"command": "sleep 100"}});
+    let mut st = steps(Some(sleep)).as_array().unwrap().clone();
+    st.remove(3); // the build's closing text is never asked for: the cut ends the turn during the sleep
+    let Some((r, secret)) = play("api-key", Login::ApiKey, Value::Array(st), Case { build_s: 25, ..PLAIN }) else { return };
+    common(&r, &secret, "x-api-key", "env");
+    let build = &r.result["sides"]["A"]["phases"][0];
+    assert_eq!(build["ended"], "time", "{build:#}");
+    assert_eq!(build["check"]["ok"], true);
+    assert!(r.result["sides"]["A"]["flags"].as_array().unwrap().iter().any(|f| f == "build: time"));
+    let lane_log = std::fs::read_to_string(r.out.join("sides/A/phases/build/lane.log")).unwrap();
+    assert!(lane_log.contains("SIGINT from the runner: SIGINT to claude ") && !lane_log.contains("(none found)"), "{lane_log}");
+    let runner_log = std::fs::read_to_string(r.out.join("runner.log")).unwrap();
+    assert!(!runner_log.contains("killed the lane's process group"), "claude ended on SIGINT within the grace:\n{runner_log}");
+    assert!(build["time_s"].as_f64().unwrap() < 25.0 + 20.0);
+}
+
+#[test]
+fn plan_lane_under_the_plan_hook_is_capped_at_the_nights_cap() {
+    // The plan lane's own hook (lanes/plan/hook) with a fake meter and a fake quiet check, its clock set to 01:00 on a
+    // winter night: the precheck lets the match start (the night's base: 20% of the week). In the build the model's
+    // second tool call moves the fake meter to 31%: at the next meter reading the night has used 11 points of its 10,
+    // so the hook answers cap, and the runner cuts the build (SIGINT to claude in the box). The script it had plays.
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let st = json!([
+        {"tool": "Bash", "input": {"command": "cp example/tank.js tank.js && arena check && budget"}},
+        {"tool": "Bash", "input": {"command": "sleep 100"}, "setMeter": {"weekly": 31}},
+        {"text": "never"},
+    ]);
+    // 2026-12-14 01:00 in the defaults' time zone (America/New_York, EST: UTC-5)
+    let now = 1_797_228_000_000i64; // 2026-12-14T06:00:00Z
+    let case = Case { image: false, build_s: 120, rounds: 1, plan_hook: Some(json!({})), now_ms: Some(now) };
+    let Some((r, secret)) = play("plan-hook", Login::PlanFile, st, case) else { return };
+    let side = r.out.join("sides/A");
+    let build = &r.result["sides"]["A"]["phases"][0];
+    assert_eq!((build["ended"].as_str(), build["check"]["ok"].as_bool()), (Some("cap"), Some(true)), "{build:#}");
+    assert_eq!(build["limits_hit"], json!(["cap"]));
+    assert_eq!(r.result["label"], "rated");
+    let night: Value = serde_json::from_str(&std::fs::read_to_string(r.dir.join("plan-state/night-2026-12-14.json")).unwrap()).unwrap();
+    assert_eq!(night["base"], 20);
+    let meter = jsonl(&r.out.join("meter.jsonl"));
+    let cap = meter.iter().find(|m| m["answer"]["cap"].is_string()).expect("a cap answer");
+    assert!(cap["answer"]["cap"].as_str().unwrap().contains("reached 11 points of the week (cap 10)"), "{cap}");
+    let lane_log = std::fs::read_to_string(side.join("phases/build/lane.log")).unwrap();
+    assert!(lane_log.contains("SIGINT from the runner: SIGINT to claude ") && !lane_log.contains("(none found)"), "{lane_log}");
+    assert!(r.fake_log.iter().all(|x| x["authOk"] == true));
+    let events = jsonl(&r.dir.join("plan-state/events.jsonl"));
+    assert_eq!(events.iter().map(|e| e["event"].as_str().unwrap()).collect::<Vec<_>>(), ["phase-end", "match-end"]);
+    let needles = vec![secret.clone(), base64(secret.as_bytes())];
+    assert_eq!(hits(&r.dir, &r.dir.join("secrets/token"), &needles), Vec::<PathBuf>::new());
+}

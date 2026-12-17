@@ -1,0 +1,44 @@
+# Workbench image, built 2026-12-17T01:39:39Z by workbench/build.sh
+# id: sha256 of SHA256SUMS = 5a577196a798e5bb
+# files: 3019, size: 330M
+# node: node-v24.24.0-linux-x64.tar.xz, sha256 e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17 (nodejs.org)
+# typescript: npm typescript 4.4.4, files sha256 b5e9f216bdffa8bd
+# pacman: bash 5.3.20-1
+# pacman: coreutils 9.12-2
+# pacman: grep 3.12-2
+# pacman: sed 4.10-2
+# pacman: gawk 5.4.1-1
+# pacman: findutils 4.11.0-1
+# pacman: diffutils 3.12-2
+# pacman: patch 2.8-1
+# pacman: less 1:710-1
+# pacman: which 2.25-1
+# pacman: tar 1.35-5
+# pacman: gzip 1.15-1
+# pacman: xz 5.8.4-1
+# pacman: ripgrep 15.2.0-1
+# pacman: jq 1.8.2-1
+# pacman: procps-ng 4.0.7-1
+# pacman: file 5.48-1
+# pacman: git 2.56.0-1
+# pacman: python 3.14.8-1
+# pacman: ncurses 6.6-2
+# pacman: glibc 2.44+r50+g1848099f063e-1
+bash                 GNU bash, version 5.3.20(1)-release (x86_64-pc-linux-gnu)
+git                  git version 2.56.0
+rg                   ripgrep 15.2.0
+jq                   jq-1.8.2
+python3              Python 3.14.8
+node                 v24.24.0
+tsc                  Version 4.4.4
+grep                 grep (GNU grep) 3.12-modified
+sed                  sed (GNU sed) 4.10
+gawk                 GNU Awk 5.4.1, API 4.1, PMA Avon 8-g1, (GNU MPFR 4.2.2, GNU MP 6.3.0)
+find                 find (GNU findutils) 4.11.0-modified
+diff                 diff (GNU diffutils) 3.12
+tar                  tar (GNU tar) 1.35
+less                 less 710 (PCRE2 regular expressions)
+file                 file-5.48
+curl                 (none: no network tools)
+pacman               (none: nothing can be installed)
+claude               2.1.300 (Claude Code)

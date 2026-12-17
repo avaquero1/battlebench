@@ -1,0 +1,2 @@
+# A pause in break 1 (tests/match.rs): a plan-limit line, then the resume.
+break-1 main pause

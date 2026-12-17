@@ -4,7 +4,8 @@
 # provider limit (`pause`). Inside the box, box/standin.sh does the model's part with the real `arena` and `budget`.
 # What to do in each phase comes from plans/$BB_MODEL.txt: lines of `PHASE TURN WHAT` (TURN = main or retry).
 set -u
-plan="$BB_LANE_DIR/plans/$BB_MODEL.txt"
+here="$(cd "$(dirname "$0")" && pwd)" # lanes/test/metered runs this same file
+plan="$here/plans/$BB_MODEL.txt"
 what="$(awk -v p="$BB_PHASE" -v t="$BB_TURN" '$1 == p && $2 == t { print $3 }' "$plan" 2>/dev/null)"
 what="${what:-ok}"
 count="$BB_STATE/launches-$BB_PHASE-$BB_TURN"
@@ -24,7 +25,7 @@ case "$what" in
 esac
 req
 if [ "$what" = money ]; then ( while :; do req; sleep 0.2; done ) & fi
-"$BB_BOX_EXE" box "$BB_SIDE" --ro-at "$BB_LANE_DIR/box" /opt/lane --env "BB_DO=$what" --env "BB_PHASE=$BB_PHASE" \
+"$BB_BOX_EXE" box "$BB_SIDE" --ro-at "$here/box" /opt/lane --env "BB_DO=$what" --env "BB_PHASE=$BB_PHASE" \
   --env "BB_TURN=$BB_TURN" -- /bin/bash /opt/lane/standin.sh < "$BB_PROMPT" &
 box=$!
 trap 'kill -INT "$box" 2>/dev/null; wait "$box"; exit 0' INT

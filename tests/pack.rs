@@ -163,3 +163,36 @@ fn summary_json_carries_the_sandbox_and_the_guest_hash() {
     assert_eq!(j["sandbox"]["js_stack_bytes"], 1u64 << 20);
     assert_eq!(j["sandbox"]["guest_sha256"], guest_sha256());
 }
+
+#[test]
+fn task_md_and_the_fixed_messages_say_the_deals_numbers() {
+    // pack/TASK.md (design 4.9) and prompts/check-failed.txt tell the model its limits in words; deals/bb1.json is what
+    // the runner enforces. They must agree: a change to one without the other fails here.
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let deal: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(root.join("deals/bb1.json")).unwrap()).unwrap();
+    let n = |p: &str| deal.pointer(p).and_then(|v| v.as_f64()).unwrap_or_else(|| panic!("deals/bb1.json has no {p}"));
+    let words = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"];
+    let min = |s: f64| {
+        assert_eq!(s % 60.0, 0.0, "{s} s is not whole minutes");
+        format!("{} minutes", s / 60.0)
+    };
+    let usd = |d: f64| if d.fract() == 0.0 { format!("${d:.0}") } else { format!("${d:.2}") };
+    let task = pack("TASK.md").split_whitespace().collect::<Vec<_>>().join(" ");
+    let rounds = n("/rounds") as usize;
+    for want in [
+        format!("best of {} rounds", words[rounds]),
+        format!("All {} rounds are played", words[rounds]),
+        format!("This phase has a limit of {} and {}.", min(n("/build/time_s")), usd(n("/build/usd"))),
+        format!("Each break has a limit of {} and {}.", min(n("/break/time_s")), usd(n("/break/usd"))),
+        format!("you get one message and {} to fix it", min(n("/retry/time_s"))),
+    ] {
+        assert!(task.contains(&want), "TASK.md doesn't say {want:?} (deals/bb1.json)");
+    }
+    let check = std::fs::read_to_string(root.join("prompts/check-failed.txt")).unwrap();
+    assert!(check.contains(&format!("You have {} to fix it", min(n("/retry/time_s")))), "{check}");
+    // the break message fills its limits from the deal, and the runner fills the rounds too: nothing else to tie
+    let brk = std::fs::read_to_string(root.join("prompts/break.txt")).unwrap();
+    assert!(brk.contains("{minutes} minutes and ${usd}"), "{brk}");
+    // the minutes are whole, and the design's numbers (4.1, 4.5): 60 min and $15, 15 min and $4, 5 rounds
+    assert_eq!((n("/build/time_s"), n("/build/usd"), n("/break/time_s"), n("/break/usd"), rounds), (3600.0, 15.0, 900.0, 4.0, 5));
+}

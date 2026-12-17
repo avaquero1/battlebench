@@ -1,0 +1,2 @@
+# The build works (the example script) until the runner cuts it (tests/hook.rs: pause, resume, cap).
+build main work

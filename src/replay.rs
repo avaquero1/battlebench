@@ -38,7 +38,8 @@ pub fn replay(dir: &Path) -> Result<Vec<(String, bool)>, String> {
         }
         crate::bots::by_name(n).ok_or(format!("unknown bot {n:?}"))
     };
-    let rec = Battle::new(&rules, &map, [mk(&west, "west")?, mk(&east, "east")?], seed, round, score).run();
+    let mut rec = Battle::new(&rules, &map, [mk(&west, "west")?, mk(&east, "east")?], seed, round, score).run();
+    rec.meta.rounds = summary["rounds"].as_u64().unwrap_or(0) as u32;
     let mut out = vec![];
     for (name, body) in files(&rec, Pov::Neutral) {
         let old = std::fs::read(dir.join(&name)).unwrap_or_default();

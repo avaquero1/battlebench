@@ -25,7 +25,27 @@ usage window: the runner pauses the turn and resumes it). A lane's `secret_env` 
 - **`api-key/`** (public): the CLI unmodified, on the user's own key from the environment (`ANTHROPIC_API_KEY`). The
   key goes to the lane's proxy alone; the box gets a placeholder.
 - **`plan/`** (private): a subscription. The token proxy's login scheme (`plan/claude/auth.js`), the token's making
-  (`claude setup-token`) and the plan's usage window live here. The runner's optional hook keeps a nightly cap.
-- **`test/`**: `standin`, a scripted stand-in for the runner's tests. It plays only on a test deal.
+  (`claude setup-token`) and the plan's usage window live here. Its hook (`plan/hook/`, set as the runner's `hook`)
+  keeps the night window, the nightly cap and a quiet machine.
+- **`test/`**: `standin`, a scripted stand-in for the runner's tests, and `metered`, the same stand-in as a lane the
+  hook's meter watches (`"metered": true`). They play only on a test deal.
 - **`lib/`**: shared by the lanes: `proxy.js` (counts tokens, refuses provider-side tools and requests past the money
   limit; the login is the lane's `auth.js`), `prices.js`, `claude-turn.js` (one Claude Code turn in the box), `box/`.
+
+## The hook
+
+Host-only rules (a plan's usage window, a nightly cap, a quiet machine, rows for a usage ledger) stay out of the runner:
+it calls one optional program, the hook (`hook` in the settings, or `BB_HOOK`), as `HOOK EVENT` with one JSON object on
+stdin, and reads one JSON object from stdout. Its environment is the runner's without any lane's secret, plus
+`BB_CONFIG` and `BB_ROOT`. No hook (or no answer) means go on.
+
+| Event | When | Input | Answer |
+|---|---|---|---|
+| `precheck` | Before anything starts, and again every `retry_s` while it says wait (with `--wait`) | `match`, `sides` (each with `metered`), `deal` | `{"refuse": why}`: no match. `{"wait": why, "retry_s": n}`: not now (without `--wait` the runner stops). Anything else: go |
+| `meter` | Every `meter_every_s` of the deal while a metered side (a `plan/` lane, or a test lane with `"metered": true`) has a turn | `match`, `paused`, `paused_since_unix`, `reset_unix` (a plan 429's reset time, when its proxy saw one) | `{"cap": why}`: cut the metered turns (a limit hit, design 5.6). `{"pause": why}`: pause them. `{"ok": true}`: go on, or resume a pause. Every answer goes to the match folder's `meter.jsonl` |
+| `event` | A turn ended (`phase-end`, with its row), the match ended (`match-end`, with `result.json`) | `event`, `match`, and the row or the result | ignored |
+
+A pause stops both sides' clocks (design 4.2): every running turn of the phase is paused, and all resume together
+with `prompts/resume-pause.txt` when each is ready (a plan-limit pause at its reset time, or when the hook says `ok`).
+Past the deal's `max_pauses`, a pause is a `window-out` cut. Tests: `tests/hook.rs` (a scripted hook,
+`tests/scripted-hook.js`).

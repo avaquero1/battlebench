@@ -121,6 +121,9 @@ pub fn summary_json(rec: &Record, pov: Pov) -> String {
         write!(s, ",\"side\":\"{}\"", SIDES[slot]).unwrap();
     }
     write!(s, ",\"round\":{}", rec.meta.round).unwrap();
+    if rec.meta.rounds > 0 {
+        write!(s, ",\"rounds\":{}", rec.meta.rounds).unwrap();
+    }
     write!(s, ",\"score\":{{\"{}\":{},\"{}\":{}}}", pov.label(order[0]), rec.meta.score[order[0]], pov.label(order[1]), rec.meta.score[order[1]]).unwrap();
     let winner = r.winner.map(|w| json_str(pov.label(w))).unwrap_or_else(|| "null".into());
     write!(
@@ -154,25 +157,41 @@ pub fn summary_md(rec: &Record, pov: Pov) -> String {
     let order = pov.order();
     let (a, b) = (order[0], order[1]);
     let when = format!("tick {} ({})", r.ticks - 1, clock(r.ticks - 1));
-    let name = |slot: usize| match pov {
-        Pov::Neutral => format!("{} ({})", SIDES[slot], rec.meta.bots[slot]),
-        _ => pov.label(slot).to_string(),
+    let k = rec.meta.round;
+    // the prose: "west (hunter)" in the neutral record; "you" and "the enemy" in a side's own (the CSVs say me, enemy)
+    let who = |slot: usize| match pov {
+        Pov::Neutral => SIDES[slot].to_string(),
+        Pov::Side(s) if slot == s => "you".to_string(),
+        Pov::Side(_) => "the enemy".to_string(),
     };
-    let line1 = match (r.winner, r.how) {
-        (None, "both-destroyed") => format!("Round {}: a draw. Both tanks were destroyed at {when}.", rec.meta.round),
-        (None, _) => format!("Round {}: a draw on armour at the time limit ({when}).", rec.meta.round),
-        (Some(w), "destroyed") => format!("Round {}: {} won. {} was destroyed at {when}.", rec.meta.round, name(w), name(1 - w)),
-        (Some(w), _) => format!("Round {}: {} won on armour at the time limit ({when}).", rec.meta.round, name(w)),
+    let bot = |slot: usize| format!("{} ({})", SIDES[slot], rec.meta.bots[slot]);
+    let line1 = match (r.winner, r.how, pov) {
+        (None, "both-destroyed", _) => format!("Round {k}: a draw. Both tanks were destroyed at {when}."),
+        (None, _, _) => format!("Round {k}: a draw on armour at the time limit ({when})."),
+        (Some(w), "destroyed", Pov::Side(s)) if w == s => format!("Round {k}: you won. You destroyed the enemy at {when}."),
+        (Some(_), "destroyed", Pov::Side(_)) => format!("Round {k}: you lost. The enemy destroyed you at {when}."),
+        (Some(w), _, Pov::Side(s)) => format!("Round {k}: you {} on armour at the time limit ({when}).", if w == s { "won" } else { "lost" }),
+        (Some(w), "destroyed", Pov::Neutral) => format!("Round {k}: {} won. {} was destroyed at {when}.", bot(w), bot(1 - w)),
+        (Some(w), _, Pov::Neutral) => format!("Round {k}: {} won on armour at the time limit ({when}).", bot(w)),
     };
-    let line2 = format!("Armour left: {} {}, {} {} (margin {}).", pov.label(a), r.armour[a], pov.label(b), r.armour[b], r.margin);
+    let line2 = format!("Armour left: {} {}, {} {} (margin {}).", who(a), r.armour[a], who(b), r.armour[b], r.margin);
     let (sa, sb) = (stats(rec, a), stats(rec, b));
-    let line3 = format!("Shots and hits: {} {} shots, {} hits; {} {} shots, {} hits.", pov.label(a), sa.shots, sa.hits, pov.label(b), sb.shots, sb.hits);
+    let line3 = format!("Shots and hits: {} {} shots, {} hits; {} {} shots, {} hits.", who(a), sa.shots, sa.hits, who(b), sb.shots, sb.hits);
     let sight = rec.ticks.iter().filter(|t| t.sees).count() as u64;
-    let line4 = format!("In sight: {} of {} ticks ({}%). Zone damage: {} {}, {} {}.", sight, r.ticks, pct10(sight, r.ticks as u64), pov.label(a), sa.zone, pov.label(b), sb.zone);
+    let line4 = format!("In sight: {} of {} ticks ({}%). Zone damage: {} {}, {} {}.", sight, r.ticks, pct10(sight, r.ticks as u64), who(a), sa.zone, who(b), sb.zone);
     let script = |slot: usize, st: &Stats| format!("{} {} errors, ops median {} max {}", pov.label(slot), st.errors, st.ops_median, st.ops_max);
     let line5 = match pov {
         Pov::Neutral => format!("Scripts: {}; {}.", script(a, &sa), script(b, &sb)),
-        Pov::Side(s) => format!("Your script: {}. Match score before this round: you {}, enemy {}.", script(s, &sa), rec.meta.score[s], rec.meta.score[1 - s]),
+        Pov::Side(s) => {
+            let mut l = format!("Your script: {} errors, ops median {} max {}.", sa.errors, sa.ops_median, sa.ops_max);
+            if rec.meta.rounds > 0 {
+                // design 4.4: the match score (after this round) and the next round's side (sides swap every round)
+                let won = |x: usize| rec.meta.score[x] + u32::from(r.winner == Some(x));
+                l += &format!(" Match: you {}, the enemy {}.", won(s), won(1 - s));
+                l += &if k < rec.meta.rounds { format!(" Round {}: you start {}.", k + 1, SIDES[1 - s]) } else { " That was the last round.".to_string() };
+            }
+            l
+        }
     };
     format!("{line1}\n{line2}\n{line3}\n{line4}\n{line5}\n")
 }

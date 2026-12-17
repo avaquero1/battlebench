@@ -18,7 +18,8 @@
 //!   summary.md     the same in a few lines
 //!
 //! Host-only parts (a plan's usage meter, a quiet machine, rows for a usage ledger) are behind one optional hook (`hook` in the
-//! local settings, or BB_HOOK): `hook precheck|meter|event`, a JSON object on stdin and one on stdout (hooks/README.md).
+//! local settings, or BB_HOOK): `hook precheck|meter|event`, a JSON object on stdin and one on stdout (lanes/README.md,
+//! "The hook").
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -243,9 +244,10 @@ impl Lane {
     fn test_price(&self) -> Option<&Value> {
         self.v.get("test_price").filter(|_| self.v["kind"] == "test")
     }
-    /// A plan lane runs on a subscription with a usage window: the hook's meter watches it.
+    /// A plan lane runs on a subscription with a usage window: the hook's meter watches it. A test lane may ask for
+    /// the same (`"metered": true`, lanes/test/metered) so the runner's hook interface can be tested without a model.
     fn plan(&self) -> bool {
-        self.v["kind"] == "plan"
+        self.v["kind"] == "plan" || (self.v["kind"] == "test" && self.v["metered"] == true)
     }
 }
 
@@ -278,8 +280,10 @@ struct Turn {
     launches: u32,
     voids: u32,
     cut: Option<Cut>,
-    paused: Option<(Instant, Option<f64>, String)>, // since, resume at (unix), why
+    paused: Option<(Instant, Option<f64>, String)>, // since, resume at (unix; None = when the hook says ok), why
     paused_s: f64,
+    /// Paused because the other side paused (design 4.2: a pause stops both sides' clocks); ready whenever it is.
+    pause_follow: bool,
     last_act: Instant,
     act: u64,
     act_checked: Instant,
@@ -610,6 +614,7 @@ impl Runner {
             cut: None,
             paused: None,
             paused_s: 0.0,
+            pause_follow: false,
             last_act: Instant::now(),
             act: 0,
             act_checked: Instant::now(),
@@ -680,7 +685,8 @@ impl Runner {
     }
 
     fn running_s(&self, t: &Turn) -> f64 {
-        t.used_s + t.launched.map(|l| l.elapsed().as_secs_f64()).unwrap_or(0.0)
+        let pause_at = t.cut.as_ref().filter(|c| c.why == "pause").map(|c| c.at);
+        t.used_s + t.launched.map(|l| pause_at.map_or(l.elapsed(), |p| p.saturating_duration_since(l)).as_secs_f64()).unwrap_or(0.0)
     }
 
     /// Activity: the lane's output and ledger, and the workspace's files (sizes and times).
@@ -754,20 +760,8 @@ impl Runner {
         if t.done {
             return Ok(true);
         }
-        // a paused turn waits for its resume time or the hook
-        if let Some((since, at, why)) = t.paused.clone() {
-            let ready = match at {
-                Some(at) => now_unix() >= at,
-                None => false,
-            };
-            if ready {
-                t.paused_s += since.elapsed().as_secs_f64();
-                t.paused = None;
-                self.log(&format!("side {} {}: resumed after a pause ({why}, {:.1} s)", SIDE_NAMES[t.slot], t.phase, since.elapsed().as_secs_f64()));
-                t.prompt = std::fs::read_to_string(self.root.join("prompts/resume-pause.txt")).unwrap_or_default();
-                t.resume = true;
-                self.launch(t)?;
-            }
+        // a paused turn waits: run_turns resumes every paused turn of the phase together
+        if t.paused.is_some() {
             return Ok(false);
         }
         let ledger = std::fs::read_to_string(self.ledger_of(t)).unwrap_or_default();
@@ -782,16 +776,22 @@ impl Runner {
         };
         if let Some(st) = exited {
             let code = st.code().unwrap_or(128);
-            t.used_s += t.launched.take().map(|l| l.elapsed().as_secs_f64()).unwrap_or(0.0);
-            t.child = None;
             let cut = t.cut.take();
+            // a pause stops the clock when the runner pauses, not when the lane has finished stopping
+            let pause_at = cut.as_ref().filter(|c| c.why == "pause").map(|c| c.at);
+            t.used_s += t.launched.take().map(|l| pause_at.map_or(l.elapsed(), |p| p.saturating_duration_since(l)).as_secs_f64()).unwrap_or(0.0);
+            t.child = None;
             let infra = t.sum.infra.len() > t.infra_seen;
             self.log(&format!("side {} {}: lane exited {code}{}", SIDE_NAMES[t.slot], t.phase, cut.as_ref().map(|c| format!(" after the cut ({})", c.why)).unwrap_or_default()));
             if let Some(c) = &cut {
                 if c.why == "pause" {
+                    if t.pause_follow {
+                        t.paused = Some((c.at, Some(0.0), "the other side's pause".into()));
+                        return Ok(false);
+                    }
                     let at = t.sum.plan_limit.as_ref().and_then(|p| p["reset_unix"].as_f64()).or(Some(now_unix() + self.deal.meter_every_s));
                     let hookwait = self.hook.is_some() && self.sides[t.slot].lane.as_ref().is_some_and(Lane::plan);
-                    t.paused = Some((Instant::now(), if hookwait { None } else { at }, "provider usage limit".into()));
+                    t.paused = Some((c.at, if hookwait { None } else { at }, "provider usage limit".into()));
                     return Ok(false);
                 }
             }
@@ -869,9 +869,45 @@ impl Runner {
             self.cut(t, "window-out");
             return;
         }
+        t.pause_follow = false;
         let _ = std::fs::OpenOptions::new().append(true).open(self.ledger_of(t)).and_then(|mut f| writeln!(f, "{}", json!({"type": "pause-start", "t": iso_now(), "why": why})));
         self.log(&format!("side {} {}: pause ({why})", SIDE_NAMES[t.slot], t.phase));
         self.cut(t, "pause");
+    }
+
+    /// Design 4.2: a pause stops the match clock for both sides. While one turn is paused (or being paused), every
+    /// other running turn of the phase is paused too; when every paused turn is ready, they all resume together.
+    fn pauses_together(&mut self, turns: &mut [Turn]) -> Result<(), String> {
+        let pausing = |t: &Turn| t.paused.is_some() || t.cut.as_ref().is_some_and(|c| c.why == "pause");
+        if !turns.iter().any(|t| pausing(t) && !t.pause_follow) {
+            // only followers are left paused (the pause that held them ended in a cut or a finish): they are ready
+        } else {
+            for t in turns.iter_mut() {
+                if !t.done && t.paused.is_none() && t.cut.is_none() && t.child.is_some() {
+                    let _ = std::fs::OpenOptions::new().append(true).open(self.ledger_of(t)).and_then(|mut f| writeln!(f, "{}", json!({"type": "pause-start", "t": iso_now(), "why": "the other side's pause"})));
+                    self.log(&format!("side {} {}: pause (the other side's pause: both clocks stop)", SIDE_NAMES[t.slot], t.phase));
+                    t.pause_follow = true;
+                    self.cut(t, "pause");
+                }
+            }
+        }
+        if !turns.iter().any(|t| t.paused.is_some()) || turns.iter().any(|t| t.cut.as_ref().is_some_and(|c| c.why == "pause")) {
+            return Ok(());
+        }
+        let now = now_unix();
+        if !turns.iter().all(|t| t.paused.as_ref().is_none_or(|p| p.1.is_some_and(|at| now >= at))) {
+            return Ok(());
+        }
+        for t in turns.iter_mut() {
+            let Some((since, _, why)) = t.paused.take() else { continue };
+            t.paused_s += since.elapsed().as_secs_f64();
+            t.pause_follow = false;
+            self.log(&format!("side {} {}: resumed after a pause ({why}, {:.1} s)", SIDE_NAMES[t.slot], t.phase, since.elapsed().as_secs_f64()));
+            t.prompt = std::fs::read_to_string(self.root.join("prompts/resume-pause.txt")).unwrap_or_default();
+            t.resume = true;
+            self.launch(t)?;
+        }
+        Ok(())
     }
 
     /// A turn's lane has ended: the load check, and the retry when it fails (design 4.7).
@@ -965,13 +1001,14 @@ impl Runner {
                 break;
             }
             self.meter(&mut turns);
+            self.pauses_together(&mut turns)?;
             std::thread::sleep(Duration::from_millis(200));
         }
         Ok(turns)
     }
 
-    /// The hook's meter, for plan lanes (a host's usage meter and nightly cap). `cap` cuts every running turn;
-    /// `pause` pauses them until the hook says `ok`.
+    /// The hook's meter, for plan lanes (a host's usage meter and nightly cap). `cap` cuts every running plan turn;
+    /// `pause` pauses them until the hook says `ok` (pauses_together then pauses the other side too).
     fn meter(&mut self, turns: &mut [Turn]) {
         if self.hook.is_none() || self.meter_at.elapsed().as_secs_f64() < self.deal.meter_every_s {
             return;
@@ -981,7 +1018,10 @@ impl Runner {
             return;
         }
         self.meter_at = Instant::now();
-        let ans = self.hook("meter", &json!({"match": self.id, "paused": plan.iter().any(|&i| turns[i].paused.is_some())}));
+        // while paused: since when, and the plan's own reset time when its proxy saw one (a 429's reset header)
+        let since = plan.iter().filter_map(|&i| turns[i].paused.as_ref().map(|p| now_unix() - p.0.elapsed().as_secs_f64())).reduce(f64::min);
+        let reset = plan.iter().filter(|&&i| turns[i].paused.is_some()).filter_map(|&i| turns[i].sum.plan_limit.as_ref().and_then(|p| p["reset_unix"].as_f64())).reduce(f64::max);
+        let ans = self.hook("meter", &json!({"match": self.id, "paused": since.is_some(), "paused_since_unix": since, "reset_unix": reset}));
         let Some(ans) = ans else { return };
         if ans["pause"].is_string() && plan.iter().any(|&i| turns[i].paused.is_none() && turns[i].cut.is_none()) {
             self.pauses += 1;
@@ -1028,7 +1068,8 @@ impl Runner {
         let mut c = Command::new("nice");
         c.args(["-n", "19"]).arg(&self.exe).args(["battle", "--west", &w, "--east", &e]);
         c.args(["--seed", &battle_seed.to_string(), "--map-seed", &map_seed.to_string(), "--round", &k.to_string()]);
-        c.args(["--score", &format!("{},{}", score[order[0]], score[order[1]]), "--sides", "--secret-map", "--out"]).arg(&dir);
+        c.args(["--score", &format!("{},{}", score[order[0]], score[order[1]]), "--rounds", &self.deal.rounds.to_string()]);
+        c.args(["--sides", "--secret-map", "--out"]).arg(&dir);
         self.clean_env(&mut c, &[]);
         let o = c.output().map_err(|e| e.to_string())?;
         if !o.status.success() {
@@ -1070,7 +1111,12 @@ impl Runner {
         }
         // the hook may hold the start (a quiet machine, a plan's night window)
         loop {
-            let ans = self.hook("precheck", &json!({"match": self.id, "sides": opts.sides.iter().map(SideSpec::json).collect::<Vec<_>>(), "deal": self.deal.raw}));
+            let sides: Vec<Value> = self.sides.iter().map(|s| {
+                let mut j = s.spec.json();
+                j["metered"] = json!(s.lane.as_ref().is_some_and(Lane::plan));
+                j
+            }).collect();
+            let ans = self.hook("precheck", &json!({"match": self.id, "sides": sides, "deal": self.deal.raw}));
             match ans {
                 Some(a) if a["refuse"].is_string() => return Err(format!("the hook refused the match: {}", a["refuse"].as_str().unwrap())),
                 Some(a) if a["wait"].is_string() => {

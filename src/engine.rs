@@ -112,6 +112,9 @@ pub struct Meta {
     pub seed: u64,
     pub round: u32,
     pub score: [u32; 2], // match score before this round, [west, east]
+    /// The match's number of rounds when this is a match round (the side summary then gives the score after it and
+    /// the next round's side); 0 for a practice or a stand-alone battle.
+    pub rounds: u32,
 }
 
 /// Everything a battle produced. The record writer turns it into files.
@@ -173,7 +176,7 @@ impl Battle {
             last_ops: [0, 0],
             log_bytes: [0, 0],
             rec: Record {
-                meta: Meta { bots, seed, round, score },
+                meta: Meta { bots, seed, round, score, rounds: 0 },
                 rules: rules.clone(),
                 map: map.clone(),
                 ticks: vec![],
