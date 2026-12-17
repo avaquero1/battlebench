@@ -84,6 +84,14 @@ fn a_whole_match_with_stand_ins_on_both_sides() {
     assert!(round5.ends_with("break-3.js"), "round 5 played the previous script: {round5}");
     // B: the time limit, a refusal in a break (its old script plays). Pauses: a_pause_stops_both_sides_clocks.
     assert_eq!(row("B", "break-1", "main")["ended"], "time");
+    // a limit is a threshold, and a phase says how far past it ended: A's money limit and B's time limit were passed,
+    // a turn that ended on its own was not
+    let (m, t) = (row("A", "break-3", "main"), row("B", "break-1", "main"));
+    let (spent, limit) = (m["ledger"]["usd"].as_f64().unwrap(), m["money_limit_usd"].as_f64().unwrap());
+    assert!(spent >= limit && (m["over"]["usd"].as_f64().unwrap() - (spent - limit)).abs() < 1e-3, "{m:#}");
+    let (used, limit) = (t["time_s"].as_f64().unwrap(), t["time_limit_s"].as_f64().unwrap());
+    assert!(used >= limit && (t["over"]["time_s"].as_f64().unwrap() - (used - limit)).abs() < 0.11, "{t:#}");
+    assert_eq!(row("A", "break-2", "main")["over"], serde_json::json!({"time_s": 0.0, "usd": 0.0}));
     // the break message is the fixed text with the facts filled in
     let prompt = std::fs::read_to_string(out.join("sides/A/phases/break-1/prompt-1.txt")).unwrap();
     assert!(prompt.starts_with("Round 1 is over: ") && prompt.contains("Round 2 is on a new map, and you start east."), "{prompt}");

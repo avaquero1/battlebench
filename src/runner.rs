@@ -1053,6 +1053,13 @@ impl Runner {
             "money_limit_usd": t.limit_usd,
             "ledger": t.sum.json(),
             "limits_hit": t.limits_hit,
+            // A limit is a threshold the runner checks while the turn runs, not a ceiling: the lane gets `grace_s` after
+            // the cut, and a request that was already running is charged when it ends. This is how far past each limit
+            // the turn ended (0 when it stayed under).
+            "over": {
+                "time_s": ((t.used_s - t.limit_s).max(0.0) * 10.0).round() / 10.0,
+                "usd": ((t.sum.usd - t.limit_usd).max(0.0) * 1e4).round() / 1e4,
+            },
             "launches": t.launches,
             "voids": t.voids,
             "refused": t.refused,
