@@ -64,12 +64,13 @@ mod tests {
 
     #[test]
     fn frozen_stream() {
-        // If this changes, every map of bb1 changes.
+        // Numbers written down when the stream was frozen. If one changes, every map of bb1 changes, and so does
+        // every record made before.
         let mut r = Rng::new(31);
-        let got: Vec<i64> = (0..6).map(|_| r.range(0, 99)).collect();
-        let mut r2 = Rng::new(31);
-        let again: Vec<i64> = (0..6).map(|_| r2.range(0, 99)).collect();
-        assert_eq!(got, again);
+        let got: Vec<u64> = (0..3).map(|_| r.next_u64()).collect();
+        assert_eq!(got, [13073886446125612824, 9593596067806105626, 9020391371561197522]);
+        assert_eq!(derive(1, "map"), 3132239269850499924);
+        assert_eq!(derive(1, "west"), 10964134406214788912);
         assert_ne!(derive(1, "map"), derive(1, "west"));
     }
 }

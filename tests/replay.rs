@@ -90,3 +90,24 @@ fn show_draws_a_record() {
     assert!(e.starts_with("tick 100 (0:05.0)  you @ (36.50, "), "{e}");
     assert!(e.contains("@ you  E enemy"));
 }
+
+/// The sha256 of a record's ten files (name, then bytes, in the order `files` gives them).
+fn record_hash(rec: &battlebench::engine::Record) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for (name, body) in files(rec, Pov::Neutral) {
+        h.update(name.as_bytes());
+        h.update(body.as_bytes());
+    }
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[test]
+fn a_record_has_the_hash_it_had_when_the_engine_was_frozen() {
+    // `replay` proves the code agrees with itself. This number was written down once, so a change that alters a battle
+    // (the engine, the map generator, the rules, the record's text) fails here, and is a new bb1 on purpose.
+    let rules = Rules::BB1;
+    let map = generate(&rules, 7);
+    let rec = play(&rules, &map, ["seeker", "sentry"], 1, 1).unwrap();
+    assert_eq!(record_hash(&rec), "602a4a8d07e414bc27fb870a21a615dff9de7e3cc1ec172b8a03d5fb90ed657d");
+}
