@@ -1,0 +1,47 @@
+'use strict';
+// The lane's host write (lanes/lib/hostfile.js): a link, a FIFO or a path out of the folder is refused and nothing is
+// written through it. A plain write works, with the folders on the way.
+const test = require('node:test');
+const assert = require('node:assert');
+const cp = require('child_process');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+const { writeHostFile } = require('../hostfile');
+
+const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'bb-hostfile-'));
+
+test('a plain write works, and again over it', () => {
+  const home = tmp();
+  writeHostFile(home, '.claude/settings.json', 'one\n');
+  writeHostFile(home, '.claude/settings.json', 'two\n');
+  assert.strictEqual(fs.readFileSync(path.join(home, '.claude/settings.json'), 'utf8'), 'two\n');
+});
+
+test('settings.json as a link to a host file is refused, and the host file is untouched', () => {
+  const home = tmp();
+  const host = tmp();
+  fs.writeFileSync(path.join(host, 'target.txt'), 'ORIGINAL');
+  fs.mkdirSync(path.join(home, '.claude'));
+  fs.symlinkSync(path.join(host, 'target.txt'), path.join(home, '.claude/settings.json'));
+  assert.throws(() => writeHostFile(home, '.claude/settings.json', 'EVIL'), /\.claude\/settings\.json: is a symbolic link/);
+  assert.strictEqual(fs.readFileSync(path.join(host, 'target.txt'), 'utf8'), 'ORIGINAL');
+});
+
+test('.claude as a link to a host folder is refused, and nothing is written in the folder', () => {
+  const home = tmp();
+  const host = tmp();
+  fs.symlinkSync(host, path.join(home, '.claude'));
+  assert.throws(() => writeHostFile(home, '.claude/settings.json', 'EVIL'), /symbolic link on the way/);
+  assert.deepStrictEqual(fs.readdirSync(host), []);
+});
+
+test('a FIFO, a path out of the folder and an absolute path are refused', () => {
+  const home = tmp();
+  fs.mkdirSync(path.join(home, '.claude'));
+  cp.execFileSync('mkfifo', [path.join(home, '.claude/settings.json')]);
+  assert.throws(() => writeHostFile(home, '.claude/settings.json', 'x'), /is a FIFO/);
+  assert.throws(() => writeHostFile(home, '../x', 'x'), /leaves the folder/);
+  assert.throws(() => writeHostFile(home, '/tmp/x', 'x'), /absolute/);
+});
