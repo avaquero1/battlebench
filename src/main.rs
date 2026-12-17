@@ -43,8 +43,15 @@ battlebench (bb1): the engine core and the script sandbox
                                          The text picture of a record after tick T .
   battlebench map --seed N [--json]      A map from a seed, its checks and its picture .
   battlebench maps [--from N] [--count C] Generates and checks C maps; prints draws, cover and openness.
+  battlebench mapset --seed-file FILE [--new] [--out DIR] [--sets K] [--gauntlet G] [--sums FILE | --check FILE]
+                                         Match sets of 5 maps and G gauntlet maps from the secret seed in FILE (--new
+                                         makes one, mode 600): writes set-k.json, gauntlet.json and every map.json to
+                                         DIR (default: beside FILE, maps/), and prints their SHA256SUMS (--sums writes
+                                         them; --check compares). The seed is never printed.
   battlebench series [--bots a,b,..] [--pairs ladder|all|self|a:b,..] [--maps N] [--from S] [--threads 3] [--jsonl FILE]
-                                         Many battles in one process, on maps S..S+N, both sides each; prints the table.
+                    [--set FILE,..] [--seeds K]
+                                         Many battles in one process, on maps S..S+N (or the maps of mapset files), both
+                                         sides each, K battle seeds a map (default 1: the map's seed); prints the table.
                                          --rules k=v,.. and --recipe k=v,.. change the numbers (tuning; also for map/maps).
   battlebench bots                       The house bots (JS), the trick bots and the Rust test bots.
   battlebench calibrate [--tick-ops N] [--maps M]
@@ -184,7 +191,19 @@ fn run(args: Vec<String>) -> Result<(), String> {
             if threads > 3 {
                 return Err("at most 3 battles at once (step 3's machine rule)".into());
             }
-            let maps: Vec<u64> = (from..from + count).collect();
+            let maps: Vec<u64> = match arg(rest, "--set") {
+                // map sets (mapset): their seeds, in order
+                Some(files) => {
+                    let mut v = vec![];
+                    for f in files.split(',') {
+                        let j: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?).map_err(|e| format!("{f}: {e}"))?;
+                        v.extend(j["maps"].as_array().ok_or(format!("{f}: no maps"))?.iter().filter_map(|x| x.as_u64()));
+                    }
+                    v
+                }
+                None => (from..from + count).collect(),
+            };
+            let seeds = arg(rest, "--seeds").map(|s| num(&s)).transpose()?.unwrap_or(1) as u32;
             let jsonl = arg(rest, "--jsonl").map(PathBuf::from);
             let sink = std::sync::Mutex::new(match &jsonl {
                 Some(p) => Some(std::fs::File::create(p).map_err(|e| format!("{}: {e}", p.display()))?),
@@ -192,8 +211,8 @@ fn run(args: Vec<String>) -> Result<(), String> {
             });
             let t0 = std::time::Instant::now();
             let done = std::sync::atomic::AtomicUsize::new(0);
-            let total = pairs.len() * maps.len() * 2;
-            let games = battlebench::series::run(&rules, &recipe, &pairs, &maps, threads, &|g| {
+            let total = pairs.len() * maps.len() * 2 * seeds.max(1) as usize;
+            let games = battlebench::series::run_seeded(&rules, &recipe, &pairs, &maps, seeds, threads, &|g| {
                 if let Some(f) = sink.lock().unwrap().as_mut() {
                     let _ = writeln!(f, "{}", g.json());
                 }
@@ -208,7 +227,11 @@ fn run(args: Vec<String>) -> Result<(), String> {
             if recipe != Recipe::BB1 {
                 sayln!("recipe: {recipe:?}");
             }
-            sayln!("maps {from}..{} ({count}), both sides each; {:.0} s on {threads} threads", from + count - 1, t0.elapsed().as_secs_f64());
+            if arg(rest, "--set").is_some() {
+                sayln!("{} maps of the sets, both sides each, {seeds} battle seed(s) a map; {:.0} s on {threads} threads", maps.len(), t0.elapsed().as_secs_f64());
+            } else {
+                sayln!("maps {from}..{} ({count}), both sides each; {:.0} s on {threads} threads", from + count - 1, t0.elapsed().as_secs_f64());
+            }
             say!("{}", battlebench::series::report(&games));
             Ok(())
         }
@@ -322,6 +345,37 @@ fn run(args: Vec<String>) -> Result<(), String> {
             if failed > 0 {
                 return Err("some maps failed".into());
             }
+            Ok(())
+        }
+        "mapset" => {
+            let seed_file = PathBuf::from(arg(rest, "--seed-file").ok_or("mapset --seed-file FILE")?);
+            if !seed_file.exists() {
+                if !rest.iter().any(|a| a == "--new") {
+                    return Err(format!("{}: no seed (--new makes one)", seed_file.display()));
+                }
+                use std::os::unix::fs::OpenOptionsExt;
+                std::fs::create_dir_all(seed_file.parent().unwrap_or(std::path::Path::new("."))).map_err(|e| e.to_string())?;
+                let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&seed_file).map_err(|e| format!("{}: {e}", seed_file.display()))?;
+                writeln!(f, "{}", battlebench::mapset::new_seed()?).map_err(|e| e.to_string())?;
+                eprintln!("a new seed in {}", seed_file.display());
+            }
+            let master = num(std::fs::read_to_string(&seed_file).map_err(|e| format!("{}: {e}", seed_file.display()))?.trim())?;
+            let out = arg(rest, "--out").map(PathBuf::from).unwrap_or(seed_file.parent().unwrap_or(std::path::Path::new(".")).join("maps"));
+            let sets = arg(rest, "--sets").map(|s| num(&s)).transpose()?.unwrap_or(1) as u32;
+            let gauntlet = arg(rest, "--gauntlet").map(|s| num(&s)).transpose()?.unwrap_or(20) as u32;
+            let sums = battlebench::mapset::write(&out, &rules, &recipe, &battlebench::mapset::seeds(master, sets, gauntlet))?;
+            if let Some(f) = arg(rest, "--check") {
+                let want = std::fs::read_to_string(&f).map_err(|e| format!("{f}: {e}"))?;
+                if want != sums {
+                    return Err(format!("the maps from this seed don't match {f}:\n{sums}"));
+                }
+                sayln!("{} files match {f}", sums.lines().count());
+                return Ok(());
+            }
+            if let Some(f) = arg(rest, "--sums") {
+                std::fs::write(&f, &sums).map_err(|e| format!("{f}: {e}"))?;
+            }
+            say!("{sums}");
             Ok(())
         }
         "calibrate" => {

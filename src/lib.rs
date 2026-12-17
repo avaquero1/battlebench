@@ -13,6 +13,7 @@ pub mod ghost;
 pub mod house;
 pub mod load;
 pub mod map;
+pub mod mapset;
 pub mod pack;
 pub mod prices;
 pub mod record;

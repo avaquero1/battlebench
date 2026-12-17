@@ -18,6 +18,8 @@ pub struct Game {
     pub a: String,
     pub b: String,
     pub map_seed: u64,
+    /// The battle's seed (Math.random's seeds come from it): the map's seed, or one of several on the same map.
+    pub seed: u64,
     pub a_west: bool,
     pub winner: i8, // 1 = a won, -1 = b won, 0 = draw
     pub how: &'static str,
@@ -33,21 +35,26 @@ pub struct Game {
 impl Game {
     pub fn json(&self) -> String {
         format!(
-            "{{\"a\":\"{}\",\"b\":\"{}\",\"map\":{},\"a_west\":{},\"winner\":{},\"how\":\"{}\",\"ticks\":{},\"armour\":[{},{}],\"shots\":[{},{}],\"hits\":[{},{}],\"ops\":[{},{}],\"errors\":[{},{}],\"first_sight\":{}}}",
-            self.a, self.b, self.map_seed, self.a_west, self.winner, self.how, self.ticks, self.armour[0], self.armour[1],
+            "{{\"a\":\"{}\",\"b\":\"{}\",\"map\":{},\"seed\":{},\"a_west\":{},\"winner\":{},\"how\":\"{}\",\"ticks\":{},\"armour\":[{},{}],\"shots\":[{},{}],\"hits\":[{},{}],\"ops\":[{},{}],\"errors\":[{},{}],\"first_sight\":{}}}",
+            self.a, self.b, self.map_seed, self.seed, self.a_west, self.winner, self.how, self.ticks, self.armour[0], self.armour[1],
             self.shots[0], self.shots[1], self.hits[0], self.hits[1], self.ops[0], self.ops[1], self.errors[0], self.errors[1],
             self.first_sight.map(|t| t.to_string()).unwrap_or("null".into())
         )
     }
 }
 
-/// Plays a (west) against b (east) or the other way round on the map of `map_seed`.
+/// Plays a (west) against b (east) or the other way round on the map of `map_seed`, with the map's seed as the battle's.
 pub fn play(rules: &Rules, recipe: &Recipe, a: &str, b: &str, map_seed: u64, a_west: bool) -> Result<Game, String> {
+    play_seeded(rules, recipe, a, b, map_seed, map_seed, a_west)
+}
+
+/// The same with a battle seed of its own (the seeds of both tanks' Math.random).
+pub fn play_seeded(rules: &Rules, recipe: &Recipe, a: &str, b: &str, map_seed: u64, seed: u64, a_west: bool) -> Result<Game, String> {
     let map = generate_with(rules, recipe, map_seed);
     let (ca, _) = controller(a)?;
     let (cb, _) = controller(b)?;
     let (ctrls, sa, sb) = if a_west { ([ca, cb], 0, 1) } else { ([cb, ca], 1, 0) };
-    let rec = Battle::new(rules, &map, ctrls, map_seed, 1, [0, 0]).run();
+    let rec = Battle::new(rules, &map, ctrls, seed, 1, [0, 0]).run();
     let res = rec.result.clone().expect("a finished battle");
     let mut shots = [0u32; 2];
     let mut hits = [0u32; 2];
@@ -76,6 +83,7 @@ pub fn play(rules: &Rules, recipe: &Recipe, a: &str, b: &str, map_seed: u64, a_w
         a: a.into(),
         b: b.into(),
         map_seed,
+        seed,
         a_west,
         winner,
         how: res.how,
@@ -91,11 +99,20 @@ pub fn play(rules: &Rules, recipe: &Recipe, a: &str, b: &str, map_seed: u64, a_w
 
 /// Every pair on every map, from both sides; `threads` battles at a time. `progress` is called after each battle.
 pub fn run(rules: &Rules, recipe: &Recipe, pairs: &[(String, String)], maps: &[u64], threads: usize, progress: &(dyn Fn(&Game) + Sync)) -> Result<Vec<Game>, String> {
+    run_seeded(rules, recipe, pairs, maps, 1, threads, progress)
+}
+
+/// The same, `seeds` battles per map and side: with 1 the battle's seed is the map's (as `run`), with more it is
+/// `derive(map, "battle-i")` for i in 1..=seeds (the same walls, other dice).
+pub fn run_seeded(rules: &Rules, recipe: &Recipe, pairs: &[(String, String)], maps: &[u64], seeds: u32, threads: usize, progress: &(dyn Fn(&Game) + Sync)) -> Result<Vec<Game>, String> {
     let mut jobs = vec![];
     for (a, b) in pairs {
         for &m in maps {
-            for a_west in [true, false] {
-                jobs.push((a.clone(), b.clone(), m, a_west));
+            for i in 1..=seeds.max(1) {
+                let seed = if seeds <= 1 { m } else { crate::rng::derive(m, &format!("battle-{i}")) };
+                for a_west in [true, false] {
+                    jobs.push((a.clone(), b.clone(), m, seed, a_west));
+                }
             }
         }
     }
@@ -105,8 +122,8 @@ pub fn run(rules: &Rules, recipe: &Recipe, pairs: &[(String, String)], maps: &[u
         for _ in 0..threads.max(1) {
             sc.spawn(|| loop {
                 let i = next.fetch_add(1, Ordering::SeqCst);
-                let Some((a, b, m, w)) = jobs.get(i) else { break };
-                let g = play(rules, recipe, a, b, *m, *w);
+                let Some((a, b, m, seed, w)) = jobs.get(i) else { break };
+                let g = play_seeded(rules, recipe, a, b, *m, *seed, *w);
                 if let Ok(g) = &g {
                     progress(g);
                 }

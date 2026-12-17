@@ -85,3 +85,34 @@ fn the_checks_catch_broken_maps() {
     // an empty arena: too little cover
     assert!(broken(&|m| m.walls.iter_mut().for_each(|w| *w = false)).contains("cover"));
 }
+
+#[test]
+fn a_map_set_comes_from_its_seed_and_shows_only_hashes() {
+    // Design 3.3: the match sets and the gauntlet come from one secret seed (battlebench mapset). The same seed gives
+    // the same files; their SHA256SUMS name no seed; `match --set` reads a set's file.
+    use battlebench::map::Recipe;
+    use battlebench::mapset;
+    let master = 0x5eed_0000_bb1u64;
+    let ms = mapset::seeds(master, 2, 20);
+    assert_eq!((ms.sets.len(), ms.sets[0].len(), ms.gauntlet.len()), (2, 5, 20));
+    let mut all: Vec<u64> = ms.sets.concat();
+    all.extend(&ms.gauntlet);
+    let n = all.len();
+    all.sort_unstable();
+    all.dedup();
+    assert_eq!(all.len(), n, "no map twice");
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-mapset");
+    let _ = std::fs::remove_dir_all(&dir);
+    let a = mapset::write(&dir.join("a"), &R, &Recipe::BB1, &ms).unwrap();
+    let b = mapset::write(&dir.join("b"), &R, &Recipe::BB1, &mapset::seeds(master, 2, 20)).unwrap();
+    assert_eq!(a, b, "the same seed, the same maps");
+    assert_eq!(a.lines().count(), 2 * 5 + 20 + 3);
+    for s in all.iter().chain([&master]) {
+        assert!(!a.contains(&s.to_string()) && !a.contains(&format!("{s:x}")), "a seed in the sums");
+    }
+    let set: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("a/set-2.json")).unwrap()).unwrap();
+    assert_eq!(set["maps"].as_array().unwrap().iter().map(|x| x.as_u64().unwrap()).collect::<Vec<_>>(), ms.sets[1]);
+    let m: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("a/gauntlet/map-20.json")).unwrap()).unwrap();
+    assert_eq!(m["seed"].as_u64(), Some(ms.gauntlet[19]));
+    assert_ne!(mapset::seeds(master + 1, 1, 0).sets[0], ms.sets[0]);
+}
