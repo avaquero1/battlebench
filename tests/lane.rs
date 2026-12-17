@@ -3,7 +3,7 @@
 #[test]
 fn the_lane_proxy_tests_pass() {
     let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let Ok(o) = std::process::Command::new("node").arg("--test").arg(root.join("lanes/lib/test/proxy.test.js")).output() else {
+    let Ok(o) = std::process::Command::new("node").args(["--test", "--test-timeout=120000"]).arg(root.join("lanes/lib/test/proxy.test.js")).output() else {
         eprintln!("no node: skipped");
         return;
     };

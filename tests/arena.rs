@@ -54,6 +54,15 @@ fn all_files(dir: &Path, out: &mut Vec<PathBuf>) {
 
 struct Service(Child);
 
+/// Removes a folder when dropped.
+struct Gone(PathBuf);
+
+impl Drop for Gone {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 impl Drop for Service {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -65,7 +74,13 @@ impl Drop for Service {
 fn standin_uses_every_command_in_the_bwrap_arena() {
     let work = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("arena-standin");
     let _ = std::fs::remove_dir_all(&work);
-    let sock_dir = work.join("sock");
+    // A unix socket's path must fit in 108 bytes; in a checkout deep in the file system the socket goes in a short
+    // folder under the system's temp folder instead (removed at the end).
+    let mut sock_dir = work.join("sock");
+    if sock_dir.join("arena.sock").as_os_str().len() > 100 {
+        sock_dir = std::env::temp_dir().join(format!("bb-arena-{}", std::process::id()));
+    }
+    let _sock_gone = Gone(sock_dir.clone());
     let ws = work.join("ws");
     std::fs::create_dir_all(&sock_dir).unwrap();
     std::fs::create_dir_all(&ws).unwrap();

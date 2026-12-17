@@ -7,6 +7,7 @@ const cp = require('child_process');
 const crypto = require('crypto');
 const fs = require('fs');
 const http = require('http');
+const os = require('os');
 const path = require('path');
 const prices = require('../prices');
 
@@ -26,17 +27,38 @@ fs.writeFileSync(TOKEN_FILE, `${TOKEN}\n`, { mode: 0o600 });
 const TOKEN_SHA = crypto.createHash('sha256').update(TOKEN).digest('hex');
 
 const CHILDREN = [];
-test.after(() => { for (const c of CHILDREN) try { c.kill('SIGTERM'); } catch (e) { /* gone */ } });
+let SOCKS = null;
+test.after(() => {
+    for (const c of CHILDREN) try { c.kill('SIGTERM'); } catch (e) { /* gone */ }
+    if (SOCKS) fs.rmSync(SOCKS, { recursive: true, force: true });
+});
+
+// A unix socket's path must fit in 108 bytes. In a checkout deep in the file system the folders under TMP are longer
+// than that, and listen() fails, so such a socket goes in a short folder of its own under the system's temp folder.
+function sockPath(dir, name) {
+    const p = path.join(dir, name);
+    if (Buffer.byteLength(p) <= 100) return p;
+    if (!SOCKS) {
+        const base = Buffer.byteLength(os.tmpdir()) <= 60 ? os.tmpdir() : '/tmp';
+        SOCKS = fs.mkdtempSync(path.join(base, 'bb-sock-'));
+    }
+    const d = path.join(SOCKS, crypto.createHash('sha256').update(dir).digest('hex').slice(0, 12));
+    fs.mkdirSync(d, { recursive: true });
+    return path.join(d, name);
+}
 
 function startFake(name, script) {
     const dir = path.join(TMP, name);
     fs.mkdirSync(dir, { recursive: true });
     const sc = Object.assign({ log: path.join(dir, 'fake.log'), tokenSha256: TOKEN_SHA, model: 'claude-haiku-5-5', meterFile: path.join(dir, 'meter.json') }, script);
     fs.writeFileSync(path.join(dir, 'script.json'), JSON.stringify(sc));
-    const sock = path.join(dir, 'fake.sock');
+    const sock = sockPath(dir, 'fake.sock');
     const child = cp.spawn(NODE, [path.join(__dirname, 'fake-anthropic.js'), path.join(dir, 'script.json'), sock], { stdio: ['ignore', 'pipe', 'inherit'] });
     CHILDREN.push(child);
-    return new Promise((resolve) => child.stdout.once('data', () => resolve({ dir, sock, child, log: () => readJsonl(sc.log), stop: () => child.kill('SIGTERM') })));
+    return new Promise((resolve, reject) => {
+        child.on('exit', (code) => reject(new Error(`the fake upstream exited (${code}) before it was ready`)));
+        child.stdout.once('data', () => resolve({ dir, sock, child, log: () => readJsonl(sc.log), stop: () => child.kill('SIGTERM') }));
+    });
 }
 const readJsonl = (f) => { try { return fs.readFileSync(f, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)); } catch (e) { return []; } };
 
@@ -45,7 +67,7 @@ function startProxy(name, fake, extra = {}) {
     fs.mkdirSync(path.join(dir, 'control'), { recursive: true });
     const ledger = path.join(dir, 'ledger.jsonl');
     fs.writeFileSync(ledger, extra.ledger || '');
-    const sock = path.join(dir, 'proxy.sock');
+    const sock = sockPath(dir, 'proxy.sock');
     const login = extra.tokenEnv ? ['--token-env', 'BB_CLAUDE_OAUTH_TOKEN'] : ['--token-file', extra.tokenFile || TOKEN_FILE];
     const env = Object.assign({}, process.env, extra.tokenEnv ? { BB_CLAUDE_OAUTH_TOKEN: extra.tokenEnv } : {});
     const auth = extra.auth || path.join(ROOT, 'lanes', 'api-key', 'claude', 'auth.js');
