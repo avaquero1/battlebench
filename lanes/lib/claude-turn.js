@@ -84,6 +84,18 @@ const BOX_ENV = (librt, loginEnv) => [
     'DISABLE_TELEMETRY=1', 'DISABLE_ERROR_REPORTING=1', `BB_BRIDGE_PORT=${lane.bridgePort}`, ...(librt ? ['LD_LIBRARY_PATH=/opt/claude-lib'] : []),
 ].flatMap((kv) => ['--env', kv]);
 
+/**
+ * The CLI's model settings for a lane that runs one model per side: its background "small fast" model, the haiku, sonnet
+ * and opus defaults and the subagent model are all `model`, so the CLI asks the proxy for no other (the proxy, with
+ * --model, refuses any other: `off-model`). Every lane with `oneModel` gets these here, so no lane can set the proxy's
+ * rule without the CLI's settings, or the other way round.
+ */
+const modelEnv = (model) => [`ANTHROPIC_SMALL_FAST_MODEL=${model}`, `ANTHROPIC_DEFAULT_HAIKU_MODEL=${model}`,
+    `ANTHROPIC_DEFAULT_SONNET_MODEL=${model}`, `ANTHROPIC_DEFAULT_OPUS_MODEL=${model}`, `CLAUDE_CODE_SUBAGENT_MODEL=${model}`];
+/** What the box's CLI sees of the lane's login and model rule, and the proxy's arguments for that rule. */
+const loginBoxEnv = (login, model) => [...login.boxEnv, ...(login.oneModel ? modelEnv(model) : [])];
+const proxyModelArgs = (login, model) => (login.oneModel ? ['--model', model] : []);
+
 function claudeArgs(resumeId) {
     const a = ['-p', '--model', E.BB_MODEL];
     if (E.BB_EFFORT) a.push('--effort', E.BB_EFFORT);
@@ -107,8 +119,8 @@ function readMeter(login, upstream, lg, at) {
 
 /**
  * One turn. `login` is the lane's: { auth: its auth module's path, secret: {env: NAME} or {file: PATH} or {error},
- * boxEnv: ['K=placeholder', ...] (what the CLI in the box sees in place of a login), and optionally oneModel (the
- * proxy forwards requests for BB_MODEL only), meter: {holdBelowLeftPct} (the plan's meter is read before and after the
+ * boxEnv: ['K=placeholder', ...] (what the CLI in the box sees in place of a login), and oneModel (the proxy forwards
+ * requests for BB_MODEL only, and every model setting of the CLI is BB_MODEL: modelEnv; every lane sets it), meter: {holdBelowLeftPct} (the plan's meter is read before and after the
  * turn; below that much left of the window, the turn doesn't start: a `plan-limit` hold, and the runner holds the
  * match) }.
  */
@@ -147,7 +159,7 @@ async function turn(login) {
     const plog = path.join(path.dirname(E.BB_LOG), 'proxy.log');
     const out = fs.openSync(path.join(path.dirname(E.BB_LOG), 'proxy.out'), 'a');
     const proxy = cp.spawn(process.execPath, [path.join(LIB, 'proxy.js'), '--listen', sock, '--upstream', upstream, '--auth', login.auth, ...lg.args,
-        '--ledger', E.BB_LEDGER, '--limit-usd', E.BB_LIMIT_USD, '--prices', E.BB_PRICES, '--control', control, '--log', plog, '--tools', lane.tools.join(','), ...(login.oneModel ? ['--model', E.BB_MODEL] : [])],
+        '--ledger', E.BB_LEDGER, '--limit-usd', E.BB_LIMIT_USD, '--prices', E.BB_PRICES, '--control', control, '--log', plog, '--tools', lane.tools.join(','), ...proxyModelArgs(login, E.BB_MODEL)],
     { stdio: ['ignore', out, out] });
     // The secret (when it came as a variable) went to the proxy alone: nothing started after this line gets it.
     if (login.secret.env) delete process.env[login.secret.env];
@@ -180,7 +192,7 @@ async function turn(login) {
         upstream: up.upstream || null, login: lg.from, loginSha256: up.tokenSha256 || null,
     }, null, 1) + '\n');
 
-    const args = ['box', E.BB_SIDE, ...roCli, '--ro-at', sockDir, '/run/proxy', '--ro-at', path.join(LIB, 'box'), '/opt/lane', ...BOX_ENV(librt, login.boxEnv),
+    const args = ['box', E.BB_SIDE, ...roCli, '--ro-at', sockDir, '/run/proxy', '--ro-at', path.join(LIB, 'box'), '/opt/lane', ...BOX_ENV(librt, loginBoxEnv(login, E.BB_MODEL)),
         '--', '/bin/bash', '/opt/lane/inbox.sh', ...claudeArgs(resumeId)];
     const child = cp.spawn(E.BB_BOX_EXE, args, { stdio: [fs.openSync(E.BB_PROMPT, 'r'), 'pipe', 'inherit'] });
     note(`claude ${resumeId ? `--resume ${resumeId}` : 'started'} (box pid ${child.pid}, ${E.BB_PHASE} ${E.BB_TURN})`);
@@ -236,4 +248,4 @@ function run(login) {
     });
 }
 
-module.exports = { run, expand, laneCfg };
+module.exports = { run, expand, laneCfg, modelEnv, loginBoxEnv, proxyModelArgs };
