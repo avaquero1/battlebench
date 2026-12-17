@@ -12,7 +12,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use crate::load::read_json;
-use crate::viewer::{cell_key, html_escape, side_names};
+use crate::viewer::{html_escape, side_names};
 
 const CSS: &str = include_str!("../viewer/season.css");
 
@@ -110,6 +110,119 @@ pub struct Played {
     pub winners: Vec<Option<usize>>,
     pub ended: String,
     pub test: bool,
+    /// The experiment the match belongs to: its deal and pack (see `experiment_key`).
+    pub experiment: String,
+}
+
+/// The cell a side plays as (design 5.2): its lane, model and effort, or the house bot.
+pub fn cell_key(spec: &Value) -> String {
+    let s = |k: &str| spec.get(k).and_then(Value::as_str).unwrap_or("");
+    if s("kind") == "house" {
+        return format!("house:{}", s("bot"));
+    }
+    match spec.get("effort").and_then(Value::as_str) {
+        Some(e) => format!("{}:{}:{e}", s("lane"), s("model")),
+        None => format!("{}:{}", s("lane"), s("model")),
+    }
+}
+
+/// The experiment of a match (its match.json): the deal's name and the pack's id. Ratings and costs from matches of
+/// different deals (other limits, other prices) or other packs (other instructions) are not comparable.
+pub fn experiment_key(m: &Value) -> String {
+    let deal = m["deal"]["name"].as_str().unwrap_or("?");
+    let pack = m["versions"]["pack"].as_str().unwrap_or("");
+    if pack.is_empty() {
+        deal.to_string()
+    } else {
+        format!("{deal}/{pack}")
+    }
+}
+
+/// Which matches a report may combine.
+#[derive(Clone, Debug, Default)]
+pub struct Choice {
+    /// Only the matches of this experiment: the full key (`bb1/48df4e53c836abe2`) or just the deal's name.
+    pub experiment: Option<String>,
+    /// Combine matches of different experiments anyway; the report says so.
+    pub mixed: bool,
+}
+
+/// The match folders a report uses, and what was left out.
+#[derive(Debug, Default)]
+pub struct Selected {
+    pub dirs: Vec<PathBuf>,
+    /// (match id, why) of each folder left out.
+    pub left_out: Vec<(String, String)>,
+    /// The experiments of the folders used, with their match counts.
+    pub experiments: BTreeMap<String, usize>,
+}
+
+impl Choice {
+    /// Reads `--experiment KEY` and `--mixed` from `args` at `i`; returns how many arguments it took (0: not ours).
+    pub fn take(&mut self, args: &[String], i: usize) -> Result<usize, String> {
+        match args[i].as_str() {
+            "--mixed" => {
+                self.mixed = true;
+                Ok(1)
+            }
+            "--experiment" => {
+                self.experiment = Some(args.get(i + 1).cloned().ok_or("--experiment KEY")?);
+                Ok(2)
+            }
+            _ => Ok(0),
+        }
+    }
+}
+
+/// The folders of `dirs` that make one experiment. Matches on a test deal (stand-ins, made-up prices) are left out when
+/// there are others; folders of several experiments are refused unless `choice` names one or allows a mix.
+pub fn select(dirs: &[PathBuf], choice: &Choice) -> Result<Selected, String> {
+    let mut all: Vec<(PathBuf, String, String, bool)> = vec![];
+    for d in dirs {
+        let m = read_json(&d.join("match.json")).unwrap_or(Value::Null);
+        let id = read_json(&d.join("result.json")).ok().and_then(|r| r["id"].as_str().map(String::from)).unwrap_or_else(|| d.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default());
+        all.push((d.clone(), id, experiment_key(&m), m["deal"]["test"].as_bool().unwrap_or(false)));
+    }
+    let mut out = Selected::default();
+    let mut keep: Vec<(PathBuf, String, String, bool)> = vec![];
+    if let Some(want) = &choice.experiment {
+        for a in all {
+            if a.2 == *want || a.2.split('/').next() == Some(want.as_str()) {
+                keep.push(a);
+            } else {
+                out.left_out.push((a.1, format!("experiment {}, not {want}", a.2)));
+            }
+        }
+        if keep.is_empty() {
+            let mut have: Vec<String> = out.left_out.iter().filter_map(|(_, w)| w.strip_prefix("experiment ")?.split(',').next().map(String::from)).collect();
+            have.sort();
+            have.dedup();
+            return Err(format!("no match belongs to the experiment {want}; the folders have: {}", have.join(", ")));
+        }
+    } else if !choice.mixed && all.iter().any(|a| !a.3) {
+        for a in all {
+            if a.3 {
+                out.left_out.push((a.1, "test deal (stand-ins, made-up prices)".into()));
+            } else {
+                keep.push(a);
+            }
+        }
+    } else {
+        keep = all;
+    }
+    for a in &keep {
+        *out.experiments.entry(a.2.clone()).or_default() += 1;
+    }
+    if out.experiments.len() > 1 && !choice.mixed {
+        let list: Vec<String> = out.experiments.iter().map(|(k, n)| format!("  {k} ({n} match{})", if *n == 1 { "" } else { "es" })).collect();
+        return Err(format!(
+            "these match folders are from {} different experiments (deal and pack); their ratings and costs are not comparable:\n{}\nPick one with --experiment KEY (a deal's name or the full key), or pass --mixed to combine them anyway (the report then says so).",
+            out.experiments.len(),
+            list.join("\n")
+        ));
+    }
+    out.dirs = keep.into_iter().map(|a| a.0).collect();
+    Ok(out)
 }
 
 /// The match folders under `dir` (each with a result.json), oldest first.
@@ -159,6 +272,39 @@ pub(crate) fn thousands(v: f64) -> String {
     } else {
         out
     }
+}
+
+/// What one phase (the build, or a break) cost a side: its main turn and its load-check retry together.
+#[derive(Debug, PartialEq)]
+pub struct PhaseCost {
+    pub name: String,
+    pub usd: f64,
+    pub time_s: f64,
+    pub paused_s: f64,
+    pub held_s: f64,
+}
+
+/// The phases of a side from its result.json rows, one entry a phase. A retry runs on its phase's ledger, so its row
+/// holds the phase's money so far, the main turn's included: a phase's money is its last row's, not the rows' sum.
+/// Each turn has its own clock, so time, pauses and holds add.
+pub fn phase_costs(rows: &[Value]) -> Vec<PhaseCost> {
+    let mut out: Vec<PhaseCost> = vec![];
+    for p in rows {
+        let name = p["phase"].as_str().unwrap_or("");
+        let at = match out.iter().position(|c| c.name == name) {
+            Some(i) => i,
+            None => {
+                out.push(PhaseCost { name: name.to_string(), usd: 0.0, time_s: 0.0, paused_s: 0.0, held_s: 0.0 });
+                out.len() - 1
+            }
+        };
+        let c = &mut out[at];
+        c.usd = p["ledger"]["usd"].as_f64().unwrap_or(0.0);
+        c.time_s += p["time_s"].as_f64().unwrap_or(0.0);
+        c.paused_s += p["paused_s"].as_f64().unwrap_or(0.0);
+        c.held_s += p["held_s"].as_f64().unwrap_or(0.0);
+    }
+    out
 }
 
 /// Practice battles from a side's arena log (`arena: played N`), else the records kept in its `work/practice` (a
@@ -223,18 +369,16 @@ pub fn count(dirs: &[PathBuf]) -> Result<(BTreeMap<String, Cell>, Vec<Played>), 
                 }
             }
             if !c.house {
-                for p in s["phases"].as_array().into_iter().flatten() {
-                    let usd = p["ledger"]["usd"].as_f64().unwrap_or(0.0);
-                    let t = p["time_s"].as_f64().unwrap_or(0.0);
-                    if p["phase"].as_str() == Some("build") {
-                        c.build_usd.push(usd);
-                        c.build_s.push(t);
+                for p in phase_costs(s["phases"].as_array().map(Vec::as_slice).unwrap_or(&[])) {
+                    if p.name == "build" {
+                        c.build_usd.push(p.usd);
+                        c.build_s.push(p.time_s);
                     } else {
-                        c.break_usd.push(usd);
-                        c.break_s.push(t);
+                        c.break_usd.push(p.usd);
+                        c.break_s.push(p.time_s);
                     }
-                    c.paused_s += p["paused_s"].as_f64().unwrap_or(0.0);
-                    c.held_s += p["held_s"].as_f64().unwrap_or(0.0);
+                    c.paused_s += p.paused_s;
+                    c.held_s += p.held_s;
                 }
                 let (n, floor) = practice(&dir.join("sides").join(slot));
                 c.practice += n;
@@ -297,6 +441,7 @@ pub fn count(dirs: &[PathBuf]) -> Result<(BTreeMap<String, Cell>, Vec<Played>), 
                 .collect(),
             ended: res["ended"].as_str().unwrap_or("").chars().take(10).collect(),
             test: m["deal"]["test"].as_bool().unwrap_or(false),
+            experiment: experiment_key(&m),
         });
     }
     Ok((cells, played))
@@ -320,6 +465,59 @@ pub(crate) fn pct_or_dash(v: Option<f64>) -> String {
 pub(crate) fn signed(d: f64) -> String {
     let r = d.round();
     format!("{}{}", if r > 0.0 { "+" } else if r < 0.0 { "−" } else { "" }, r.abs())
+}
+
+/// What the zero of the scale is, in plain words (the `zero` of a ratings file).
+pub(crate) fn zero_text(zero: Option<&str>) -> &'static str {
+    match zero {
+        Some("still") => "0 is the house bot still",
+        Some("house") => "the house bots' ratings are fixed (still = 0)",
+        _ => "no house bot is in these matches, so 0 is only the prior's centre and the ratings are relative to each other",
+    }
+}
+
+/// What the interval of a rating is, in plain words. The coverage numbers come from `ladder`'s ignored test
+/// `interval_coverage_by_matches` (a cell 300 points above the fixed player, 5 rounds a match, 200 runs each).
+pub(crate) fn interval_text(resamples: u64) -> String {
+    format!(
+        "Intervals are the middle 95% of {resamples} refits on matches drawn with replacement (a bootstrap over matches). The 95% is the aim, not a promise: in a simulation of 2, 5, 10, 20 and 40 matches the interval held the true rating 44%, 86%, 89%, 93% and 95% of the time. One match gives no interval"
+    )
+}
+
+/// The rating column of a cell: the rating, its interval, and the number of matches it rests on. `matches` is None when
+/// the ratings file does not count them (a made-up file).
+pub(crate) fn rating_text(rating: Option<f64>, lo: Option<f64>, hi: Option<f64>, fixed: bool, matches: Option<u64>) -> String {
+    let Some(r) = rating else { return "—".into() };
+    if fixed {
+        return format!("{} (fixed)", thousands(r));
+    }
+    match (lo, hi, matches) {
+        (_, _, Some(1)) => format!("{} (one match: no interval)", thousands(r)),
+        (Some(lo), Some(hi), n) if lo != hi => match n {
+            Some(n) => format!("{} ({}–{}; {n} matches)", thousands(r), thousands(lo), thousands(hi)),
+            None => format!("{} ({}–{})", thousands(r), thousands(lo), thousands(hi)),
+        },
+        (_, _, Some(n)) => format!("{} (all {n} matches gave the same result: no interval)", thousands(r)),
+        _ => thousands(r),
+    }
+}
+
+/// Rating points above the zero for each dollar of one side. It only means something when the zero is a house bot
+/// (the ratio changes if the zero moves) and the cell rates above it (below it, spending more would look better).
+pub(crate) fn per_dollar(rating: Option<f64>, usd: Option<f64>, zero: Option<&str>) -> Option<f64> {
+    if zero == Some("mean") {
+        return None;
+    }
+    match (rating, usd) {
+        (Some(r), Some(u)) if r > 0.0 && u > 0.0 => Some(r / u),
+        _ => None,
+    }
+}
+
+/// Which of the (rating, dollars) points nothing beats on both axes: no other point has a rating at least as high for at
+/// most the same money, and is better in one.
+pub fn frontier(points: &[(f64, f64)]) -> Vec<bool> {
+    points.iter().map(|p| !points.iter().any(|q| q.0 >= p.0 && q.1 <= p.1 && (q.0 > p.0 || q.1 < p.1))).collect()
 }
 
 pub(crate) fn minutes(s: f64) -> String {
@@ -430,8 +628,39 @@ pub fn versions_text(ratings: Option<&Value>, key: &str) -> String {
     }
 }
 
-/// The page.
+/// The page, with every match linked to its replay page.
 pub fn page(dirs: &[PathBuf], ratings: Option<&Value>, title: &str) -> Result<String, String> {
+    page_in(dirs, ratings, title, None)
+}
+
+/// The note on top of a season page or report: the experiments the matches come from and what was left out.
+/// Plain text, one string a line.
+pub fn experiment_notes(played: &[Played], ratings: Option<&Value>) -> Vec<String> {
+    let mut by: BTreeMap<&str, usize> = BTreeMap::new();
+    for p in played {
+        *by.entry(p.experiment.as_str()).or_default() += 1;
+    }
+    let mut v = vec![];
+    if by.len() > 1 {
+        let list: Vec<String> = by.iter().map(|(k, n)| format!("{k} ({n})")).collect();
+        v.push(format!("Mixed experiments: {}. Ratings and costs from different deals or packs are not comparable; a cell that played in more than one is one row here.", list.join(", ")));
+    } else if let Some((k, n)) = by.iter().next() {
+        v.push(format!("Experiment {k}: {n} match{}.", if *n == 1 { "" } else { "es" }));
+    }
+    let left: Vec<&Value> = ratings.and_then(|r| r["left_out"].as_array()).into_iter().flatten().collect();
+    if !left.is_empty() {
+        let list: Vec<String> = left.iter().map(|l| format!("{} ({})", l["id"].as_str().unwrap_or("?"), l["why"].as_str().unwrap_or("?"))).collect();
+        v.push(format!("Left out of the ratings: {}.", list.join(", ")));
+    }
+    if let Some(apart) = ratings.and_then(|r| r["apart"].as_array()).filter(|a| !a.is_empty()) {
+        let list: Vec<String> = apart.iter().map(|g| g.as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")).collect();
+        v.push(format!("Cells that never met, even through other cells: {}. Their ratings cannot be compared with each other.", list.join(" | ")));
+    }
+    v
+}
+
+/// The page. With `out` (the folder the page goes to) a match is a link only when its replay page is there.
+pub fn page_in(dirs: &[PathBuf], ratings: Option<&Value>, title: &str, out: Option<&Path>) -> Result<String, String> {
     let (cells, played) = count(dirs)?;
     let rating = |key: &str, k: &str| ratings.and_then(|r| r["cells"][key][k].as_f64());
     let made_up = ratings.is_some_and(|r| r["made_up"].as_bool() == Some(true));
@@ -457,22 +686,21 @@ pub fn page(dirs: &[PathBuf], ratings: Option<&Value>, title: &str) -> Result<St
     match ratings {
         Some(_) if made_up => h.push_str("<p class=\"note\">The ratings, their intervals and the Build column are <b>made-up numbers</b>, to show the page's shape. The other columns are counted from the match folders below.</p>"),
         Some(r) => {
-            let zero = match r["zero"].as_str() {
-                Some("still") => "0 is the house bot <i>still</i>",
-                Some("house") => "the house bots' ratings are fixed (still = 0)",
-                _ => "0 is the players' mean (no <i>still</i> in these matches)",
-            };
             write!(
                 h,
-                "<p class=\"note\">Ratings fitted {} from {} rounds of {} rated matches; 95% intervals from {} resamples of the matches; {zero}.</p>",
+                "<p class=\"note\">Ratings fitted {} from {} rounds of {} rated matches; {}. {}.</p>",
                 html_escape(r["fitted"].as_str().unwrap_or("")),
                 r["rounds"].as_u64().unwrap_or(0),
                 r["matches"].as_u64().unwrap_or(0),
-                r["resamples"].as_u64().unwrap_or(0),
+                html_escape(zero_text(r["zero"].as_str())),
+                html_escape(&interval_text(r["resamples"].as_u64().unwrap_or(0))),
             )
             .unwrap();
         }
         None => h.push_str("<p class=\"note\">No ratings file: the rating columns are empty until the ladder has been fitted.</p>"),
+    }
+    for n in experiment_notes(&played, ratings) {
+        write!(h, "<p class=\"note{}\">{}</p>", if n.starts_with("Mixed") { " warn" } else { "" }, html_escape(&n)).unwrap();
     }
     if played.iter().any(|p| p.test) {
         h.push_str("<p class=\"note\">Matches on a test deal (stand-ins and house bots) play the real rules with limits in seconds; their dollars are made-up test prices.</p>");
@@ -484,16 +712,14 @@ pub fn page(dirs: &[PathBuf], ratings: Option<&Value>, title: &str) -> Result<St
     }
 
     // The table (5.8).
-    h.push_str("<section><h2 class=\"cap\">The table</h2><div class=\"scroll\"><table><thead><tr><th>Cell</th><th>Rating (95%)</th><th>Matches W-L-D</th><th>Rounds W-L-D</th><th>$ per side</th><th>Points per $</th><th>Build</th><th>Adapt</th><th>Completed</th><th>Limits hit</th></tr></thead><tbody>");
+    h.push_str("<section><h2 class=\"cap\">The table</h2><div class=\"scroll\"><table><thead><tr><th>Cell</th><th>Rating (interval)</th><th>Matches W-L-D</th><th>Rounds W-L-D</th><th>$ per side</th><th>Points per $ (above still)</th><th>Build</th><th>Adapt</th><th>Completed</th><th>Limits hit</th></tr></thead><tbody>");
     let mut points = vec![];
+    let zero = ratings.and_then(|r| r["zero"].as_str());
     for (key, c) in &rows {
         let r = rating(key, "rating");
         let (lo, hi) = (rating(key, "lo"), rating(key, "hi"));
         let usd = c.usd_per_side();
-        let per = match (r, usd) {
-            (Some(r), Some(u)) if u > 0.0 => thousands(r / u),
-            _ => "—".into(),
-        };
+        let per = per_dollar(r, usd, zero).map(thousands).unwrap_or("—".into());
         let adapt = c.adapt().map(signed).unwrap_or("—".into());
         let fails = if c.failures.is_empty() { String::new() } else { format!(" <span class=\"t3\">({})</span>", html_escape(&c.failures.join(", "))) };
         let limits = if c.limits.is_empty() { "—".into() } else { c.limits.iter().map(|(k, n)| if *n > 1 { format!("{k} ×{n}") } else { k.clone() }).collect::<Vec<_>>().join(", ") };
@@ -503,7 +729,7 @@ pub fn page(dirs: &[PathBuf], ratings: Option<&Value>, title: &str) -> Result<St
         };
         write!(
             h,
-            "<tr><td><b>{name}</b><small>{how}</small></td><td class=\"num\" data-l=\"Rating (95%)\">{rt}</td><td class=\"num\" data-l=\"Matches W-L-D\">{}</td><td class=\"num\" data-l=\"Rounds W-L-D\">{}</td><td class=\"num\" data-l=\"$ per side\">{}</td><td class=\"num\" data-l=\"Points per $\">{per}</td><td class=\"num\" data-l=\"Build\">{}</td><td class=\"num\" data-l=\"Adapt\">{adapt}</td><td data-l=\"Completed\">{} of {}{fails}</td><td data-l=\"Limits hit\">{}</td></tr>",
+            "<tr><td><b>{name}</b><small>{how}</small></td><td class=\"num\" data-l=\"Rating (interval)\">{rt}</td><td class=\"num\" data-l=\"Matches W-L-D\">{}</td><td class=\"num\" data-l=\"Rounds W-L-D\">{}</td><td class=\"num\" data-l=\"$ per side\">{}</td><td class=\"num\" data-l=\"Points per $ (above still)\">{per}</td><td class=\"num\" data-l=\"Build\">{}</td><td class=\"num\" data-l=\"Adapt\">{adapt}</td><td data-l=\"Completed\">{} of {}{fails}</td><td data-l=\"Limits hit\">{}</td></tr>",
             wld(c.matches),
             wld(c.rounds),
             usd.map(money).unwrap_or("—".into()),
@@ -512,12 +738,7 @@ pub fn page(dirs: &[PathBuf], ratings: Option<&Value>, title: &str) -> Result<St
             c.played,
             html_escape(&limits),
             how = html_escape(&c.how),
-            rt = match (r, lo, hi) {
-                (Some(r), _, _) if ratings.is_some_and(|x| x["cells"][key.as_str()]["fixed"].as_bool() == Some(true)) => format!("{} <span class=\"t3\">(fixed)</span>", thousands(r)),
-                (Some(r), Some(lo), Some(hi)) if lo != hi => format!("{} <span class=\"t3\">({}–{})</span>", thousands(r), thousands(lo), thousands(hi)),
-                (Some(r), _, _) => thousands(r),
-                _ => "—".into(),
-            },
+            rt = html_escape(&rating_text(r, lo, hi, ratings.is_some_and(|x| x["cells"][key.as_str()]["fixed"].as_bool() == Some(true)), rating(key, "groups").map(|n| n as u64))),
         )
         .unwrap();
         if let (Some(r), Some(u)) = (r, usd) {
@@ -526,14 +747,14 @@ pub fn page(dirs: &[PathBuf], ratings: Option<&Value>, title: &str) -> Result<St
             }
         }
     }
-    h.push_str("</tbody></table></div><p class=\"foot\">Rating: Bradley–Terry on the Elo scale over every round of every rated match; 0 is the house bot <i>still</i>. Points per $ = rating ÷ mean dollars per side. Build = the gauntlet score of the round-1 script. Adapt = round win rate in rounds 2–5 minus round 1, in points. Completed counts failed sides (refused, no-script, stalled, void) out of the averages; their labels are in brackets. The table is bb1 only.</p></section>");
+    h.push_str("</tbody></table></div><p class=\"foot\">Rating: Bradley–Terry on the Elo scale over every round of every rated match; 0 is the house bot <i>still</i>. The interval is a bootstrap over matches; with few matches it holds the true rating less often than 95% of the time. Points per $ = rating points above still ÷ mean dollars per side; it is left empty for a cell at or below still, and when no house bot anchors the scale, because the ratio changes with where the zero is. Build = the gauntlet score of the round-1 script. Adapt = round win rate in rounds 2–5 minus round 1, in points. Completed counts failed sides (refused, no-script, stalled, void) out of the averages; their labels are in brackets. The table is bb1 only.</p></section>");
 
     // Raw performance and performance per dollar, side by side (5.4).
     if rows.iter().any(|(k, _)| rating(k, "rating").is_some()) {
         h.push_str("<section><h2 class=\"cap\">Raw and per dollar, side by side</h2><div class=\"pair\">");
         h.push_str(&ranks_raw(&rows, &rating));
-        h.push_str(&ranks_per_dollar(&rows, &rating));
-        h.push_str("</div><p class=\"foot\">Left: the rating with its 95% interval (house bots are the fixed yardstick). Right: rating points per dollar of the cell's own side; house bots cost nothing and are left out. Cost is never folded into the rating.</p></section>");
+        h.push_str(&ranks_per_dollar(&rows, &rating, zero));
+        h.push_str("</div><p class=\"foot\">Left: the rating with its interval (house bots are the fixed yardstick). Right: rating points above still per dollar of the cell's own side; house bots cost nothing and are left out, and so is a cell at or below still. Cost is never folded into the rating; the chart below shows which cells nothing beats on both.</p></section>");
     }
 
     // The chart (5.4): rating against dollars per side, log scale, the cells nothing beats on both axes marked.
@@ -649,12 +870,16 @@ pub fn page(dirs: &[PathBuf], ratings: Option<&Value>, title: &str) -> Result<St
                 None => "<i></i>",
             })
             .collect();
+        // Only `battlebench view` makes a match's page, and this page is made apart from it: link what is there.
+        let (open, close, note) = match out {
+            Some(o) if !o.join(&p.page).is_file() => ("<div style=\"padding:10px 0\">".to_string(), "</div>", " · no replay page yet (battlebench view)"),
+            _ => (format!("<a href=\"{}\">", html_escape(&p.page)), "</a>", ""),
+        };
         write!(
             h,
-            "<li><a href=\"{page}\"><span class=\"who\"><span class=\"dot a\"></span>{a} <b class=\"num\">{} : {}</b> {b}<span class=\"dot b\"></span></span><span class=\"sub\"><span class=\"pips\">{pips}</span>{label} · {ended} · {id}</span></a></li>",
+            "<li>{open}<span class=\"who\"><span class=\"dot a\"></span>{a} <b class=\"num\">{} : {}</b> {b}<span class=\"dot b\"></span></span><span class=\"sub\"><span class=\"pips\">{pips}</span>{label} · {ended} · {id}{note}</span>{close}</li>",
             p.score[0],
             p.score[1],
-            page = html_escape(&p.page),
             a = html_escape(&p.names[0]),
             b = html_escape(&p.names[1]),
             label = html_escape(&p.label),
@@ -681,7 +906,7 @@ fn ranks_raw(rows: &[(&String, &Cell)], rating: &RatingOf) -> String {
     let lo = rated.iter().map(|x| x.3).fold(0.0, f64::min);
     let hi = rated.iter().map(|x| x.4).fold(0.0, f64::max).max(lo + 1.0);
     let at = |v: f64| (v - lo) / (hi - lo) * 100.0;
-    let mut s = String::from("<div><h3>Rating (95%)</h3><ol class=\"bars\">");
+    let mut s = String::from("<div><h3>Rating (interval)</h3><ol class=\"bars\">");
     for (_, c, r, l, u) in &rated {
         write!(
             s,
@@ -701,20 +926,13 @@ fn ranks_raw(rows: &[(&String, &Cell)], rating: &RatingOf) -> String {
 }
 
 /// The model cells by rating points per dollar: a bar from 0.
-fn ranks_per_dollar(rows: &[(&String, &Cell)], rating: &RatingOf) -> String {
-    let mut per: Vec<(&Cell, f64)> = rows
-        .iter()
-        .filter(|(_, c)| !c.house)
-        .filter_map(|(k, c)| {
-            let u = c.usd_per_side().filter(|u| *u > 0.0)?;
-            Some((*c, rating(k, "rating")? / u))
-        })
-        .collect();
+fn ranks_per_dollar(rows: &[(&String, &Cell)], rating: &RatingOf, zero: Option<&str>) -> String {
+    let mut per: Vec<(&Cell, f64)> = rows.iter().filter(|(_, c)| !c.house).filter_map(|(k, c)| Some((*c, per_dollar(rating(k, "rating"), c.usd_per_side(), zero)?))).collect();
     per.sort_by(|a, b| b.1.total_cmp(&a.1));
     let top = per.iter().map(|x| x.1.abs()).fold(0.0, f64::max).max(1e-9);
-    let mut s = String::from("<div><h3>Points per $</h3><ol class=\"bars\">");
+    let mut s = String::from("<div><h3>Points per $ above still</h3><ol class=\"bars\">");
     if per.is_empty() {
-        s.push_str("<li class=\"t3\">No cell has both a rating and a cost yet.</li>");
+        s.push_str("<li class=\"t3\">No cell has a cost and a rating above still yet.</li>");
     }
     for (c, v) in &per {
         write!(
@@ -776,16 +994,13 @@ fn chart(points: &[(String, Option<String>, f64, f64, f64, f64)], ratings: Optio
         v += step;
     }
     let zero_note = match ratings {
-        Some(_) => "still = 0",
-        None => "",
+        Some(r) if r["zero"].as_str() != Some("mean") => "still = 0",
+        _ => "",
     };
     write!(s, "<text class=\"ax\" x=\"{}\" y=\"{:.1}\" text-anchor=\"end\">{zero_note}</text>", w - r - 4.0, py(0.0) - 6.0).unwrap();
     write!(s, "<text class=\"ax ttl\" x=\"{}\" y=\"{}\" text-anchor=\"middle\">Dollars per side (log scale)</text>", (l + w - r) / 2.0, hgt - 6.0).unwrap();
     // The front.
-    let front: Vec<bool> = points
-        .iter()
-        .map(|p| !points.iter().any(|q| q.2 >= p.2 && q.5 <= p.5 && (q.2 > p.2 || q.5 < p.5)))
-        .collect();
+    let front = frontier(&points.iter().map(|p| (p.2, p.5)).collect::<Vec<_>>());
     let mut fp: Vec<&(String, Option<String>, f64, f64, f64, f64)> = points.iter().zip(&front).filter(|(_, f)| **f).map(|(p, _)| p).collect();
     fp.sort_by(|a, b| a.5.total_cmp(&b.5));
     if fp.len() > 1 {
@@ -825,20 +1040,30 @@ fn chart(points: &[(String, Option<String>, f64, f64, f64, f64)], ratings: Optio
     for (x, y, _, anchor, name) in &labels {
         write!(s, "<text class=\"lbl\" x=\"{x:.1}\" y=\"{y:.1}\" text-anchor=\"{anchor}\">{}</text>", html_escape(name)).unwrap();
     }
-    s.push_str("</svg><figcaption><span class=\"key on\"></span>Nothing beats these on both axes <span class=\"key\"></span>Others · bars are the 95% intervals</figcaption></figure>");
+    s.push_str("</svg><figcaption><span class=\"key on\"></span>Nothing beats these on both axes <span class=\"key\"></span>Others · bars are the intervals</figcaption></figure>");
     s
 }
 
 const USAGE: &str = "battlebench season [MATCH_DIR...] [--matches DIR] [--ratings FILE] [--title T] [--name FILE.html] [--out DIR]
+                  [--experiment KEY] [--mixed]
     The season page (design 5.4, 5.8): the match folders given, else every match folder under DIR (default: the
     settings' \"matches\"). Ratings come from FILE (bb1-ratings/1), else from NAME-ratings.json beside the page
     (`battlebench report` writes it); without one the rating columns are empty. Written
-    to --out (default: the settings' \"views\") as FILE.html (default season.html).";
+    to --out (default: the settings' \"views\") as FILE.html (default season.html). A match is a link only when its
+    replay page (`battlebench view`) is already in --out. The folders must be one experiment (a deal and a pack):
+    matches on a test deal are left out when there are others, and several experiments are refused unless
+    --experiment KEY names one (a deal's name or the full key) or --mixed combines them.";
 
 pub fn main(args: &[String]) -> Result<(), String> {
     let (mut dirs, mut matches, mut ratings, mut title, mut name, mut out) = (vec![], None, None, "bb1 · season".to_string(), "season.html".to_string(), None);
+    let mut choice = Choice::default();
     let mut i = 0;
     while i < args.len() {
+        let took = choice.take(args, i)?;
+        if took > 0 {
+            i += took;
+            continue;
+        }
         let next = |i: usize| args.get(i + 1).cloned().ok_or(USAGE.to_string());
         match args[i].as_str() {
             "--matches" => matches = Some(PathBuf::from(next(i)?)),
@@ -866,12 +1091,64 @@ pub fn main(args: &[String]) -> Result<(), String> {
         };
         dirs = match_dirs(&dir);
     }
+    let picked = select(&dirs, &choice).map_err(|e| format!("season: {e}"))?;
+    for (id, why) in &picked.left_out {
+        println!("left out {id}: {why}");
+    }
+    let dirs = picked.dirs;
     let out = crate::viewer::out_dir(out)?;
     // Without --ratings, the ratings file `battlebench report` wrote beside the page, if there is one.
     let ratings = ratings.or_else(|| Some(out.join(format!("{}-ratings.json", name.trim_end_matches(".html")))).filter(|p| p.is_file()));
     let ratings = ratings.map(|p| read_json(&p)).transpose()?;
-    let page = page(&dirs, ratings.as_ref(), &title)?;
+    let page = page_in(&dirs, ratings.as_ref(), &title, Some(&out))?;
     let file = crate::viewer::write_page(&out, &name, &page)?;
     println!("{} ({} matches, {} KB)", file.display(), dirs.len(), page.len().div_ceil(1024));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A retry runs on its phase's ledger: its row holds the phase's money so far, the main turn's included.
+    #[test]
+    fn a_retry_row_does_not_count_a_phase_twice() {
+        let rows = [
+            json!({"phase": "build", "turn": "main", "time_s": 1.4, "ledger": {"usd": 0.04}}),
+            json!({"phase": "build", "turn": "retry", "time_s": 1.6, "ledger": {"usd": 0.08}, "paused_s": 2.0}),
+            json!({"phase": "break-1", "turn": "main", "time_s": 5.0, "ledger": {"usd": 0.5}, "held_s": 1.0}),
+        ];
+        let p = phase_costs(&rows);
+        assert_eq!(p.len(), 2);
+        // Money: the phase's last row (0.08 is the main turn's 0.04 and the retry's 0.04). Time: each turn has its clock.
+        assert_eq!((p[0].name.as_str(), p[0].usd, p[0].time_s, p[0].paused_s), ("build", 0.08, 3.0, 2.0));
+        assert_eq!((p[1].name.as_str(), p[1].usd, p[1].held_s), ("break-1", 0.5, 1.0));
+        assert_eq!(p.iter().map(|c| c.usd).sum::<f64>(), 0.58);
+    }
+
+    #[test]
+    fn what_a_rating_says_it_rests_on() {
+        assert_eq!(rating_text(Some(120.0), Some(80.0), Some(160.0), false, Some(6)), "120 (80–160; 6 matches)");
+        assert_eq!(rating_text(Some(120.0), Some(120.0), Some(120.0), false, Some(1)), "120 (one match: no interval)");
+        // Two matches with one outcome are not "one match".
+        assert_eq!(rating_text(Some(450.0), Some(450.0), Some(450.0), false, Some(2)), "450 (all 2 matches gave the same result: no interval)");
+        assert_eq!(rating_text(Some(0.0), Some(0.0), Some(0.0), true, Some(30)), "0 (fixed)");
+        assert_eq!(rating_text(None, None, None, false, Some(3)), "—");
+    }
+
+    #[test]
+    fn points_per_dollar_needs_an_anchored_zero_and_a_rating_above_it() {
+        assert_eq!(per_dollar(Some(400.0), Some(2.0), Some("still")), Some(200.0));
+        assert_eq!(per_dollar(Some(400.0), Some(2.0), None), Some(200.0));
+        assert_eq!(per_dollar(Some(400.0), Some(2.0), Some("mean")), None);
+        assert_eq!(per_dollar(Some(-100.0), Some(2.0), Some("still")), None);
+        assert_eq!(per_dollar(Some(400.0), Some(0.0), Some("house")), None);
+    }
+
+    #[test]
+    fn the_front_is_what_nothing_beats_on_both_axes() {
+        // (rating, dollars): the third costs more than the first and rates less; the fourth ties the first's rating at more money.
+        assert_eq!(frontier(&[(300.0, 1.0), (500.0, 5.0), (250.0, 2.0), (300.0, 3.0)]), vec![true, true, false, false]);
+    }
 }

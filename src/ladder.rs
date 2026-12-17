@@ -153,10 +153,14 @@ pub fn bootstrap(players: usize, games: &[Game], fixed: &[Option<f64>], resample
             present[g.a] = true;
             present[g.b] = true;
         }
+        // A player with no chain of games to a fixed player in this resample has no rating in it: the prior's 0 would
+        // stand for it. (Without a fixed player the zero is the prior's centre and every player counts.)
+        let resampled: Vec<Game> = it.clone().map(|(g, _)| *g).collect();
+        let tied = linked(players, &resampled, fixed);
         let r = fit_weighted(players, it, fixed);
         // A player with no game in this resample has no rating in it (not the prior's 0).
         for (i, v) in r.into_iter().enumerate() {
-            if present[i] || fixed.get(i).copied().flatten().is_some() {
+            if (present[i] && tied[i]) || fixed.get(i).copied().flatten().is_some() {
                 samples[i].push(v);
             }
         }
@@ -204,7 +208,39 @@ pub fn linked(players: usize, games: &[Game], fixed: &[Option<f64>]) -> Vec<bool
     }
 }
 
-/// Two cells are too close to call when their intervals overlap by more than half (of the narrower one).
+/// The groups of players that have games between them, each group a list of player numbers (a player with no game is
+/// a group alone). Ratings in different groups sit on the same scale only by the prior's centre: they cannot be
+/// compared unless a fixed player ties them.
+pub fn components(players: usize, games: &[Game]) -> Vec<Vec<usize>> {
+    let mut root: Vec<usize> = (0..players).collect();
+    fn find(root: &mut [usize], mut i: usize) -> usize {
+        while root[i] != i {
+            root[i] = root[root[i]];
+            i = root[i];
+        }
+        i
+    }
+    for g in games {
+        let (a, b) = (find(&mut root, g.a), find(&mut root, g.b));
+        if a != b {
+            root[a.max(b)] = a.min(b);
+        }
+    }
+    let mut out: Vec<Vec<usize>> = vec![];
+    let mut at: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    for i in 0..players {
+        let r = find(&mut root, i);
+        let k = *at.entry(r).or_insert_with(|| {
+            out.push(vec![]);
+            out.len() - 1
+        });
+        out[k].push(i);
+    }
+    out
+}
+
+/// Two cells look too close to call when their intervals overlap by more than half (of the narrower one). A rule of
+/// thumb for reading a table, not a test of significance.
 pub fn too_close(a: (f64, f64), b: (f64, f64)) -> bool {
     let overlap = a.1.min(b.1) - a.0.max(b.0);
     let narrow = (a.1 - a.0).min(b.1 - b.0);
@@ -276,6 +312,60 @@ mod tests {
         assert!(r.lo[1] > 100.0, "{:?}", r);
         // Player 2's one match is missing from about a third of the resamples; those do not count as 0.
         assert!(r.lo[2] > 300.0, "{:?}", r);
+    }
+
+    /// A resample that loses the one match tying a player to the fixed player leaves that player out of it: the prior's
+    /// 0 must not stand in for a rating the resample cannot give.
+    #[test]
+    fn a_resample_that_cuts_the_chain_to_the_fixed_player_does_not_count() {
+        // Player 1 beat the fixed player 0 in one match; player 2 beat player 1 in ten.
+        let mut games = vec![Game { a: 1, b: 0, score: 1.0, group: 0 }];
+        for m in 1..=10 {
+            for _ in 0..3 {
+                games.push(Game { a: 2, b: 1, score: 1.0, group: m });
+            }
+        }
+        let r = bootstrap(3, &games, &[Some(0.0), None, None], 400, 5);
+        // About a third of the resamples lack match 0: without the rule player 1 would be rated far below 0 in them.
+        assert!(r.lo[1] > 0.0, "{:?}", r);
+        assert!(r.lo[2] > r.lo[1], "{:?}", r);
+    }
+
+    /// How often the 95% interval holds the true rating, by the number of matches (5 rounds each; true rating 300
+    /// above a fixed player, so a round is won 85% of the time). Run it with
+    /// `cargo test --release --lib interval_coverage -- --ignored --nocapture`. It is where the report's "fewer than
+    /// 10 matches: rough" comes from; it asserts only that the interval is no better than 95% at 2 matches.
+    #[test]
+    #[ignore]
+    fn interval_coverage_by_matches() {
+        let truth = 300.0;
+        let p = 1.0 / (1.0 + 10f64.powf(-truth / 400.0));
+        let mut rng = Rng::new(11);
+        let mut unit = move || (rng.next_u64() >> 11) as f64 / (1u64 << 53) as f64;
+        let mut at_two = 1.0;
+        for n in [2usize, 3, 5, 10, 20, 40] {
+            let (mut held, mut width, runs) = (0, 0.0, 200);
+            for run in 0..runs {
+                let games: Vec<Game> = (0..n).flat_map(|m| (0..5).map(move |_| m)).map(|m| Game { a: 1, b: 0, score: 0.0, group: m }).collect();
+                let games: Vec<Game> = games.into_iter().map(|g| Game { score: if unit() < p { 1.0 } else { 0.0 }, ..g }).collect();
+                let r = bootstrap(2, &games, &[Some(0.0), None], 200, run as u64 + 1);
+                held += (r.lo[1] <= truth && truth <= r.hi[1]) as usize;
+                width += r.hi[1] - r.lo[1];
+            }
+            let cover = held as f64 / runs as f64;
+            println!("{n:>3} matches: the interval holds the true rating {:.0}% of {runs} runs, mean width {:.0} points", cover * 100.0, width / runs as f64);
+            if n == 2 {
+                at_two = cover;
+            }
+        }
+        assert!(at_two < 0.95, "{at_two}");
+    }
+
+    #[test]
+    fn components_find_the_players_that_never_met() {
+        let games = [Game { a: 0, b: 1, score: 1.0, group: 0 }, Game { a: 1, b: 2, score: 0.5, group: 1 }, Game { a: 3, b: 4, score: 1.0, group: 2 }];
+        assert_eq!(components(6, &games), vec![vec![0, 1, 2], vec![3, 4], vec![5]]);
+        assert_eq!(components(3, &games[..2]).len(), 1);
     }
 
     #[test]

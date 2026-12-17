@@ -134,37 +134,11 @@ pub fn side_names(spec: &Value) -> (String, Option<String>, String) {
     (name, effort, how)
 }
 
-/// The cell a side plays as (design 5.2): its lane, model and effort, or the house bot.
-pub fn cell_key(spec: &Value) -> String {
-    let s = |k: &str| spec.get(k).and_then(Value::as_str).unwrap_or("");
-    if s("kind") == "house" {
-        return format!("house:{}", s("bot"));
-    }
-    match spec.get("effort").and_then(Value::as_str) {
-        Some(e) => format!("{}:{}:{e}", s("lane"), s("model")),
-        None => format!("{}:{}", s("lane"), s("model")),
-    }
-}
+pub use crate::season::cell_key;
 
-/// Lines added and removed from `old` to `new` (a longest-common-subsequence count).
+/// Lines added and removed from `old` to `new` (the count `diag` makes for the report).
 pub fn lines_changed(old: &str, new: &str) -> (usize, usize) {
-    let a: Vec<&str> = old.lines().collect();
-    let b: Vec<&str> = new.lines().collect();
-    // Common head and tail first: most edits touch a few lines of a long file.
-    let head = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
-    let tail = a[head..].iter().rev().zip(b[head..].iter().rev()).take_while(|(x, y)| x == y).count();
-    let (a, b) = (&a[head..a.len() - tail], &b[head..b.len() - tail]);
-    let mut row = vec![0u32; b.len() + 1];
-    for x in a {
-        let mut diag = 0;
-        for (j, y) in b.iter().enumerate() {
-            let up = row[j + 1];
-            row[j + 1] = if x == y { diag + 1 } else { up.max(row[j]) };
-            diag = up;
-        }
-    }
-    let common = row[b.len()] as usize;
-    (b.len() - common, a.len() - common)
+    crate::diag::lines_diff(old, new)
 }
 
 fn num(v: &Value, k: &str) -> i64 {
