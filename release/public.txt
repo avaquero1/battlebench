@@ -1,0 +1,58 @@
+# The files that go public: release/export.sh copies only these from HEAD, and the public history keeps only these.
+# One pattern a line, from the repository's root: a path, a folder ending in /, * (within a name), ** (any depth),
+# {a,b} (either). Anything not matched stays private; release/private.txt names what must never match.
+
+# Build, licences, notices
+.gitignore
+Cargo.toml
+Cargo.lock
+build.rs
+LICENSE
+LICENSE-docs
+THIRD-PARTY-NOTICES.md
+config.example.json
+
+# The engine, the guest and its pinned build, the scoring code (src/ladder.rs, gauntlet.rs, report.rs, diag.rs, ...)
+src/
+sandbox/build.sh
+sandbox/guest.c
+sandbox/quickjs.wasm
+
+# Scripts: the calibration workloads, the trick bots, the house bots' shared code and the public house bots
+js/example.js
+js/pathfinder.js
+js/spin.js
+js/crash.js
+js/tricks/
+js/house/lib.js
+# The public house bots. All six: js/house/{still,wander,rush,strafe,sniper,hunter}.js
+js/house/{still,wander,rush}.js
+
+# What a model gets, the deals, the list prices, the lanes that run on the user's own API key, the test lanes
+pack/
+prompts/
+deals/
+prices/
+lanes/README.md
+lanes/api-key/
+lanes/lib/
+lanes/test/
+
+# The viewer, the tests, the tools, the model's system image recipe
+viewer/
+tests/
+tools/
+workbench/build.sh
+workbench/SHA256SUMS
+workbench/VERSIONS.txt
+
+# The release tools
+release/README.md
+release/public.txt
+release/public.py
+release/export.sh
+release/archive.sh
+release/check.sh
+release/notices.py
+release/allowed-licences.txt
+release/licence-texts.txt
