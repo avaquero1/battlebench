@@ -170,6 +170,16 @@ fn read_text(dir: &Path, rel: &str, limit: usize) -> Option<String> {
 }
 
 /// One round's record, packed for the page. `west` is the index (0 = A, 1 = B) of the side that started west.
+/// The record folders of round k, relative to the match folder: `rounds/k/1`, `rounds/k/2`, ... for a round of
+/// several battles (its summary.json is a bb1-round/1), or `rounds/k` itself for a match made when a round was one
+/// battle.
+pub fn battle_dirs(dir: &Path, k: i64) -> Vec<String> {
+    match json_in(dir, &format!("rounds/{k}/summary.json")) {
+        Ok(r) if r["format"] == "bb1-round/1" => (1..=r["battles"].as_array().map_or(0, Vec::len)).map(|b| format!("rounds/{k}/{b}")).collect(),
+        _ => vec![format!("rounds/{k}")],
+    }
+}
+
 fn round_data(dir: &Path, rel: &str, west: usize) -> Result<Value, String> {
     let r = json_in(dir, &format!("{rel}/replay.json"))?;
     let map = r.get("map").ok_or("replay.json: map missing")?;
@@ -374,10 +384,15 @@ pub fn match_data(dir: &Path) -> Result<Value, String> {
         }
     }
     let mut rounds = vec![];
+    let mut played = 0;
     for r in res.get("rounds").and_then(Value::as_array).into_iter().flatten() {
         let k = num(r, "round");
         let west = if r.get("west").and_then(Value::as_str) == Some("B") { 1 } else { 0 };
-        let mut rd = round_data(dir, &format!("rounds/{k}"), west)?;
+        let round_winner = match r.get("winner").and_then(Value::as_str) {
+            Some("A") => json!(0),
+            Some("B") => json!(1),
+            _ => Value::Null,
+        };
         // What each side changed in the break before this round (its build, for round 1).
         let mut changes = vec![];
         for slot in ["A", "B"] {
@@ -420,9 +435,19 @@ pub fn match_data(dir: &Path) -> Result<Value, String> {
             }
             changes.push(Value::Object(c));
         }
-        rd["k"] = json!(k);
-        rd["changes"] = json!(changes);
-        rounds.push(rd);
+        // One entry a battle: `b` of `nb`, and the round's winner `rw` (counted in the score at the round's last battle).
+        let dirs = battle_dirs(dir, k);
+        let nb = dirs.len();
+        for (b, rel) in dirs.iter().enumerate() {
+            let mut rd = round_data(dir, rel, west)?;
+            rd["k"] = json!(k);
+            rd["b"] = json!(b + 1);
+            rd["nb"] = json!(nb);
+            rd["rw"] = round_winner.clone();
+            rd["changes"] = json!(changes);
+            rounds.push(rd);
+        }
+        played += 1;
     }
     let score = |s: &str| res["score"].get(s).and_then(Value::as_i64).unwrap_or(0);
     let winner = match res.get("winner").and_then(Value::as_str) {
@@ -447,7 +472,7 @@ pub fn match_data(dir: &Path) -> Result<Value, String> {
         "rounds": rounds,
     });
     if let Some(mut live) = live {
-        live["played"] = json!(d["rounds"].as_array().map_or(0, Vec::len));
+        live["played"] = json!(played);
         live["of"] = d["of"].clone();
         d["live"] = live;
     }
@@ -499,12 +524,15 @@ fn live_result(dir: &Path, m: &Value) -> Option<(Value, Value)> {
     for (k, west) in played {
         let Ok(summary) = json_in(dir, &format!("rounds/{k}/summary.json")) else { break };
         let slot = |i: usize| ["A", "B"][i];
-        match summary["result"]["winner"].as_str() {
-            Some("west") => score[west] += 1,
-            Some("east") => score[1 - west] += 1,
-            _ => {}
+        let winner = match summary["result"]["winner"].as_str() {
+            Some("west") => Some(west),
+            Some("east") => Some(1 - west),
+            _ => None,
+        };
+        if let Some(w) = winner {
+            score[w] += 1;
         }
-        rounds.push(json!({"round": k, "west": slot(west)}));
+        rounds.push(json!({"round": k, "west": slot(west), "winner": winner.map(slot)}));
     }
     let mut sides = JMap::new();
     for slot in ["A", "B"] {
@@ -538,7 +566,7 @@ fn live_result(dir: &Path, m: &Value) -> Option<(Value, Value)> {
             .filter_map(|r| {
                 let k = r["round"].as_i64()?;
                 let side = if r["west"] == slot { "west" } else { "east" };
-                let rel = format!("rounds/{k}/scripts/{side}.js");
+                let rel = format!("{}/scripts/{side}.js", battle_dirs(dir, k)[0]);
                 let sha = open_host_file(dir, &rel).ok().and_then(|mut f| {
                     let mut b = vec![];
                     std::io::Read::read_to_end(&mut f, &mut b).ok()?;
@@ -583,7 +611,8 @@ fn plain_summary(d: &Value, sheet: Option<&str>) -> String {
             Some(i) => format!("{} won", name(i as usize)),
             None => "a draw".into(),
         };
-        s.push_str(&format!("<li>Round {}: {who} ({}, {} ticks)</li>", r["k"], html_escape(r["how"].as_str().unwrap_or("")), r["ticks"]));
+        let what = if r["nb"].as_u64().unwrap_or(1) > 1 { format!("Round {}, battle {}", r["k"], r["b"]) } else { format!("Round {}", r["k"]) };
+        s.push_str(&format!("<li>{what}: {who} ({}, {} ticks)</li>", html_escape(r["how"].as_str().unwrap_or("")), r["ticks"]));
     }
     s.push_str("</ul>");
     if d.get("live").is_some() {

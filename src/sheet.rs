@@ -90,7 +90,9 @@ pub const GLOSSARY: &[(&str, &str, &str)] = &[
     ("note", "Break note",
      "The first two lines of notes/round-k.md in the side's workspace that have anything in them, as the model wrote them (blank lines are skipped; a line is cut at 600 characters). k is the round just played."),
     ("score", "Score",
-     "Rounds won by each side, from result.json. A drawn round counts for neither."),
+     "Rounds won by each side, from result.json. A round of several battles goes to the side with more battle points (a battle won 1, a draw ½). A drawn round counts for neither."),
+    ("battles", "Battles",
+     "A round is three battles (the deal's number) on the same map with the same two scripts; only the seeds of the tanks' Math.random differ. A round's numbers are added over its battles, and the match's over every battle. Where a definition says the round, read the battle: a first hit, a sighting and the last tick's armour are each battle's. The means over the match (first hit, sighting to first shot) are over the battles that have one. A match made when a round was one battle has one battle a round."),
 ];
 
 /// Numbers asked for that the records can't give. The sheet prints this list and the JSON carries it.
@@ -404,9 +406,10 @@ struct RoundCount {
 
 const TANKS: [&str; 2] = ["west", "east"];
 
-fn count_round(dir: &Path, k: i64, scripts: [bool; 2]) -> Result<RoundCount, String> {
-    let rel = |f: &str| format!("rounds/{k}/{f}");
-    let at = |f: &str| format!("round {k}: {f}");
+/// One battle's record folder (`rec`, relative to the match folder), named `what` in an error.
+fn count_battle(dir: &Path, rec: &str, what: &str, scripts: [bool; 2]) -> Result<RoundCount, String> {
+    let rel = |f: &str| format!("{rec}/{f}");
+    let at = |f: &str| format!("{what}: {f}");
     let rows = csv_in(dir, &rel("ticks.csv"))?;
     // ticks.csv: tick,tank,x,y,hull,speed,turret,armour,reload,sees; two rows a tick, west first
     struct P {
@@ -580,6 +583,29 @@ fn count_round(dir: &Path, k: i64, scripts: [bool; 2]) -> Result<RoundCount, Str
     Ok(RoundCount { tanks: [w, e], shared, ticks: last + 1 })
 }
 
+/// Round k: each of its battles counted, and added together. The second value is the round's record folders.
+fn count_round(dir: &Path, k: i64, scripts: [bool; 2]) -> Result<(RoundCount, Vec<String>), String> {
+    let dirs = crate::viewer::battle_dirs(dir, k);
+    let mut sum = RoundCount { tanks: [Acc::default(), Acc::default()], shared: Shared::default(), ticks: 0 };
+    for (b, rec) in dirs.iter().enumerate() {
+        let what = if dirs.len() > 1 { format!("round {k} battle {}", b + 1) } else { format!("round {k}") };
+        let one = count_battle(dir, rec, &what, scripts)?;
+        for t in 0..2 {
+            sum.tanks[t].add(&one.tanks[t]);
+        }
+        sum.shared.add(&one.shared);
+        sum.ticks += one.ticks;
+    }
+    // the script is the same in every battle of a round: its size once
+    for a in &mut sum.tanks {
+        if let Some(sc) = &mut a.script {
+            sc.bytes.truncate(1);
+            sc.lines.truncate(1);
+        }
+    }
+    Ok((sum, dirs))
+}
+
 // ---- the sheet's data ----------------------------------------------------------------------------------------
 
 fn round_u(v: &Value, k: &str) -> i64 {
@@ -644,6 +670,7 @@ pub fn sheet_data(dir: &Path) -> Result<Value, String> {
     }
     let house = [specs[0]["kind"] == "house", specs[1]["kind"] == "house"];
     let mut rounds = vec![];
+    let mut battles_played = 0;
     let mut total = [Acc::default(), Acc::default()];
     let mut total_shared = Shared::default();
     let mut prev_script: [Option<Vec<u8>>; 2] = [None, None];
@@ -655,7 +682,9 @@ pub fn sheet_data(dir: &Path) -> Result<Value, String> {
         let west = usize::from(r["west"] == "B");
         // west/east -> A/B
         let scripts = |i: usize| !house[if i == 0 { west } else { 1 - west }];
-        let rc = count_round(dir, k, [scripts(0), scripts(1)])?;
+        let (rc, dirs) = count_round(dir, k, [scripts(0), scripts(1)])?;
+        let one = dirs.len() == 1;
+        battles_played += dirs.len();
         let mut by_slot: [Acc; 2] = [Acc::default(), Acc::default()];
         for (t, a) in rc.tanks.into_iter().enumerate() {
             by_slot[if t == 0 { west } else { 1 - west }] = a;
@@ -668,7 +697,7 @@ pub fn sheet_data(dir: &Path) -> Result<Value, String> {
                 continue;
             }
             let tank = if i == west { "west" } else { "east" };
-            let now = read_bytes(dir, &format!("rounds/{k}/scripts/{tank}.js"))?;
+            let now = read_bytes(dir, &format!("{}/scripts/{tank}.js", dirs[0]))?;
             if k > 1 {
                 let phase = format!("break-{}", k - 1);
                 let kept_flag = res["sides"][slots[i]]["flags"].as_array().into_iter().flatten().filter_map(Value::as_str).find_map(|f| f.strip_prefix(&format!("{phase}: kept the previous script")).map(|w| w.trim().trim_matches(|c| c == '(' || c == ')').to_string()));
@@ -691,8 +720,13 @@ pub fn sheet_data(dir: &Path) -> Result<Value, String> {
         let mut rd = json!({
             "round": k, "west": r["west"], "winner": r["winner"], "how": r["how"], "ticks": rc.ticks,
             "margin": r["margin"], "armour": r["armour"],
-            "A": by_slot[0].json(true), "B": by_slot[1].json(true), "shared": rc.shared.json(),
+            "A": by_slot[0].json(one), "B": by_slot[1].json(one), "shared": rc.shared.json(),
         });
+        if !one {
+            // the battles' results as result.json has them, and the round's points
+            rd["battles"] = json!(r["battles"].as_array().into_iter().flatten().map(|b| json!({"battle": b["battle"], "winner": b["winner"], "how": b["how"], "ticks": b["ticks"], "margin": b["margin"]})).collect::<Vec<_>>());
+            rd["points"] = r["points"].clone();
+        }
         rd["breaks_before"] = brk;
         rounds.push(rd);
     }
@@ -724,6 +758,7 @@ pub fn sheet_data(dir: &Path) -> Result<Value, String> {
         "score": {"A": score("A"), "B": score("B"), "line": res.get("score_line").cloned().unwrap_or(Value::Null)},
         "winner": res.get("winner").cloned().unwrap_or(Value::Null),
         "rounds_played": rounds.len(),
+        "battles_played": battles_played,
         "sides": Value::Object(sides),
         "match": match_block,
         "rounds": rounds,
@@ -793,6 +828,7 @@ fn row_shared(key: &str, v: &str) -> String {
 }
 
 /// The sections for one block (the match, or one round): `a` and `b` are the two sides' numbers, `sh` the shared ones.
+/// `whole`: the numbers are of several battles (the match, or a round of several battles).
 fn block(a: &Value, b: &Value, sh: &Value, whole: bool, out: &mut String) {
     let both = |f: &dyn Fn(&Value) -> String| (f(a), f(b));
     let sec = |out: &mut String, name: &str| out.push_str(&format!("<h3>{name}</h3>\n"));
@@ -815,7 +851,7 @@ fn block(a: &Value, b: &Value, sh: &Value, whole: bool, out: &mut String) {
     let fh = |s: &Value| {
         let f = &s["first_hit"];
         if whole {
-            if f["mean_tick"].is_null() { "no hit".to_string() } else { format!("tick {}<small>mean of {} of {rounds} rounds</small>", fl(&f["mean_tick"], 0), i(&f["rounds_with_a_hit"])) }
+            if f["mean_tick"].is_null() { "no hit".to_string() } else { format!("tick {}<small>mean of {} of {rounds} battles</small>", fl(&f["mean_tick"], 0), i(&f["rounds_with_a_hit"])) }
         } else if f.is_null() {
             "no hit".to_string()
         } else {
@@ -852,7 +888,7 @@ fn block(a: &Value, b: &Value, sh: &Value, whole: bool, out: &mut String) {
     let stl = |t: &Value| {
         let s = &t["sight_to_first_shot_ticks"];
         if whole {
-            if s["mean"].is_null() { "—".to_string() } else { format!("{} ticks<small>mean of {} rounds</small>", fl(&s["mean"], 1), i(&s["rounds"])) }
+            if s["mean"].is_null() { "—".to_string() } else { format!("{} ticks<small>mean of {} battles</small>", fl(&s["mean"], 1), i(&s["rounds"])) }
         } else {
             s.as_i64().map_or("—".to_string(), |v| format!("{v} ticks"))
         }
@@ -871,6 +907,7 @@ fn block(a: &Value, b: &Value, sh: &Value, whole: bool, out: &mut String) {
                 let v: Vec<i64> = x["bytes"].as_array().into_iter().flatten().map(i).collect();
                 let l: Vec<i64> = x["lines"].as_array().into_iter().flatten().map(i).collect();
                 match (v.first(), v.last(), l.last()) {
+                    (Some(_), Some(e), Some(ll)) if v.len() == 1 => format!("{} bytes<small>{} lines</small>", num(*e), num(*ll)),
                     (Some(f), Some(e), Some(ll)) => format!("{} bytes<small>round 1: {} bytes · last: {} lines</small>", num(*e), num(*f), num(*ll)),
                     _ => "—".into(),
                 }
@@ -942,6 +979,10 @@ fn round_title(d: &Value, r: &Value) -> String {
         Some(w) => format!("{} won", side_label(d, w)),
         None => "a draw".to_string(),
     };
+    if r["battles"].is_array() {
+        let p = |s: &str| r["points"][s].as_str().unwrap_or("0").to_string();
+        return format!("Round {} · {who} · {} – {} on battle points", i(&r["round"]), p("A"), p("B"));
+    }
     format!("Round {} · {who} · {} · {}", i(&r["round"]), html_escape(r["how"].as_str().unwrap_or("")), crate::fmt::clock(i(&r["ticks"]) as u32))
 }
 
@@ -1002,15 +1043,24 @@ pub fn sheet_page(d: &Value, replay_link: Option<&str>) -> String {
     if d["rounds_played"].as_i64().unwrap_or(0) == 0 {
         body.push_str("<section class=\"card\"><h2>No rounds were played</h2><p class=\"t2\">There is nothing to measure.</p></section>\n");
     } else {
-        body.push_str(&format!("<section class=\"card\"><h2>The whole match</h2>\n<p class=\"t3 small\">{} rounds. Counts are added over the rounds; ratios are made from the added counts.</p>\n", i(&d["rounds_played"])));
+        let played = if i(&d["battles_played"]) > i(&d["rounds_played"]) { format!("{} rounds of {} battles", i(&d["rounds_played"]), i(&d["battles_played"])) } else { format!("{} rounds", i(&d["rounds_played"])) };
+        body.push_str(&format!("<section class=\"card\"><h2>The whole match</h2>\n<p class=\"t3 small\">{played}. Counts are added over the battles; ratios are made from the added counts.</p>\n"));
         body.push_str(&card_head(d));
         block(&d["match"]["A"], &d["match"]["B"], &d["match"]["shared"], true, &mut body);
         body.push_str("</section>\n");
         for r in d["rounds"].as_array().into_iter().flatten() {
             body.push_str(&format!("<details class=\"card round\"><summary>{}</summary>\n", round_title(d, r)));
             body.push_str(&format!("<p class=\"t3 small\">{} started west.</p>", side_label(d, r["west"].as_str().unwrap_or("A"))));
+            let several = r["battles"].is_array();
+            if several {
+                let each: Vec<String> = r["battles"].as_array().into_iter().flatten().map(|b| {
+                    let who = b["winner"].as_str().map_or("a draw".to_string(), |w| format!("{} won", side_label(d, w)));
+                    format!("Battle {}: {who} · {} · {}", i(&b["battle"]), html_escape(b["how"].as_str().unwrap_or("")), crate::fmt::clock(i(&b["ticks"]) as u32))
+                }).collect();
+                body.push_str(&format!("<p class=\"t2 small\">{}</p><p class=\"t3 small\">The numbers below are added over the round's battles.</p>", each.join("<br>")));
+            }
             body.push_str(&card_head(d));
-            block(&r["A"], &r["B"], &r["shared"], false, &mut body);
+            block(&r["A"], &r["B"], &r["shared"], several, &mut body);
             let b = &r["breaks_before"];
             if !b.is_null() && b.as_object().is_some_and(|o| !o.is_empty()) {
                 body.push_str("<h3>The break before this round</h3>\n");

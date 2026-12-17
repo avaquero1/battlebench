@@ -23,11 +23,12 @@ const USAGE: &str = "\
 battlebench (bb1): the engine core and the script sandbox
 
   battlebench battle --west BOT|FILE.js --east BOT|FILE.js [--seed N] [--map-seed N] [--round K] [--score W,E] [--rounds N]
-                     [--out DIR] [--sides [--secret-map]]
+                     [--battle B --battles N] [--out DIR] [--sides [--secret-map]]
       Plays one battle and writes its record to DIR (default out/battle-<seed>). --sides also writes each side's own
       view to DIR/west and DIR/east (--secret-map: with the map seed left out). The map comes from --map-seed (default:
       the battle's seed). --score is the match score before this round; --rounds N says it is a round of an N-round
-      match (the side summaries then give the score after it and the next round's side).
+      match (the side summaries then give the score after it and the next round's side). --battle B --battles N says
+      it is battle B of a round of N battles (the round's own summary then gives the score).
   battlebench match --a LANE:MODEL[:EFFORT]|house:BOT --b ... [--deal bb1|smoke|test|FILE] [--maps S1,..,S5 | --set FILE]
                     [--seed N] [--id ID] [--out DIR] [--wait]
       Plays a whole match (design 4): the build, five rounds and four breaks, and writes the match folder (RUNNER.md).
@@ -48,7 +49,8 @@ battlebench (bb1): the engine core and the script sandbox
       The Bradley-Terry ratings alone, from matches or from house-bot battles (series --jsonl).
   battlebench gauntlet SCRIPT.js|BOT... [--set FILE] [--threads 3] [--json]
       A script against the six house bots on every gauntlet map, both sides: its share of battles won (design 5.7).
-  battlebench replay DIR                 Plays a record again and checks every file is byte-identical.
+  battlebench replay DIR                 Plays a record again and checks every file is byte-identical (a round
+                                         folder of several battles: each battle).
   battlebench show DIR --tick T [--to T2] [--every N]
                                          The text picture of a record after tick T .
   battlebench map --seed N [--json]      A map from a seed, its checks and its picture .
@@ -283,6 +285,11 @@ fn run(args: Vec<String>) -> Result<(), String> {
             let t0 = std::time::Instant::now();
             let mut rec = Battle::new(&rules, &map, [w, e], seed, round, score).run();
             rec.meta.rounds = arg(rest, "--rounds").map(|s| num(&s)).transpose()?.unwrap_or(0) as u32;
+            rec.meta.battles = arg(rest, "--battles").map(|s| num(&s)).transpose()?.unwrap_or(0) as u32;
+            rec.meta.battle = arg(rest, "--battle").map(|s| num(&s)).transpose()?.unwrap_or(0) as u32;
+            if rec.meta.battles > 1 && !(1..=rec.meta.battles).contains(&rec.meta.battle) {
+                return Err(format!("--battle must be 1 to {} (--battles)", rec.meta.battles));
+            }
             let secs = t0.elapsed().as_secs_f64();
             record::write(&out, &rec, Pov::Neutral).map_err(|e| e.to_string())?;
             // the scripts that played go beside the neutral record, so `replay` can play it again
@@ -311,15 +318,24 @@ fn run(args: Vec<String>) -> Result<(), String> {
         }
         "replay" => {
             let dir = PathBuf::from(rest.first().ok_or("replay DIR")?);
-            let res = replay::replay(&dir)?;
-            let bad: Vec<&String> = res.iter().filter(|r| !r.1).map(|r| &r.0).collect();
-            let replay = std::fs::read(dir.join("replay.json")).unwrap_or_default();
-            if bad.is_empty() {
-                sayln!("identical: {} files (replay.json sha256 {})", res.len(), sha(&replay));
-                Ok(())
-            } else {
-                Err(format!("different: {}", bad.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")))
+            // a round of several battles (rounds/k/ with 1/, 2/, ...): each battle's record in turn
+            let round = std::fs::read_to_string(dir.join("summary.json")).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+            let dirs: Vec<(String, PathBuf)> = match round.filter(|r| r["format"] == "bb1-round/1") {
+                Some(r) => (1..=r["battles"].as_array().map_or(0, Vec::len)).map(|b| (format!("battle {b}: "), dir.join(b.to_string()))).collect(),
+                None => vec![(String::new(), dir.clone())],
+            };
+            let mut failed = vec![];
+            for (what, dir) in dirs {
+                let res = replay::replay(&dir).map_err(|e| format!("{what}{e}"))?;
+                let bad: Vec<&String> = res.iter().filter(|r| !r.1).map(|r| &r.0).collect();
+                let replay = std::fs::read(dir.join("replay.json")).unwrap_or_default();
+                if bad.is_empty() {
+                    sayln!("{what}identical: {} files (replay.json sha256 {})", res.len(), sha(&replay));
+                } else {
+                    failed.push(format!("{what}different: {}", bad.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")));
+                }
             }
+            if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
         }
         "show" => {
             let dir = PathBuf::from(rest.first().ok_or("show DIR --tick T")?);

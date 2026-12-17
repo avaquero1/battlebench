@@ -131,25 +131,43 @@
     return;
   }
 
+  // D.rounds has one entry a battle: round r.k, battle r.b of r.nb, the battle's winner and the round's (r.rw).
+  // A page made before rounds had battles has neither nb nor rw: each round is one battle and its winner is the round's.
+  const nbOf = (r) => r.nb || 1;
+  const rwOf = (r) => (r.nb ? r.rw : r.winner);
+  const lastOfRound = (r) => (r.b || 1) === nbOf(r);
+  const firstOf = (n) => D.rounds.findIndex((r) => r.k === n);
   function scoreBefore(i, withThis) {
     const sc = [0, 0];
-    D.rounds.forEach((r, j) => { if ((j < i || (withThis && j === i)) && r.winner != null) sc[r.winner]++; });
+    D.rounds.forEach((r, j) => { if ((j < i || (withThis && j === i)) && lastOfRound(r) && rwOf(r) != null) sc[rwOf(r)]++; });
     return sc;
   }
   const ended = () => watched.has(k);
+  const known = (i) => i < k || watched.has(i);
+  const roundNos = [...new Set(D.rounds.map((r) => r.k))];
+  // a round is known once its last battle is
+  const roundKnown = (n) => { const j = D.rounds.findLastIndex((r) => r.k === n); return j >= 0 && known(j); };
+  const roundOf = (n) => D.rounds[D.rounds.findLastIndex((r) => r.k === n)];
+  const pipCls = (w) => (w == null ? "d" : w ? "b" : "a");
 
   function renderRounds() {
-    $("rounds").innerHTML = D.rounds.map((r, i) => {
-      const dot = (i < k || watched.has(i)) ? (r.winner != null ? `<span class="dot ${r.winner ? "b" : "a"}"></span>` : `<span class="dot" style="background:var(--t3)"></span>`) : "";
-      return `<button class="pill${i === k ? " on" : ""}" data-r="${i}">Round ${r.k}${dot}</button>`;
-    }).join("");
+    const dotOf = (w) => (w != null ? `<span class="dot ${w ? "b" : "a"}"></span>` : `<span class="dot" style="background:var(--t3)"></span>`);
+    const here = D.rounds[k];
+    // the battles of the round on screen, when a round has several
+    const battles = nbOf(here) > 1 ? D.rounds.map((r, i) => [r, i]).filter(([r]) => r.k === here.k) : [];
+    $("rounds").innerHTML = roundNos.map((n) => {
+      const dot = roundKnown(n) ? dotOf(rwOf(roundOf(n))) : "";
+      return `<button class="pill${n === here.k ? " on" : ""}" data-r="${firstOf(n)}">Round ${n}${dot}</button>`;
+    }).join("") + (battles.length ? `<span class="bsep" aria-hidden="true"></span>` + battles.map(([r, i]) =>
+      `<button class="pill bat${i === k ? " on" : ""}" data-r="${i}">Battle ${r.b}${known(i) ? dotOf(r.winner) : ""}</button>`).join("") : "");
     $("pips").innerHTML = Array.from({ length: D.of }, (_, i) => {
-      const r = D.rounds[i];
-      if (!r) return `<span class="pip" aria-hidden="true">${i + 1}</span>`;
-      const known = i < k || watched.has(i);
-      const cls = i === k ? (known ? (r.winner == null ? "d" : r.winner ? "b" : "a") + " live" : "live") : known ? (r.winner == null ? "d" : r.winner ? "b" : "a") : "";
-      return `<button class="pip ${cls}" data-r="${i}" aria-label="Round ${r.k}">${r.k}</button>`;
-    }).join("");
+      const n = i + 1, j = firstOf(n);
+      if (j < 0) return `<span class="pip" aria-hidden="true">${n}</span>`;
+      const w = roundKnown(n) ? pipCls(rwOf(roundOf(n))) : "";
+      const cls = n === here.k ? `${w} live` : w;
+      return `<button class="pip ${cls}" data-r="${j}" aria-label="Round ${n}">${n}</button>`;
+    }).join("") + (battles.length ? `<span class="bsep" aria-hidden="true"></span>` + battles.map(([r, i]) =>
+      `<button class="pip bat ${known(i) ? pipCls(r.winner) : ""}${i === k ? " live" : ""}" data-r="${i}" aria-label="Battle ${r.b} of round ${r.k}">B${r.b}</button>`).join("") : "");
     const sc = scoreBefore(k, ended());
     const last = k === D.rounds.length - 1 && ended();
     let head;
@@ -160,7 +178,7 @@
     $("headline").textContent = head;
     $("bestof").textContent = D.of === 5 ? "Best of five" : `Best of ${D.of}`;
     $("startside").textContent = `${short(nameOf(0))} starts ${R.west === 0 ? "west" : "east"} this round`;
-    $("roundof").textContent = `Round ${R.r.k} of ${D.of}`;
+    $("roundof").textContent = `Round ${R.r.k} of ${D.of}${nbOf(R.r) > 1 ? ` · battle ${R.r.b} of ${nbOf(R.r)}` : ""}`;
   }
 
   // Side cards (desktop side panel, the phone's Stats tab) and the phone's two rows above the arena.
@@ -224,7 +242,7 @@
       if (ty === "hit") list.push([t, `${tag(e[5])} hit ${esc(short(nameOf(R.sideOf(e[2]))))}`, `−${e[3]} · ${e[4]} left`]);
       else if (ty === "zone") list.push([t, `${tag(e[2])} outside the zone`, `−${e[3]} · ${e[5]} left`]);
       else if (ty === "destroyed") list.push([t, `${tag(e[2])} destroyed`, ""]);
-      else if (ty === "end") list.push([t, e[2] >= 0 ? `${tag(e[2])} wins the round` : "A draw", `${esc(e[3] || "")}${e[2] >= 0 ? ` · by ${e[4]}` : ""}`]);
+      else if (ty === "end") list.push([t, e[2] >= 0 ? `${tag(e[2])} wins the ${nbOf(R.r) > 1 ? "battle" : "round"}` : "A draw", `${esc(e[3] || "")}${e[2] >= 0 ? ` · by ${e[4]}` : ""}`]);
       else if (ty === "error") list.push([t, `${tag(e[2])}’s script failed: ${esc(e[3])}`, ""]);
       else if (ty === "warning" && warnings++ < 10) list.push([t, `${tag(e[2])}’s script: ${esc(e[3])}`, ""]);
       else if (ty === "sight-gained" || ty === "sight-lost") {
@@ -640,7 +658,7 @@
     if (e.key === " ") { e.preventDefault(); setPlaying(!playing); }
     else if (e.key === "ArrowRight") seek(cur + TPS);
     else if (e.key === "ArrowLeft") seek(cur - TPS);
-    else if (/^[1-9]$/.test(e.key)) openRound(+e.key - 1);
+    else if (/^[1-9]$/.test(e.key) && firstOf(+e.key) >= 0) openRound(firstOf(+e.key));
   });
   phoneMQ.addEventListener("change", layout);
   let rz = 0;

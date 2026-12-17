@@ -51,7 +51,8 @@ fn the_diagnostics_of_stand_in_matches_sit_beside_the_rating() {
     // The library, one match at a time.
     let [(_, mixed), (still, none)] = diag::match_sides(&matches.join("mixed")).unwrap();
     assert!(none.is_none(), "a house side has no Grounded or Size");
-    assert_eq!((still.rounds, still.errors, still.soft_stops, still.restarts), (5, 0, 0, 0));
+    // running counts battles: five rounds of three
+    assert_eq!((still.rounds, still.errors, still.soft_stops, still.restarts), (15, 0, 0, 0));
     let m = mixed.unwrap();
     assert!(m.logged());
     let per: Vec<(&str, Option<bool>, Option<bool>)> = m.phases.iter().map(|p| (p.phase.as_str(), p.read_first, p.tested)).collect();
@@ -68,7 +69,8 @@ fn the_diagnostics_of_stand_in_matches_sit_beside_the_rating() {
     let [(f, _), _] = diag::match_sides(&matches.join("faulty")).unwrap();
     let res = json(&matches.join("faulty/result.json"));
     assert!(res["rounds"].as_array().unwrap().iter().all(|r| r["ticks"].as_u64().unwrap() > 360), "every round outlives the planned faults");
-    assert_eq!((f.rounds, f.errors, f.soft_stops, f.restarts, f.dead_rounds), (5, 10, 5, 5, 0));
+    // each battle of a round plays the same planned faults: five rounds of three battles
+    assert_eq!((f.rounds, f.errors, f.soft_stops, f.restarts, f.dead_rounds), (15, 30, 15, 15, 0));
     let (median, largest) = f.ops_median_max().unwrap();
     assert!(median < 1_000_000 && largest >= 150_000_000, "the hard stop's tick is the largest: {median} {largest}");
 

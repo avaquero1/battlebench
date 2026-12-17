@@ -78,7 +78,8 @@ button:focus-visible { outline: 2px solid var(--lilac); outline-offset: 2px; }
 #p-layers { display: none; }
 .score { padding: 16px 18px; }
 .score h2 { font: 600 20px/26px var(--ui); letter-spacing: -.4px; margin-top: 6px; }
-.score .row { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-top: 12px; }
+.score .row { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin-top: 12px; }
+.score .row .q { min-width: 9em; }
 .duo { display: none; }
 .pips { display: flex; gap: 8px; align-items: center; }
 .pip { width: 26px; height: 26px; border-radius: 50%; border: 1.5px solid var(--stroke); display: grid; place-items: center; font: 600 11px/1 var(--ui); color: var(--t3); }
@@ -86,6 +87,8 @@ button:focus-visible { outline: 2px solid var(--lilac); outline-offset: 2px; }
 .pip.b { background: var(--lilac); border-color: var(--lilac); color: var(--bg); }
 .pip.d { background: var(--fill-3); color: var(--t1); }
 .pip.live { border-color: var(--t1); color: var(--t1); }
+.pip.bat { border-radius: 8px; width: auto; min-width: 26px; padding: 0 4px; }
+.bsep { width: 1px; align-self: stretch; margin: 2px 2px; background: var(--hair); }
 .q { font: 400 13px/19px var(--ui); color: var(--t2); }
 .who { display: grid; grid-template-columns: auto 1fr auto; gap: 4px 12px; align-items: center; }
 .who h3 { font: 600 15px/20px var(--ui); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -128,6 +131,8 @@ button:focus-visible { outline: 2px solid var(--lilac); outline-offset: 2px; }
   .score #bestof { display: none; }
   .score .row { order: 1; margin-top: 0; }
   .score .q { display: none; }
+  /* a round of several battles: the battle pips take the row, the headline goes under it */
+  .score:has(.pip.bat) h2 { grid-column: 1 / -1; text-align: left; margin-top: 10px; }
   .tabs { display: flex; gap: 6px; }
   .tabs .pill { flex: 1; min-height: 44px; padding: 0 6px; font-size: 14px; border-radius: 22px; }
   #p-stats .armour { margin-top: 14px; }

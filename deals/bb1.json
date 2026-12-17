@@ -3,6 +3,7 @@
  "name": "bb1",
  "note": "Design 4.1, 4.5, 4.7: the limits of a side in a match. They are safety nets: a phase that reaches one is flagged (design 5.6), not failed. A limit is a threshold checked while a turn runs, not a ceiling: past it no new request is let through and the turn is stopped, but a request already running is still charged and the lane gets grace_s to stop, so a phase can end a little over (each phase row says how far in `over`).",
  "rounds": 5,
+ "battles": 3,
  "build": { "time_s": 3600, "usd": 15 },
  "break": { "time_s": 900, "usd": 4 },
  "retry": { "time_s": 300 },

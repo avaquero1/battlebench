@@ -102,9 +102,11 @@ fn the_page_holds_the_record_exactly() {
     assert_eq!(page_data(&page), d);
     let result: Value = serde_json::from_str(&std::fs::read_to_string(a.join("result.json")).unwrap()).unwrap();
     let rounds = d["rounds"].as_array().unwrap();
-    assert_eq!(rounds.len(), 5);
-    for (k, r) in rounds.iter().enumerate() {
-        let dir = a.join("rounds").join((k + 1).to_string());
+    assert_eq!(rounds.len(), 15, "an entry a battle: five rounds of three");
+    for (i, r) in rounds.iter().enumerate() {
+        let (k, b) = (i / 3, i % 3);
+        assert_eq!((r["k"].as_u64(), r["b"].as_u64(), r["nb"].as_u64()), (Some(k as u64 + 1), Some(b as u64 + 1), Some(3)));
+        let dir = a.join("rounds").join((k + 1).to_string()).join((b + 1).to_string());
         let csv = std::fs::read_to_string(dir.join("ticks.csv")).unwrap();
         // ticks.csv: tick,tank,x,y,hull,speed,turret,armour,reload,sees (west, then east, each tick).
         for (t, tank) in ["west", "east"].iter().enumerate() {
@@ -134,8 +136,10 @@ fn the_page_holds_the_record_exactly() {
         // Every shell, and the winner by side (A or B, not west or east).
         let shells = std::fs::read_to_string(dir.join("shells.csv")).unwrap().lines().count() - 1;
         assert_eq!(r["shells"].as_array().unwrap().len(), shells);
-        let w = result["rounds"][k]["winner"].as_str();
+        let w = result["rounds"][k]["battles"][b]["winner"].as_str();
         assert_eq!(r["winner"].as_u64(), w.map(|w| if w == "A" { 0 } else { 1 }));
+        let rw = result["rounds"][k]["winner"].as_str();
+        assert_eq!(r["rw"].as_u64(), rw.map(|w| if w == "A" { 0 } else { 1 }), "the round's winner");
         // The marks the stand-in's script drew are all there.
         let marks = std::fs::read_to_string(dir.join("marks.csv")).unwrap().lines().count() - 1;
         let packed: usize = (0..2).map(|t| unpack(r["marks"][t]["t"].as_str().unwrap()).len()).sum();
@@ -144,10 +148,10 @@ fn the_page_holds_the_record_exactly() {
     // What changed before each round: the build's size, then the lines changed and the side's own note.
     let c1 = &rounds[0]["changes"][0];
     assert!(c1["lines"].as_u64().unwrap() > 10, "{c1}");
-    let c2 = &rounds[1]["changes"][0];
+    let c2 = &rounds[3]["changes"][0];
     assert!(c2["plus"].is_u64() && c2["minus"].is_u64(), "{c2}");
     assert!(c2["note"].as_str().unwrap().contains("Round 1"), "{c2}");
-    assert!(rounds[1]["changes"][1].is_null(), "a house bot never changes");
+    assert!(rounds[3]["changes"][1].is_null(), "a house bot never changes");
     assert_eq!(d["sides"][1]["name"], common::top_bot());
     assert_eq!(d["sides"][0]["how"], "stand-in lane (no model)");
 }
@@ -175,7 +179,8 @@ fn in_progress(name: &str, played: u32) -> PathBuf {
         std::fs::remove_file(dir.join(f)).unwrap();
     }
     let log = std::fs::read_to_string(dir.join("runner.log")).unwrap();
-    let cut = log.lines().position(|l| l.contains(&format!(" round {}:", played + 1))).unwrap();
+    let next = played + 1;
+    let cut = log.lines().position(|l| l.contains(&format!(" round {next} battle 1:")) || l.contains(&format!(" round {next}:"))).unwrap();
     std::fs::write(dir.join("runner.log"), log.lines().take(cut).collect::<Vec<_>>().join("\n") + "\n").unwrap();
     for k in played + 1..=5 {
         let _ = std::fs::remove_dir_all(dir.join("rounds").join(k.to_string()));
@@ -194,7 +199,7 @@ fn in_progress(name: &str, played: u32) -> PathBuf {
 /// The page of a finished match, as it was before pages of matches in progress existed, for the stand-in against the
 /// house bot `still` (seed 7, a fixed start and end time and one clock for each side). A change to the page itself
 /// (viewer/*) changes this on purpose; then take the new hash from the failure message.
-const FINISHED_PAGE_SHA256: &str = "7e251b867eb92790e450e0974eb7a6b1369f7c29337d47730e21666d463c2bcf";
+const FINISHED_PAGE_SHA256: &str = "8453b13eaa72f4828bcfe5497a790058530f6916548ee76ac0f5037edc2ebcc5";
 
 #[test]
 fn the_page_of_a_finished_match_is_as_it_was() {
@@ -251,11 +256,11 @@ fn a_match_in_progress_has_a_page_with_the_rounds_played_and_no_final_score() {
     assert!(page.contains("latest record ${L.last}"));
     // Each round played is what the finished match's page shows for it, and the score is what those rounds make.
     let (_, done) = battlebench::viewer::match_page(a).unwrap();
-    assert_eq!(d["rounds"].as_array().unwrap().len(), 2);
-    for k in 0..2 {
-        assert_eq!(d["rounds"][k], done["rounds"][k], "round {}", k + 1);
+    assert_eq!(d["rounds"].as_array().unwrap().len(), 6, "two rounds of three battles");
+    for i in 0..6 {
+        assert_eq!(d["rounds"][i], done["rounds"][i], "entry {i}");
     }
-    let won = |who: u64| done["rounds"].as_array().unwrap()[..2].iter().filter(|r| r["winner"].as_u64() == Some(who)).count() as i64;
+    let won = |who: u64| done["rounds"].as_array().unwrap()[..6].iter().filter(|r| r["b"] == 3 && r["rw"].as_u64() == Some(who)).count() as i64;
     assert_eq!(d["score"], serde_json::json!([won(0), won(1)]));
     assert_eq!(d["sides"][0]["name"], done["sides"][0]["name"]);
     assert_eq!(d["sides"][1]["label"], "house");

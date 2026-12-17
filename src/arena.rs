@@ -385,8 +385,12 @@ impl Arena {
 
     fn ghost(&self, req: &Req) -> Result<Answer, String> {
         let src = self.script(req)?;
-        let k = req.num("--round")?.ok_or("--round K is needed: the ghost replays the enemy of round K (rounds/K)")?;
-        let rp = req.json("file:round/replay.json").map_err(|_| format!("no record of round {k} was sent (arena reads rounds/{k}/; --rounds DIR to change)"))?;
+        let k = req.num("--round")?.ok_or("--round K is needed: the ghost replays the enemy of round K (rounds/K/B, battle B from --battle B, default 1)")?;
+        let rec = match req.num("--battle")? {
+            Some(b) => format!("rounds/{k}/{b}/"),
+            None => format!("rounds/{k}/1/ (or rounds/{k}/)"),
+        };
+        let rp = req.json("file:round/replay.json").map_err(|_| format!("no record of round {k} was sent (arena reads {rec}; --rounds DIR to change)"))?;
         let ghost = crate::ghost::Ghost::from_replay(&rp)?;
         let (map, rules) = crate::load::map(&rp["map"])?;
         let slot = match rp["summary"]["side"].as_str() {
@@ -561,7 +565,7 @@ impl Arena {
             return Ok(Answer::text(out));
         }
         if let Some(k) = req.num("--round")? {
-            let raw = req.file("file:round/map.json").map_err(|_| format!("no map of round {k} was sent (arena reads rounds/{k}/map.json)"))?;
+            let raw = req.file("file:round/map.json").map_err(|_| format!("no map of round {k} was sent (arena reads rounds/{k}/1/map.json, or rounds/{k}/map.json)"))?;
             if json {
                 return Ok(Answer::text(String::from_utf8_lossy(raw).to_string()));
             }

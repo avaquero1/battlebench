@@ -3,6 +3,7 @@
  "name": "smoke",
  "note": "The pilot's smoke match (design 8.2): one real model against house:still, to show the whole path works before the bigger matches. Three rounds (two breaks, so the session is resumed twice) and small limits: at most $0.80 a side at list price. Haiku 5.5 is expected to use a few cents. The same rules as bb1 otherwise; TASK.md and the messages say these numbers.",
  "rounds": 3,
+ "battles": 3,
  "build": { "time_s": 1200, "usd": 0.5 },
  "break": { "time_s": 300, "usd": 0.15 },
  "retry": { "time_s": 300 },

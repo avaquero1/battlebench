@@ -130,6 +130,9 @@ pub fn summary_json(rec: &Record, pov: Pov) -> String {
     if rec.meta.rounds > 0 {
         write!(s, ",\"rounds\":{}", rec.meta.rounds).unwrap();
     }
+    if rec.meta.battles > 1 {
+        write!(s, ",\"battle\":{},\"battles\":{}", rec.meta.battle, rec.meta.battles).unwrap();
+    }
     write!(s, ",\"score\":{{\"{}\":{},\"{}\":{}}}", pov.label(order[0]), rec.meta.score[order[0]], pov.label(order[1]), rec.meta.score[order[1]]).unwrap();
     let winner = r.winner.map(|w| json_str(pov.label(w))).unwrap_or_else(|| "null".into());
     write!(
@@ -163,7 +166,8 @@ pub fn summary_md(rec: &Record, pov: Pov) -> String {
     let order = pov.order();
     let (a, b) = (order[0], order[1]);
     let when = format!("tick {} ({})", r.ticks - 1, clock(r.ticks - 1));
-    let k = rec.meta.round;
+    // battle b of a round of several: "Round 2, battle 1"
+    let k = if rec.meta.battles > 1 { format!("{}, battle {}", rec.meta.round, rec.meta.battle) } else { rec.meta.round.to_string() };
     // the prose: "west (hunter)" in the neutral record; "you" and "the enemy" in a side's own (the CSVs say me, enemy)
     let who = |slot: usize| match pov {
         Pov::Neutral => SIDES[slot].to_string(),
@@ -190,11 +194,14 @@ pub fn summary_md(rec: &Record, pov: Pov) -> String {
         Pov::Neutral => format!("Scripts: {}; {}.", script(a, &sa), script(b, &sb)),
         Pov::Side(s) => {
             let mut l = format!("Your script: {} errors, ops median {} max {}.", sa.errors, sa.ops_median, sa.ops_max);
-            if rec.meta.rounds > 0 {
+            if rec.meta.rounds > 0 && rec.meta.battles > 1 {
+                // a round of several battles: its own summary.md, one folder up, has the round's result and the score
+                l += &format!(" Battle {} of {} of this round; the round's result is in ../summary.md.", rec.meta.battle, rec.meta.battles);
+            } else if rec.meta.rounds > 0 {
                 // design 4.4: the match score (after this round) and the next round's side (sides swap every round)
                 let won = |x: usize| rec.meta.score[x] + u32::from(r.winner == Some(x));
                 l += &format!(" Match: you {}, the enemy {}.", won(s), won(1 - s));
-                l += &if k < rec.meta.rounds { format!(" Round {}: you start {}.", k + 1, SIDES[1 - s]) } else { " That was the last round.".to_string() };
+                l += &if rec.meta.round < rec.meta.rounds { format!(" Round {}: you start {}.", rec.meta.round + 1, SIDES[1 - s]) } else { " That was the last round.".to_string() };
             }
             l
         }

@@ -2,7 +2,10 @@
 //! and writes its folder. A side is a model through a lane (`lanes/<name>/`) or a house bot (`house:still`).
 //!
 //! The phases: the build, then five rounds with a break after each of the first four (design decision 1: all five
-//! rounds are played). Both sides work at the same time; a round starts when both have ended their turn or hit a limit.
+//! rounds are played). A round is the deal's `battles` battles (bb1: three) on the same map with the same scripts and
+//! other battle seeds; the side with more battle points wins it (a win 1, a draw ½), and all of them are always played
+//! (2026-12-17: "15 matches clustered as 3 matches per round and best of 3 wins the round on record").
+//! Both sides work at the same time; a round starts when both have ended their turn or hit a limit.
 //! In each turn the runner keeps the side's budget file, prices its ledger, and cuts it at the phase's time or money,
 //! after a stall, or when our side failed (void: resumed at most `void_resumes` times).
 //! A cut copies `tank.js` first, then sends SIGINT to the lane (which ends the model's turn) and kills the lane's
@@ -11,7 +14,8 @@
 //! The match folder (private: it holds both scripts, the maps and their seeds):
 //!   match.json     what was asked and what it ran on (maps and seeds, deal, sides, lanes, versions)
 //!   runner.log     one line per event
-//!   rounds/k/      the neutral record of round k, with both scripts in scripts/west.js and scripts/east.js
+//!   rounds/k/      round k: summary.json and summary.md (the battles and who won the round), and b/ for each battle b
+//!                  (1, 2, 3): its neutral record, with both scripts in scripts/west.js and scripts/east.js
 //!   sides/A|B/     work/ (the model's /work), home/, arena/ (socket), budget/, phases/<phase>/ (prompt, ledger, lane
 //!                  output, phase.json), handed-in scripts, lane/ (the lane's own state), logs/
 //!   result.json    labels (design 5.5), the score, every phase's time, money and limits hit (5.6)
@@ -79,6 +83,8 @@ pub struct Deal {
     pub name: String,
     pub test: bool,
     pub rounds: u32,
+    /// Battles in a round (default 1 for a deal file that doesn't say).
+    pub battles: u32,
     pub build: (f64, f64),
     pub brk: (f64, f64),
     pub retry_s: f64,
@@ -103,6 +109,10 @@ impl Deal {
             name: v["name"].as_str().unwrap_or("?").into(),
             test: v["test"].as_bool().unwrap_or(false),
             rounds: f("/rounds")? as u32,
+            battles: match v.get("battles") {
+                None => 1,
+                Some(b) => b.as_u64().filter(|&b| (1..=9).contains(&b)).ok_or(format!("{}: battles must be 1 to 9", p.display()))? as u32,
+            },
             build: (f("/build/time_s")?, f("/build/usd")?),
             brk: (f("/break/time_s")?, f("/break/usd")?),
             retry_s: f("/retry/time_s")?,
@@ -183,11 +193,27 @@ pub fn pack_id(pack: &Path) -> String {
 /// Fills `{name}` in a prompt template.
 /// The deal's numbers as TASK.md and the fixed messages say them (design 4.9: the model is told the limits it gets):
 /// `{rounds}` (a word up to nine), `{build_minutes}`, `{build_usd}`, `{break_minutes}`, `{break_usd}`, `{retry_minutes}`.
+/// TASK.md's sentence on what a round is: one battle, or several on the same map won on points.
+fn round_rule(battles: u32) -> String {
+    if battles == 1 {
+        return "A round is one battle.".into();
+    }
+    let n = WORD_NUMBERS.get(battles as usize).copied().unwrap_or("several");
+    format!(
+        "A round is {n} battles on its map between the same two scripts; only the seeds of the tanks' `Math.random` change \
+         from battle to battle. A battle won scores 1 point and a draw ½, and the side with more points wins the round. \
+         All {n} battles are played."
+    )
+}
+
+const WORD_NUMBERS: [&str; 10] = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"];
+
 pub fn deal_words(deal: &Deal) -> Vec<(&'static str, String)> {
-    const WORDS: [&str; 10] = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"];
+    const WORDS: [&str; 10] = WORD_NUMBERS;
     let min = |s: f64| if s % 60.0 == 0.0 { format!("{}", s / 60.0) } else { format!("{:.1}", s / 60.0) };
     vec![
         ("rounds", WORDS.get(deal.rounds as usize).map(|w| w.to_string()).unwrap_or(deal.rounds.to_string())),
+        ("round_rule", round_rule(deal.battles)),
         ("build_minutes", min(deal.build.0)),
         ("build_usd", usd_words(deal.build.1)),
         ("break_minutes", min(deal.brk.0)),
@@ -229,6 +255,46 @@ pub fn result_sentence(summary: &Value, slot: usize) -> String {
         (Some(w), _) if w == me => format!("you won on armour at the time limit ({at}): you {am}, the enemy {ae}."),
         (Some(_), _) => format!("you lost on armour at the time limit ({at}): you {am}, the enemy {ae}."),
     }
+}
+
+/// Points of a round's battles for (west, east), in halves: a win 2, a draw 1 each.
+pub fn round_points(winners: &[Option<&str>]) -> [u32; 2] {
+    let mut p = [0u32; 2];
+    for w in winners {
+        match w {
+            Some("west") => p[0] += 2,
+            Some("east") => p[1] += 2,
+            _ => {
+                p[0] += 1;
+                p[1] += 1;
+            }
+        }
+    }
+    p
+}
+
+/// Half points as words: 3 -> "1.5".
+pub fn halves(h: u32) -> String {
+    if h % 2 == 0 { format!("{}", h / 2) } else { format!("{}.5", h / 2) }
+}
+
+/// The break message's sentence about a round of several battles, from the round's neutral summary.json (the one
+/// `play_round` writes), for `slot`'s side: the round's result on points, then each battle's sentence.
+pub fn round_sentence(round: &Value, slot: usize) -> String {
+    let battles = round["battles"].as_array().cloned().unwrap_or_default();
+    if battles.len() == 1 {
+        return result_sentence(&battles[0], slot);
+    }
+    let (me, en) = (crate::engine::SIDES[slot], crate::engine::SIDES[1 - slot]);
+    let pts = |s: &str| round["result"]["points_halves"][s].as_u64().unwrap_or(0) as u32;
+    let (pm, pe) = (halves(pts(me)), halves(pts(en)));
+    let head = match round["result"]["winner"].as_str() {
+        Some(w) if w == me => format!("you won it on points, {pm} to {pe}."),
+        Some(_) => format!("you lost it on points, {pm} to {pe}."),
+        None => format!("a draw on points, {pm} to {pe}."),
+    };
+    let each: Vec<String> = battles.iter().enumerate().map(|(b, s)| format!("Battle {}: {}", b + 1, result_sentence(s, slot))).collect();
+    format!("{head} {}", each.join(" "))
 }
 
 /// The lane of a side: `lanes/<name>/lane.json`.
@@ -1253,50 +1319,74 @@ impl Runner {
         let phase = turns.iter().filter(|t| !t.done).map(|t| (t.limit_s - self.running_s(t)).max(0.0)).fold(0.0, f64::max) + self.deal.retry_s;
         let breaks = self.deal.rounds.saturating_sub(1).saturating_sub(self.phase_no) as f64;
         let rounds = self.deal.rounds.saturating_sub(self.phase_no) as f64;
-        phase + breaks * (self.deal.brk.0 + self.deal.retry_s) + rounds * 60.0
+        phase + breaks * (self.deal.brk.0 + self.deal.retry_s) + rounds * self.deal.battles as f64 * 60.0
     }
 
     // ---- rounds ------------------------------------------------------------------------------------------------
 
-    /// Plays round k on its map: a child process at nice 19 writes the neutral record and both sides' views, with the
-    /// map seed left out of the views (design 3.3). Returns the neutral summary.json.
-    fn play_round(&mut self, k: u32, map_seed: u64, battle_seed: u64, score: [u32; 2]) -> Result<(Value, [usize; 2]), String> {
+    /// Plays round k on its map: each of the deal's battles by a child process at nice 19, which writes the neutral
+    /// record to `rounds/k/b/` and both sides' views, with the map seed left out of the views (design 3.3). Every
+    /// battle has the same map, sides and scripts; only the battle seed differs. Then the round's own summary.json
+    /// and summary.md (`rounds/k/`), and each model side's copy: `work/rounds/k/b/` (its view of battle b) and
+    /// `work/rounds/k/summary.md` and `summary.json` (the round from its side). Returns the round's neutral summary.
+    fn play_round(&mut self, k: u32, map_seed: u64, seed: u64, score: [u32; 2]) -> Result<(Value, [usize; 2]), String> {
         // side A is west in rounds 1, 3, 5 (design 3.4)
         let west = if k % 2 == 1 { 0 } else { 1 };
         let order = [west, 1 - west];
         let spec = |i: usize| self.sides[i].script.clone().ok_or(format!("side {} has no script", SIDE_NAMES[i]));
         let (w, e) = (spec(order[0])?, spec(order[1])?);
         let dir = self.out.join("rounds").join(k.to_string());
-        let mut c = Command::new("nice");
-        c.args(["-n", "19"]).arg(&self.exe).args(["battle", "--west", &w, "--east", &e]);
-        c.args(["--seed", &battle_seed.to_string(), "--map-seed", &map_seed.to_string(), "--round", &k.to_string()]);
-        c.args(["--score", &format!("{},{}", score[order[0]], score[order[1]]), "--rounds", &self.deal.rounds.to_string()]);
-        c.args(["--sides", "--secret-map", "--out"]).arg(&dir);
-        self.clean_env(&mut c, &[]);
-        let o = c.output().map_err(|e| e.to_string())?;
-        if !o.status.success() {
-            return Err(format!("round {k} didn't play: {}", String::from_utf8_lossy(&o.stderr)));
+        let n = self.deal.battles;
+        let mut battles = vec![];
+        for b in 1..=n {
+            let bdir = dir.join(b.to_string());
+            let bseed = battle_seed(seed, k, b);
+            let mut c = Command::new("nice");
+            c.args(["-n", "19"]).arg(&self.exe).args(["battle", "--west", &w, "--east", &e]);
+            c.args(["--seed", &bseed.to_string(), "--map-seed", &map_seed.to_string(), "--round", &k.to_string()]);
+            c.args(["--score", &format!("{},{}", score[order[0]], score[order[1]]), "--rounds", &self.deal.rounds.to_string()]);
+            if n > 1 {
+                c.args(["--battle", &b.to_string(), "--battles", &n.to_string()]);
+            }
+            c.args(["--sides", "--secret-map", "--out"]).arg(&bdir);
+            self.clean_env(&mut c, &[]);
+            let o = c.output().map_err(|e| e.to_string())?;
+            if !o.status.success() {
+                return Err(format!("round {k} battle {b} didn't play: {}", String::from_utf8_lossy(&o.stderr)));
+            }
+            let s: Value = serde_json::from_str(&std::fs::read_to_string(bdir.join("summary.json")).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+            let bw = s["result"]["winner"].as_str().map(|x| SIDE_NAMES[if x == "west" { order[0] } else { order[1] }]);
+            self.log(&format!("round {k} battle {b}: {} ({}, {} ticks)", bw.map(|x| format!("side {x} won")).unwrap_or("a draw".into()), s["result"]["how"].as_str().unwrap_or(""), s["result"]["ticks"]));
+            battles.push(s);
         }
-        let summary: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("summary.json")).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        let round = round_summary(k, self.deal.rounds, [score[order[0]], score[order[1]]], &battles);
+        std::fs::write(dir.join("summary.json"), serde_json::to_string_pretty(&round).unwrap() + "\n").map_err(|e| e.to_string())?;
+        std::fs::write(dir.join("summary.md"), round_md(&round, None)).map_err(|e| e.to_string())?;
         // each model side's own view into its workspace, and its own script as scripts/round-k.js (design 4.4)
         for (slot, &i) in order.iter().enumerate() {
             if self.sides[i].lane.is_none() {
                 continue;
             }
             let (side, who) = (&self.sides[i].dir, SIDE_NAMES[i]);
-            hostfile::copy_tree_into(&dir.join(crate::engine::SIDES[slot]), side, format!("work/rounds/{k}")).map_err(|e| format!("round {k}: side {who}'s records: {e}"))?;
+            hostfile::make_dirs(side, format!("work/rounds/{k}")).map_err(|e| format!("round {k}: side {who}'s records: {e}"))?;
+            for b in 1..=n {
+                hostfile::copy_tree_into(&dir.join(b.to_string()).join(crate::engine::SIDES[slot]), side, format!("work/rounds/{k}/{b}")).map_err(|e| format!("round {k}: side {who}'s records: {e}"))?;
+            }
+            let mine = round_view(&round, slot);
+            hostfile::write_host_file(side, &format!("work/rounds/{k}/summary.json"), serde_json::to_string_pretty(&mine).unwrap() + "\n").map_err(|e| format!("round {k}: side {who}'s records: {e}"))?;
+            hostfile::write_host_file(side, &format!("work/rounds/{k}/summary.md"), round_md(&round, Some(slot))).map_err(|e| format!("round {k}: side {who}'s records: {e}"))?;
             hostfile::copy_into(Path::new(self.sides[i].script.as_ref().unwrap()), side, format!("work/scripts/round-{k}.js")).map_err(|e| format!("round {k}: side {who}'s script: {e}"))?;
         }
         for &i in &order {
             let s = self.sides[i].script.clone().unwrap();
             let sha = match &self.sides[i].spec {
-                SideSpec::House(_) => std::fs::read(dir.join("scripts").join(format!("{}.js", crate::engine::SIDES[order.iter().position(|&x| x == i).unwrap()]))).map(|b| sha_hex(&b)).unwrap_or_default(),
+                SideSpec::House(_) => std::fs::read(dir.join("1").join("scripts").join(format!("{}.js", crate::engine::SIDES[order.iter().position(|&x| x == i).unwrap()]))).map(|b| sha_hex(&b)).unwrap_or_default(),
                 _ => std::fs::read(&s).map(|b| sha_hex(&b)).unwrap_or_default(),
             };
             let from = if self.sides[i].lane.is_some() { self.rel(Path::new(&s)) } else { format!("house:{s}") };
             self.sides[i].scripts.push(json!({"round": k, "script": from, "sha256": sha}));
         }
-        Ok((summary, order))
+        Ok((round, order))
     }
 
     // ---- the match ---------------------------------------------------------------------------------------------
@@ -1415,18 +1505,39 @@ impl Runner {
         let break_t = std::fs::read_to_string(self.root.join("prompts/break.txt")).map_err(|e| e.to_string())?;
         let kept_t = std::fs::read_to_string(self.root.join("prompts/kept-previous.txt")).map_err(|e| e.to_string())?;
         for k in 1..=self.deal.rounds {
-            let bseed = crate::rng::derive(seed, &format!("round-{k}"));
-            let (summary, order) = self.play_round(k, maps[k as usize - 1], bseed, score)?;
+            let (summary, order) = self.play_round(k, maps[k as usize - 1], seed, score)?;
             let winner = summary["result"]["winner"].as_str().map(|w| if w == "west" { order[0] } else { order[1] });
             if let Some(w) = winner {
                 score[w] += 1;
             }
-            self.log(&format!("round {k}: {} (west {}, map {})", winner.map(|w| format!("side {} won", SIDE_NAMES[w])).unwrap_or("a draw".into()), SIDE_NAMES[order[0]], k));
+            let ab = |v: &Value| json!({SIDE_NAMES[order[0]]: v["west"], SIDE_NAMES[order[1]]: v["east"]});
+            let r = &summary["result"];
+            self.log(&format!(
+                "round {k}: {} (west {}, map {}, points A {} B {})",
+                winner.map(|w| format!("side {} won", SIDE_NAMES[w])).unwrap_or("a draw".into()),
+                SIDE_NAMES[order[0]],
+                k,
+                ab(&r["points"])["A"].as_str().unwrap_or(""),
+                ab(&r["points"])["B"].as_str().unwrap_or("")
+            ));
+            let battles: Vec<Value> = summary["battles"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|b| {
+                    let x = &b["result"];
+                    json!({
+                        "battle": b["battle"],
+                        "winner": x["winner"].as_str().map(|w| SIDE_NAMES[if w == "west" { order[0] } else { order[1] }]),
+                        "how": x["how"], "ticks": x["ticks"], "armour": ab(&x["armour"]), "margin": x["margin"],
+                    })
+                })
+                .collect();
             rounds.push(json!({
                 "round": k, "west": SIDE_NAMES[order[0]], "east": SIDE_NAMES[order[1]],
-                "winner": winner.map(|w| SIDE_NAMES[w]), "how": summary["result"]["how"], "ticks": summary["result"]["ticks"],
-                "armour": {SIDE_NAMES[order[0]]: summary["result"]["armour"]["west"], SIDE_NAMES[order[1]]: summary["result"]["armour"]["east"]},
-                "margin": summary["result"]["margin"],
+                "winner": winner.map(|w| SIDE_NAMES[w]), "points": ab(&r["points"]),
+                "ticks": battles.iter().map(|b| b["ticks"].as_u64().unwrap_or(0)).sum::<u64>(),
+                "battles": battles,
             }));
             if k == self.deal.rounds {
                 break;
@@ -1447,7 +1558,7 @@ impl Runner {
                     &break_t,
                     &[
                         ("round", k.to_string()),
-                        ("result", result_sentence(&summary, slot)),
+                        ("result", round_sentence(&summary, slot)),
                         ("me", score[i].to_string()),
                         ("enemy", score[1 - i].to_string()),
                         ("next", (k + 1).to_string()),
@@ -1602,6 +1713,95 @@ impl Runner {
     }
 }
 
+/// The seed of battle b of round k. Battle 1 keeps the seed a round had when a round was one battle.
+pub fn battle_seed(seed: u64, k: u32, b: u32) -> u64 {
+    if b == 1 {
+        crate::rng::derive(seed, &format!("round-{k}"))
+    } else {
+        crate::rng::derive(seed, &format!("round-{k}-battle-{b}"))
+    }
+}
+
+/// A round's neutral summary.json (`rounds/k/summary.json`, format bb1-round/1) from its battles' neutral summaries:
+/// each battle's result, the points in halves (a win 2, a draw 1 each) and the round's winner, `west`, `east` or null.
+/// `score` is the match score before the round, [west, east].
+pub fn round_summary(k: u32, rounds: u32, score: [u32; 2], battles: &[Value]) -> Value {
+    let winners: Vec<Option<&str>> = battles.iter().map(|s| s["result"]["winner"].as_str()).collect();
+    let p = round_points(&winners);
+    let winner = if p[0] > p[1] { json!("west") } else if p[1] > p[0] { json!("east") } else { Value::Null };
+    let each: Vec<Value> = battles
+        .iter()
+        .enumerate()
+        .map(|(b, s)| json!({"battle": b + 1, "seed": s["seed"], "result": s["result"]}))
+        .collect();
+    json!({
+        "format": "bb1-round/1",
+        "round": k, "rounds": rounds, "score": {"west": score[0], "east": score[1]},
+        "result": {"winner": winner, "points_halves": {"west": p[0], "east": p[1]}, "points": {"west": halves(p[0]), "east": halves(p[1])}},
+        "battles": each,
+        "canary": crate::record::CANARY,
+    })
+}
+
+/// The round's summary.json as one side gets it: `me` and `enemy` for west and east, and no battle seeds.
+pub fn round_view(round: &Value, slot: usize) -> Value {
+    let (me, en) = (crate::engine::SIDES[slot], crate::engine::SIDES[1 - slot]);
+    let who = |w: &Value| match w.as_str() {
+        Some(x) if x == me => json!("me"),
+        Some(_) => json!("enemy"),
+        None => Value::Null,
+    };
+    let pair = |v: &Value| json!({"me": v[me], "enemy": v[en]});
+    let battles: Vec<Value> = round["battles"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|b| {
+            let r = &b["result"];
+            json!({"battle": b["battle"], "result": {"winner": who(&r["winner"]), "how": r["how"], "ticks": r["ticks"], "armour": pair(&r["armour"]), "margin": r["margin"]}})
+        })
+        .collect();
+    let r = &round["result"];
+    json!({
+        "format": "bb1-round/1", "pov": "me", "side": me, "round": round["round"], "rounds": round["rounds"], "score": pair(&round["score"]),
+        "result": {"winner": who(&r["winner"]), "points": pair(&r["points"])},
+        "battles": battles,
+        "canary": crate::record::CANARY,
+    })
+}
+
+/// A round's summary.md: neutral (west and east), or for one side (`slot`: you and the enemy).
+pub fn round_md(round: &Value, slot: Option<usize>) -> String {
+    let n = round["battles"].as_array().map_or(0, Vec::len);
+    let k = round["round"].as_u64().unwrap_or(0);
+    let mut s = format!("# Round {k}: {n} battle{} on one map\n\n", if n == 1 { "" } else { "s" });
+    match slot {
+        Some(slot) => {
+            s += &format!("Round {k}: {}\n", round_sentence(round, slot).replace(" Battle ", "\nBattle "));
+            // design 4.4: the match score after this round and the next round's side (sides swap every round)
+            let (me, en) = (crate::engine::SIDES[slot], crate::engine::SIDES[1 - slot]);
+            let won = |x: &str| round["score"][x].as_u64().unwrap_or(0) + u64::from(round["result"]["winner"].as_str() == Some(x));
+            let rounds = round["rounds"].as_u64().unwrap_or(0);
+            s += &format!("Match: you {}, the enemy {}.", won(me), won(en));
+            s += &if k < rounds { format!(" Round {}: you start {en}.\n", k + 1) } else { " That was the last round.\n".to_string() };
+        }
+        None => {
+            let r = &round["result"];
+            let pts = format!("west {}, east {}", r["points"]["west"].as_str().unwrap_or("0"), r["points"]["east"].as_str().unwrap_or("0"));
+            s += &match r["winner"].as_str() {
+                Some(w) => format!("{w} won the round on points ({pts}).\n"),
+                None => format!("A draw on points ({pts}).\n"),
+            };
+            for b in round["battles"].as_array().into_iter().flatten() {
+                let x = &b["result"];
+                s += &format!("Battle {}: {} ({}, {} ticks).\n", b["battle"], x["winner"].as_str().map(|w| format!("{w} won")).unwrap_or("a draw".into()), x["how"].as_str().unwrap_or(""), x["ticks"]);
+            }
+        }
+    }
+    s += &format!("\nEach battle's full record is in its folder: {}.\n", (1..=n).map(|b| format!("{b}/")).collect::<Vec<_>>().join(", "));
+    s
+}
+
 /// The CPU and memory limits of the cgroup a process is in (cgroup v2), as the kernel has them.
 pub fn cgroup_limits(pid: u32) -> Value {
     let cg = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap_or_default();
@@ -1698,14 +1898,22 @@ pub fn summary_md(v: &Value) -> String {
     }
     s.push('\n');
     for r in v["rounds"].as_array().into_iter().flatten() {
-        s += &format!(
-            "- Round {}: west {}; {} ({}, {} ticks)\n",
-            r["round"],
-            r["west"].as_str().unwrap_or(""),
-            r["winner"].as_str().map(|w| format!("side {w} won")).unwrap_or("a draw".into()),
-            r["how"].as_str().unwrap_or(""),
-            r["ticks"]
-        );
+        let won = r["winner"].as_str().map(|w| format!("side {w} won")).unwrap_or("a draw".into());
+        match r["battles"].as_array() {
+            // a match of one battle a round, before the rounds had battles
+            None => s += &format!("- Round {}: west {}; {won} ({}, {} ticks)\n", r["round"], r["west"].as_str().unwrap_or(""), r["how"].as_str().unwrap_or(""), r["ticks"]),
+            Some(bs) => {
+                let each: Vec<String> = bs.iter().map(|b| format!("{} ({}, {} ticks)", b["winner"].as_str().map(|w| format!("{w} won")).unwrap_or("a draw".into()), b["how"].as_str().unwrap_or(""), b["ticks"])).collect();
+                s += &format!(
+                    "- Round {}: west {}; {won}, points A {} B {}: {}\n",
+                    r["round"],
+                    r["west"].as_str().unwrap_or(""),
+                    r["points"]["A"].as_str().unwrap_or(""),
+                    r["points"]["B"].as_str().unwrap_or(""),
+                    each.join("; ")
+                );
+            }
+        }
     }
     s
 }

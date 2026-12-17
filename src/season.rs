@@ -815,12 +815,12 @@ pub fn page_in(dirs: &[PathBuf], ratings: Option<&Value>, title: &str, out: Opti
         .unwrap();
     }
     h.push_str("</tbody></table></div><p class=\"foot\">Build: the gauntlet score of the first script (the six house bots on every gauntlet map, both sides, draws half). General: the last script's score minus the first's, in points. Gauntlet by version: every script version that played, in order; a version is played on the gauntlet once, whatever side or match hands it in again. Bounce-back: the win rate in the round after a lost round.</p>");
-    h.push_str("<h3 class=\"sub\">How it worked</h3><div class=\"scroll\"><table><thead><tr><th>Cell</th><th>Rating</th><th>Read the record first</th><th>Battled after the last edit</th><th>Errors · soft stops · restarts a round</th><th>Ops a tick: median · largest</th></tr></thead><tbody>");
+    h.push_str("<h3 class=\"sub\">How it worked</h3><div class=\"scroll\"><table><thead><tr><th>Cell</th><th>Rating</th><th>Read the record first</th><th>Battled after the last edit</th><th>Errors · soft stops · restarts a battle</th><th>Ops a tick: median · largest</th></tr></thead><tbody>");
     let diags: Vec<DiagText> = rows.iter().map(|(_, c)| diag_text(c)).collect();
     for ((key, c), d) in rows.iter().zip(&diags) {
         write!(
             h,
-            "<tr><td><b>{}</b></td><td class=\"num t3\" data-l=\"Rating\">{}</td><td class=\"full\" data-l=\"Read the record first\">{}</td><td class=\"full\" data-l=\"Battled after the last edit\">{}</td><td class=\"num full\" data-l=\"Errors · soft stops · restarts a round\">{}</td><td class=\"num full\" data-l=\"Ops a tick: median · largest\">{}</td></tr>",
+            "<tr><td><b>{}</b></td><td class=\"num t3\" data-l=\"Rating\">{}</td><td class=\"full\" data-l=\"Read the record first\">{}</td><td class=\"full\" data-l=\"Battled after the last edit\">{}</td><td class=\"num full\" data-l=\"Errors · soft stops · restarts a battle\">{}</td><td class=\"num full\" data-l=\"Ops a tick: median · largest\">{}</td></tr>",
             html_escape(&c.display_name()),
             rating_text(key),
             html_escape(&d.read_first),
@@ -830,7 +830,7 @@ pub fn page_in(dirs: &[PathBuf], ratings: Option<&Value>, title: &str, out: Opti
         )
         .unwrap();
     }
-    h.push_str("</tbody></table></div><p class=\"foot\">Grounded, from the side's tool log: in how many breaks with an edit the model read that round's record before its first edit of tank.js, and in how many phases with an edit it battled (arena battle, series or ghost) after its last edit. Unseen: the script changed but no edit was in the log. Running: ticks a round that ended in an error, a soft stop (out of ops) or a restart (the hard stop); ops a tick against the 100 M budget.</p>");
+    h.push_str("</tbody></table></div><p class=\"foot\">Grounded, from the side's tool log: in how many breaks with an edit the model read that round's record before its first edit of tank.js, and in how many phases with an edit it battled (arena battle, series or ghost) after its last edit. Unseen: the script changed but no edit was in the log. Running: ticks a battle that ended in an error, a soft stop (out of ops) or a restart (the hard stop); ops a tick against the 100 M budget.</p>");
     h.push_str("<h3 class=\"sub\">Size</h3><div class=\"scroll\"><table><thead><tr><th>Cell</th><th>Rating</th><th>Lines in tank.js</th><th>Lines changed per break</th><th>Context per phase</th></tr></thead><tbody>");
     for ((key, c), d) in rows.iter().zip(&diags) {
         write!(

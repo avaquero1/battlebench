@@ -174,7 +174,7 @@ fn a_cap_of_ours_holds_the_whole_match_until_the_hook_lets_it_go_on_and_cuts_no_
     assert_eq!((i["phase"].as_str(), i["why"].as_str()), (Some("build"), Some("test: the night is over")));
     assert!(i["held_since_unix"].as_f64().unwrap() > 1.7e9);
     let left = i["left_s"].as_f64().unwrap();
-    assert!(left > 6.0 + 60.0 && left <= 20.0 + 6.0 + 60.0, "the build's time left, a retry and one round: {left}");
+    assert!(left > 6.0 + 180.0 && left <= 20.0 + 6.0 + 180.0, "the build's time left, a retry and one round of three battles: {left}");
     // while held the meter is not asked; every answer is in meter.jsonl
     let m = jsonl(&out.join("meter.jsonl"));
     assert_eq!(m.iter().filter(|x| x["event"] == "hold").count(), 3);

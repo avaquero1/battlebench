@@ -3,7 +3,7 @@
 //!
 //! - **Grounded**, from the side's tool log (each turn's `lane.out`): in each break, did the model read the round's
 //!   record before its first edit of `tank.js`, and in each phase, did it battle after its last edit?
-//! - **Running**, from the rounds' `orders.csv`: errors, soft stops (out of ops) and restarts (the hard stop) a round,
+//! - **Running**, from the rounds' `orders.csv`: errors, soft stops (out of ops) and restarts (the hard stop) a battle (a round of several battles counts each),
 //!   and the median and the largest ops a tick.
 //! - **Size**: lines in each script version that played, lines changed in each break (between the scripts of round k
 //!   and round k + 1), and the context size in each phase (the largest request in its ledger).
@@ -327,7 +327,7 @@ pub struct Running {
     pub errors: u64,
     pub soft_stops: u64,
     pub restarts: u64,
-    /// Rounds in which the script died (100 restarts).
+    /// Battles in which the script died (100 restarts); `rounds` counts battles too.
     pub dead_rounds: u32,
     /// Ops of every tick the script ran (not its dead ticks).
     pub ops: Vec<u64>,
@@ -487,14 +487,17 @@ pub fn side(dir: &Path, res: &Value, slot: &str) -> Side {
     out
 }
 
-/// Running for one side of a match: its tank in every round played.
+/// Running for one side of a match: its tank in every battle of every round played.
 pub fn side_running(dir: &Path, res: &Value, slot: &str) -> Running {
     let mut r = Running::default();
     for round in res["rounds"].as_array().into_iter().flatten() {
         let k = round["round"].as_i64().unwrap_or(0);
         let tank = if round["west"].as_str() == Some(slot) { "west" } else { "east" };
-        let Ok(csv) = std::fs::read_to_string(dir.join(format!("rounds/{k}/orders.csv"))) else { continue };
-        r.add(&running(&csv, tank));
+        // every battle of the round
+        for rec in crate::viewer::battle_dirs(dir, k) {
+            let Ok(csv) = std::fs::read_to_string(dir.join(format!("{rec}/orders.csv"))) else { continue };
+            r.add(&running(&csv, tank));
+        }
     }
     r
 }

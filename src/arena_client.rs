@@ -119,7 +119,15 @@ pub fn request(args: &[String]) -> Result<Msg, String> {
         "ghost" | "map" => {
             if let Some(k) = arg(args, "--round") {
                 if cmd == "ghost" || arg(args, "--seed").is_none() {
-                    folder(&mut m, &rounds.join(&k), "round")?;
+                    // a round of several battles has a folder a battle (rounds/K/B, --battle B, default 1; every
+                    // battle of a round has the same map); a round of one battle is its own record
+                    let round = rounds.join(&k);
+                    let rec = match arg(args, "--battle") {
+                        Some(b) => round.join(b),
+                        None if round.join("1").is_dir() => round.join("1"),
+                        None => round,
+                    };
+                    folder(&mut m, &rec, "round")?;
                 }
             }
         }

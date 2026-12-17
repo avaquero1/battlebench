@@ -67,6 +67,24 @@ fn a_whole_match_with_stand_ins_on_both_sides() {
     assert_eq!(r["rounds"].as_array().unwrap().len(), 5, "all five rounds are played");
     let west: Vec<&str> = r["rounds"].as_array().unwrap().iter().map(|x| x["west"].as_str().unwrap()).collect();
     assert_eq!(west, ["A", "B", "A", "B", "A"], "sides swap every round");
+    // three battles a round on one map, all played; the round goes to more battle points (a win 1, a draw ½)
+    for (k, rd) in r["rounds"].as_array().unwrap().iter().enumerate() {
+        let k = k + 1;
+        let bs = rd["battles"].as_array().unwrap();
+        assert_eq!(bs.len(), 3, "round {k}: three battles");
+        let pts = |s: &str| bs.iter().map(|b| if b["winner"] == s { 2 } else if b["winner"].is_null() { 1 } else { 0 }).sum::<u32>();
+        let want = if pts("A") > pts("B") { "A" } else if pts("B") > pts("A") { "B" } else { "draw" };
+        assert_eq!(rd["winner"].as_str().unwrap_or("draw"), want, "round {k}: {rd}");
+        assert_eq!(rd["points"]["A"], battlebench::runner::halves(pts("A")).as_str(), "{rd}");
+        let round = json(&out.join(format!("rounds/{k}/summary.json")));
+        assert_eq!((round["format"].as_str(), round["canary"].as_str()), (Some("bb1-round/1"), Some(battlebench::record::CANARY)));
+        let maps: Vec<String> = (1..=3).map(|b| std::fs::read_to_string(out.join(format!("rounds/{k}/{b}/map.json"))).unwrap()).collect();
+        assert!(maps[0] == maps[1] && maps[1] == maps[2], "round {k}: one map for its battles");
+        let seeds: std::collections::BTreeSet<u64> = (1..=3).map(|b| json(&out.join(format!("rounds/{k}/{b}/summary.json")))["seed"].as_u64().unwrap()).collect();
+        assert_eq!(seeds.len(), 3, "round {k}: each battle has its own seed");
+        let o = Command::new(env!("CARGO_BIN_EXE_battlebench")).arg("replay").arg(out.join(format!("rounds/{k}"))).output().unwrap();
+        assert!(o.status.success() && String::from_utf8_lossy(&o.stdout).matches("identical: ").count() == 3, "{}", String::from_utf8_lossy(&o.stderr));
+    }
     let phases = |s: &str| r["sides"][s]["phases"].as_array().unwrap().clone();
     let row = |s: &str, ph: &str, turn: &str| phases(s).into_iter().find(|p| p["phase"] == ph && p["turn"] == turn).unwrap_or_else(|| panic!("{s} {ph} {turn}"));
     // A: build fails the check, the retry passes
@@ -95,31 +113,46 @@ fn a_whole_match_with_stand_ins_on_both_sides() {
     // the break message is the fixed text with the facts filled in
     let prompt = std::fs::read_to_string(out.join("sides/A/phases/break-1/prompt-1.txt")).unwrap();
     assert!(prompt.starts_with("Round 1 is over: ") && prompt.contains("Round 2 is on a new map, and you start east."), "{prompt}");
+    assert!(prompt.contains(" on points, ") && prompt.contains(" Battle 1: ") && prompt.contains(" Battle 3: "), "{prompt}");
     // each side's records: its own view, the map seed nulled, its own script as scripts/round-k.js, no house code
     let house: Vec<String> = std::fs::read_dir(repo().join("js/house")).unwrap().flat_map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap().lines().map(|l| l.trim().to_string()).filter(|l| l.len() >= 24).collect::<Vec<_>>()).collect();
     for s in ["A", "B"] {
         let work = out.join("sides").join(s).join("work");
         for k in 1..=5 {
-            let m = json(&work.join(format!("rounds/{k}/map.json")));
-            assert!(m["seed"].is_null(), "{s} round {k}: the map seed is secret");
-            assert_eq!(json(&work.join(format!("rounds/{k}/summary.json")))["pov"], if (k % 2 == 1) == (s == "A") { "west" } else { "east" });
+            let side = if (k % 2 == 1) == (s == "A") { "west" } else { "east" };
+            for b in 1..=3 {
+                let m = json(&work.join(format!("rounds/{k}/{b}/map.json")));
+                assert!(m["seed"].is_null(), "{s} round {k}: the map seed is secret");
+                let bs = json(&work.join(format!("rounds/{k}/{b}/summary.json")));
+                assert_eq!((bs["pov"].as_str(), bs["battle"].as_u64(), bs["battles"].as_u64()), (Some(side), Some(b), Some(3)));
+                let md = std::fs::read_to_string(work.join(format!("rounds/{k}/{b}/summary.md"))).unwrap();
+                assert!(md.starts_with(&format!("Round {k}, battle {b}: ")) && md.contains(&format!("Battle {b} of 3 of this round; the round's result is in ../summary.md.")), "{md}");
+                assert!(!md.contains("Match: "), "the score is the round's: {md}");
+            }
+            let round = json(&work.join(format!("rounds/{k}/summary.json")));
+            assert_eq!((round["side"].as_str(), round["battles"].as_array().map(Vec::len)), (Some(side), Some(3)), "{round}");
+            assert!(round["result"]["winner"].is_null() || round["result"]["winner"] == "me" || round["result"]["winner"] == "enemy", "{round}");
+            assert!(!round.to_string().contains("seed"), "no battle seeds in a side's round summary: {round}");
             assert!(work.join(format!("scripts/round-{k}.js")).is_file());
         }
-        assert!(!work.join("rounds/1/scripts").exists(), "no scripts in a side's round record");
+        assert!(!work.join("rounds/1/1/scripts").exists(), "no scripts in a side's round record");
         // summary.md speaks to the side ("you", "the enemy"), with the score after the round and the next round's side
         let mut won = 0;
         for k in 1..=5usize {
             let rd = &r["rounds"][k - 1];
             won += u32::from(rd["winner"] == s);
             let lost = u32::try_from(k).unwrap() - won - (1..=k).filter(|&j| r["rounds"][j - 1]["winner"].is_null()).count() as u32;
+            // the round's summary.md: the round on points, a line a battle, the match score after it, the next side
             let md = std::fs::read_to_string(work.join(format!("rounds/{k}/summary.md"))).unwrap();
-            let lines: Vec<&str> = md.lines().collect();
-            assert_eq!(lines.len(), 5, "{md}");
-            let first = if rd["winner"] == s { "you won" } else if rd["winner"].is_null() { "a draw" } else { "you lost" };
-            assert!(lines[0].starts_with(&format!("Round {k}: {first}")), "{md}");
-            assert!(lines[1].starts_with("Armour left: you ") && lines[1].contains(", the enemy "), "{md}");
+            let lines: Vec<&str> = md.lines().filter(|l| !l.is_empty()).collect();
+            assert_eq!(lines.len(), 7, "{md}");
+            let first = if rd["winner"] == s { "you won it on points" } else if rd["winner"].is_null() { "a draw on points" } else { "you lost it on points" };
+            assert!(lines[0] == format!("# Round {k}: 3 battles on one map") && lines[1].starts_with(&format!("Round {k}: {first}")), "{md}");
+            for b in 1..=3 {
+                assert!(lines[1 + b].starts_with(&format!("Battle {b}: you ")) || lines[1 + b].starts_with(&format!("Battle {b}: a draw")), "{md}");
+            }
             let next = if k == 5 { "That was the last round.".to_string() } else { format!("Round {}: you start {}.", k + 1, if (k % 2 == 1) == (s == "A") { "east" } else { "west" }) };
-            assert!(lines[4].starts_with("Your script: ") && lines[4].ends_with(&format!("Match: you {won}, the enemy {lost}. {next}")), "{md}");
+            assert_eq!(lines[5], format!("Match: you {won}, the enemy {lost}. {next}"), "{md}");
             assert!(!md.split(|c: char| !c.is_alphabetic()).any(|w| w == "me") && !md.contains("before this round"), "{md}");
         }
         let mut fs = vec![];
@@ -222,4 +255,32 @@ fn a_pause_stops_both_sides_clocks() {
     let at = |s: &str| log.lines().find(|l| l.contains(&format!("side {s} break-1: lane started (launch 2"))).map(|l| l[..20].to_string()).unwrap();
     let secs = |t: String| -> i64 { t[11..13].parse::<i64>().unwrap() * 3600 + t[14..16].parse::<i64>().unwrap() * 60 + t[17..19].parse::<i64>().unwrap() };
     assert!((secs(at("A")) - secs(at("B"))).abs() <= 1, "{log}");
+}
+
+#[test]
+fn a_round_goes_to_more_battle_points() {
+    use battlebench::runner::{halves, round_points, round_sentence, round_summary};
+    let battle = |w: Option<&str>| serde_json::json!({"seed": 1, "result": {"winner": w, "how": if w.is_some() { "destroyed" } else { "time" }, "ticks": 900, "armour": {"west": 20, "east": 20}, "margin": 0}});
+    // a win 1 (2 halves), a draw ½ each
+    assert_eq!(round_points(&[Some("west"), None, Some("east")]), [3, 3]);
+    assert_eq!(round_points(&[Some("west"), None, None]), [4, 2]);
+    assert_eq!((halves(3), halves(4)), ("1.5".to_string(), "2".to_string()));
+    let cases: [([Option<&str>; 3], Option<&str>); 4] = [
+        ([Some("west"), Some("east"), Some("west")], Some("west")),
+        ([None, None, Some("east")], Some("east")),
+        ([Some("west"), None, Some("east")], None),
+        ([None, None, None], None),
+    ];
+    for (bs, want) in cases {
+        let r = round_summary(2, 5, [1, 0], &bs.iter().map(|w| battle(*w)).collect::<Vec<_>>());
+        assert_eq!(r["result"]["winner"].as_str(), want, "{bs:?}");
+        assert_eq!(r["battles"].as_array().unwrap().len(), 3);
+    }
+    let r = round_summary(2, 5, [1, 0], &[battle(Some("west")), battle(None), battle(Some("west"))]);
+    let s = round_sentence(&r, 0);
+    assert!(s.starts_with("you won it on points, 2.5 to 0.5. Battle 1: you won.") && s.contains(" Battle 2: a draw on armour"), "{s}");
+    assert!(round_sentence(&r, 1).starts_with("you lost it on points, 0.5 to 2.5."));
+    // the side's summary.md: after the round west leads 2-0, east starts round 3
+    let md = battlebench::runner::round_md(&r, Some(1));
+    assert!(md.contains("Match: you 0, the enemy 2. Round 3: you start west."), "{md}");
 }

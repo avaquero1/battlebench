@@ -147,9 +147,10 @@ fn a_linked_note_is_not_on_the_replay_page() {
     let (page, data) = battlebench::viewer::match_page(&out).unwrap();
     assert!(!page.contains("CANARY-NOTE-0d44") && !data.to_string().contains("CANARY-NOTE-0d44"), "the linked file's text is on the page");
     // side B's own note (a plain file) is still there
-    let b = &data["rounds"][1]["changes"][1];
+    // the page's entry 3 is round 2's first battle
+    let b = &data["rounds"][3]["changes"][1];
     assert!(b["note"].as_str().is_some_and(|n| n.starts_with("Round 1")), "B's plain note shows: {b}");
-    assert!(data["rounds"][1]["changes"][0]["note"].is_null(), "A's linked note shows nothing");
+    assert!(data["rounds"][3]["changes"][0]["note"].is_null(), "A's linked note shows nothing");
 }
 
 #[test]
@@ -165,14 +166,14 @@ fn normal_play_still_works() {
         for k in 1..=5 {
             assert!(w.join(format!("scripts/round-{k}.js")).is_file(), "{side} scripts/round-{k}.js");
         }
-        assert!(w.join("rounds/5/summary.md").is_file() && w.join("rounds/1/map.json").is_file());
+        assert!(w.join("rounds/5/summary.md").is_file() && w.join("rounds/1/1/map.json").is_file() && w.join("rounds/1/3/map.json").is_file());
         assert!(std::fs::read_to_string(w.join("notes/round-1.md")).unwrap().starts_with("Round 1"));
     }
     assert!(out.join("pack/TASK.md").is_file());
     let (page, data) = battlebench::viewer::match_page(&out).unwrap();
     assert!(page.contains("Round 1:"), "the sides' notes reach the page");
-    assert_eq!(data["rounds"].as_array().unwrap().len(), 5);
-    assert!(data["rounds"][1]["changes"][0]["note"].as_str().is_some_and(|n| n.starts_with("Round 1")));
+    assert_eq!(data["rounds"].as_array().unwrap().len(), 15, "the page has an entry a battle");
+    assert!(data["rounds"][3]["changes"][0]["note"].as_str().is_some_and(|n| n.starts_with("Round 1")));
 }
 
 #[test]
@@ -181,12 +182,12 @@ fn the_viewer_refuses_links_in_a_match_folder() {
     let host = target("viewer-links");
     let (out, _) = play("ok", "viewer-links", &host);
     let (_, ok) = battlebench::viewer::match_page(&out).unwrap();
-    std::fs::copy(out.join("rounds/1/replay.json"), host.join("replay-copy.json")).unwrap();
-    std::fs::remove_file(out.join("rounds/1/replay.json")).unwrap();
-    std::os::unix::fs::symlink(host.join("replay-copy.json"), out.join("rounds/1/replay.json")).unwrap();
+    std::fs::copy(out.join("rounds/1/2/replay.json"), host.join("replay-copy.json")).unwrap();
+    std::fs::remove_file(out.join("rounds/1/2/replay.json")).unwrap();
+    std::os::unix::fs::symlink(host.join("replay-copy.json"), out.join("rounds/1/2/replay.json")).unwrap();
     let e = battlebench::viewer::match_page(&out).unwrap_err();
-    assert!(e.contains("rounds/1/replay.json") && e.contains("symbolic link"), "{e}");
-    assert!(ok["rounds"].as_array().unwrap().len() == 5);
+    assert!(e.contains("rounds/1/2/replay.json") && e.contains("symbolic link"), "{e}");
+    assert!(ok["rounds"].as_array().unwrap().len() == 15);
 }
 
 #[test]

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 mod common;
@@ -103,8 +103,23 @@ fn the_numbers_agree_with_the_records_own_summaries() {
     let d = json(&views.join("standin-vs-house-sheet.json"));
     let result = json(&dir.join("result.json"));
     let mut totals = [[0i64; 4]; 2]; // shots, hits, dealt, taken per slot
+    assert_eq!(d["battles_played"], 15, "three battles a round");
     for (k, r) in d["rounds"].as_array().unwrap().iter().enumerate() {
-        let sum = json(&dir.join(format!("rounds/{}/summary.json", k + 1)));
+        // a round's numbers are its three battles' added together (the ops' largest is the largest)
+        let mut sum = json!({"in_sight_ticks": 0, "result": {"ticks": 0}, "tanks": {}});
+        for b in 1..=3 {
+            let one = json(&dir.join(format!("rounds/{}/{b}/summary.json", k + 1)));
+            let add = |x: &Value, y: &Value| json!(x.as_i64().unwrap_or(0) + y.as_i64().unwrap_or(0));
+            sum["in_sight_ticks"] = add(&sum["in_sight_ticks"], &one["in_sight_ticks"]);
+            sum["result"]["ticks"] = add(&sum["result"]["ticks"], &one["result"]["ticks"]);
+            for tank in ["west", "east"] {
+                for f in ["shots", "hits", "zone_damage", "errors"] {
+                    sum["tanks"][tank][f] = add(&sum["tanks"][tank][f], &one["tanks"][tank][f]);
+                }
+                sum["tanks"][tank]["ops_max"] = json!(sum["tanks"][tank]["ops_max"].as_i64().unwrap_or(0).max(one["tanks"][tank]["ops_max"].as_i64().unwrap_or(0)));
+            }
+        }
+        assert_eq!(r["battles"].as_array().map(Vec::len), Some(3), "round {}", k + 1);
         assert_eq!(r["shared"]["in_sight_ticks"], sum["in_sight_ticks"], "round {}", k + 1);
         assert_eq!(r["ticks"], sum["result"]["ticks"]);
         let west = if result["rounds"][k]["west"] == "B" { 1 } else { 0 };
@@ -213,8 +228,8 @@ fn nothing_is_fetched_and_the_page_is_small() {
 /// The sheet of a fixed match, as it was made when this test was written: the stand-in against `still` (seed 7), with a
 /// fixed start and end time, one clock for each side and one machine description. A change to the sheet (src/sheet.rs,
 /// viewer/sheet.*) changes this on purpose; then take the new hashes from the failure message.
-const FIXTURE_JSON_SHA256: &str = "8077c76e4dbd2d7df95f212cd26dce0c804cfc0609be4402e0c2bc1a5750fbb5";
-const FIXTURE_PAGE_SHA256: &str = "98cc2bd26dccb8ea19e12f5afb3fc2a5a52d723c207df2c5d62098b324a55493";
+const FIXTURE_JSON_SHA256: &str = "8fb0c1deed47ab2a3be4535dfefb7ee0ba786a4d15f3a2d1e454fbb6993b52d5";
+const FIXTURE_PAGE_SHA256: &str = "0fdca3ab0f4513cdf65e260b95ebe9e6496b16ebfd1de00776c0a7bf9dbfc00c";
 
 #[test]
 fn the_sheet_of_a_fixed_match_is_as_it_was() {
@@ -314,4 +329,63 @@ fn every_number_has_one_definition() {
         seen += 1;
     }
     assert!(seen > 30, "{seen} captions");
+}
+
+/// The match folder of `played`, turned into the shape a match had when a round was one battle: each round's battle 1
+/// becomes the round's record (`rounds/k/`), and result.json's rounds are that battle's results.
+fn one_battle_copy(name: &str) -> PathBuf {
+    fn copy_tree(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap().flatten() {
+            let (src, dst) = (e.path(), to.join(e.file_name()));
+            if e.file_type().unwrap().is_dir() {
+                copy_tree(&src, &dst);
+            } else if e.file_type().unwrap().is_file() {
+                std::fs::copy(&src, &dst).unwrap();
+            }
+        }
+    }
+    let (dir, _, _) = played();
+    let old = repo().join("target/test-sheet").join(name);
+    let _ = std::fs::remove_dir_all(&old);
+    copy_tree(dir, &old);
+    let mut res = json(&old.join("result.json"));
+    for r in res["rounds"].as_array_mut().unwrap() {
+        let k = r["round"].as_u64().unwrap();
+        let round = old.join(format!("rounds/{k}"));
+        for f in ["summary.json", "summary.md"] {
+            std::fs::remove_file(round.join(f)).unwrap();
+        }
+        for e in std::fs::read_dir(round.join("1")).unwrap().flatten() {
+            std::fs::rename(e.path(), round.join(e.file_name())).unwrap();
+        }
+        for b in 1..=3 {
+            std::fs::remove_dir_all(round.join(b.to_string())).unwrap();
+        }
+        let b = r["battles"][0].clone();
+        for f in ["winner", "how", "ticks", "armour", "margin"] {
+            r[f] = b[f].clone();
+        }
+        let o = r.as_object_mut().unwrap();
+        o.remove("battles");
+        o.remove("points");
+    }
+    std::fs::write(old.join("result.json"), res.to_string()).unwrap();
+    old
+}
+
+#[test]
+fn a_match_from_when_a_round_was_one_battle_still_has_its_sheet_and_page() {
+    let old = one_battle_copy("one-battle");
+    let d = battlebench::sheet::sheet_data(&old).unwrap();
+    assert_eq!((d["rounds_played"].as_u64(), d["battles_played"].as_u64()), (Some(5), Some(5)));
+    let r = &d["rounds"][0];
+    assert!(r["battles"].is_null() && r["A"]["shooting"]["first_hit"].get("rounds_with_a_hit").is_none(), "one battle's numbers: {r}");
+    let page = battlebench::sheet::sheet_page(&d, None);
+    assert!(page.contains("Round 1 ·") && !page.contains("on battle points"));
+    let (_, v) = battlebench::viewer::match_page(&old).unwrap();
+    let rounds = v["rounds"].as_array().unwrap();
+    assert_eq!(rounds.len(), 5, "one entry a round");
+    assert!(rounds.iter().all(|e| e["nb"] == 1));
+    assert_eq!(battlebench::viewer::battle_dirs(&old, 2), ["rounds/2"]);
 }
