@@ -30,7 +30,7 @@ real charge is its share of the window (`result.json` sides' `window`).
 **The side's folders are the model's.** `work/` and `home/` of a side are read-write in its box, so the model can leave a
 symbolic link, a FIFO or a device where the host expects a plain file. The host never follows one (`src/hostfile.rs`,
 `lanes/lib/hostfile.js`): a lane that writes into `$BB_SIDE/home` or `work` follows the same rule (the Claude lane ends the turn with 75 when it is refused). The
-runner takes `work/tank.js` only as a plain file (a link there voids the turn, with the reason in `check.txt` and the
+runner takes `work/tank.js` only as a plain file (a link there fails the side like a missing tank.js: the match is unrated and the other side completed, with the reason in `check.txt` and the
 flags), and refuses to write a round's records or script into a link (the match is void, with the reason).
 
 ## The tool log

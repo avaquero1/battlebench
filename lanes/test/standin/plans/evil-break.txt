@@ -1,0 +1,2 @@
+# evil-break: a link for tank.js in a break (see box/standin.sh): the side keeps its previous script
+break-2 main evil-tank

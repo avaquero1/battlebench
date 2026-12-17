@@ -63,12 +63,21 @@ fn said(r: &Value) -> String {
     format!("{} {}", r["error"], r["sides"]["A"]["flags"])
 }
 
+/// A side whose tank.js is a link or a special file has failed its build, like a side with no tank.js: the match is
+/// unrated, the other side completed, and the match is not void (a side must not be able to void a match it is losing).
+fn assert_side_failed(r: &Value) {
+    assert_eq!(r["label"], "unrated", "{r:#}");
+    assert_eq!(r["sides"]["A"]["label"], "no-script", "{r:#}");
+    assert_eq!(r["sides"]["B"]["label"], "completed", "{r:#}");
+    assert!(r["error"].is_null(), "{r:#}");
+    assert!(r["rounds"].as_array().unwrap().is_empty(), "nothing was played: {r:#}");
+}
+
 #[test]
-fn a_linked_tank_js_is_not_copied_and_the_turn_is_void() {
+fn a_linked_tank_js_is_not_copied_and_the_side_fails() {
     let host = target("tank-link");
     let (out, r) = play("evil-tank", "tank-link", &host);
-    assert_eq!(r["label"], "void", "{r:#}");
-    assert_eq!(r["sides"]["A"]["label"], "void");
+    assert_side_failed(&r);
     assert!(said(&r).contains("tank.js: is a symbolic link"), "the reason is on the record: {}", said(&r));
     assert!(!out.join("sides/A/handed-in/build.js").exists(), "nothing was copied from the linked file");
     let mut hits = vec![];
@@ -76,13 +85,15 @@ fn a_linked_tank_js_is_not_copied_and_the_turn_is_void() {
     assert!(hits.is_empty(), "the host file's text is in the match folder: {hits:?}");
     let check = std::fs::read_to_string(out.join("sides/A/phases/build/check.txt")).unwrap();
     assert!(check.contains("symbolic link"), "{check}");
+    let phase: Value = serde_json::from_str(&std::fs::read_to_string(out.join("sides/A/phases/build/phase.json")).unwrap()).unwrap();
+    assert_ne!(phase["ended"], "void", "the turn did not end as a fault of the host: {phase:#}");
 }
 
 #[test]
 fn a_tank_js_that_links_inside_the_box_is_refused_too() {
     let host = target("tank-abs");
     let (out, r) = play("evil-abs", "tank-abs", &host);
-    assert_eq!(r["label"], "void", "{r:#}");
+    assert_side_failed(&r);
     assert!(said(&r).contains("symbolic link"), "{}", said(&r));
     assert!(!out.join("sides/A/handed-in/build.js").exists());
 }
@@ -91,9 +102,21 @@ fn a_tank_js_that_links_inside_the_box_is_refused_too() {
 fn a_fifo_for_tank_js_is_refused_and_does_not_hang_the_runner() {
     let host = target("tank-fifo");
     let (out, r) = play("evil-fifo", "tank-fifo", &host);
-    assert_eq!(r["label"], "void", "{r:#}");
+    assert_side_failed(&r);
     assert!(said(&r).contains("FIFO"), "{}", said(&r));
     assert!(!out.join("sides/A/handed-in/build.js").exists());
+}
+
+#[test]
+fn a_linked_tank_js_in_a_break_keeps_the_previous_script_and_the_match_is_rated() {
+    let host = target("tank-break");
+    let (out, r) = play("evil-break", "tank-break", &host);
+    assert_eq!(r["label"], "rated", "{r:#}");
+    assert_eq!(r["sides"]["A"]["label"], "completed", "{r:#}");
+    assert_eq!(r["rounds"].as_array().unwrap().len(), 5);
+    let flags = r["sides"]["A"]["flags"].to_string();
+    assert!(flags.contains("break-2: host file refused") && flags.contains("break-2: kept the previous script"), "{flags}");
+    assert!(!out.join("sides/A/handed-in/break-2.js").exists(), "nothing was copied from the linked file");
 }
 
 #[test]

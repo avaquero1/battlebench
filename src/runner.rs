@@ -785,7 +785,7 @@ impl Runner {
             Ok(()) => Some(dst),
             Err(e) => {
                 // a tank.js that is there but isn't a plain file (a link, a FIFO): nothing was read or written, and the
-                // turn is void with the reason. Not there at all: the usual "no tank.js".
+                // turn failed with the reason (the side's failure, not the match's). Not there at all: the usual "no tank.js".
                 if std::fs::symlink_metadata(side.join("work/tank.js")).is_ok() {
                     t.limits_hit.push(format!("{HOST_FILE_REFUSED}{e}"));
                 }
@@ -1001,13 +1001,14 @@ impl Runner {
     /// A turn's lane has ended: the load check, and the retry when it fails (design 4.7).
     fn finish(&mut self, t: &mut Turn) -> Result<bool, String> {
         let refused_file = t.limits_hit.iter().find_map(|l| l.strip_prefix(HOST_FILE_REFUSED).map(String::from));
-        if refused_file.is_some() {
-            t.ended = Some("void".into());
+        if refused_file.is_some() && t.ended.as_deref() != Some("void") {
+            // the side's own failure, like a build with no tank.js: the match is unrated and the other side completed
+            t.ended = Some("bad-file".into());
         }
         let res = match &t.handed_in {
             Some(f) if std::fs::read(f).ok().as_deref() == Some(&self.pack_tank[..]) => (false, "tank.js is still the pack's empty script".to_string()),
             Some(f) => self.load_check(f),
-            None => (false, refused_file.map_or("there is no tank.js".to_string(), |r| format!("tank.js was not taken: {r}"))),
+            None => (false, refused_file.as_deref().map_or("there is no tank.js".to_string(), |r| format!("tank.js was not taken: {r}"))),
         };
         self.log(&format!("side {} {}{}: ended ({}); load check {}", SIDE_NAMES[t.slot], t.phase, if t.kind == Kind::Retry { " retry" } else { "" }, t.ended.as_deref().unwrap_or("?"), if res.0 { "ok" } else { "FAILED" }));
         let _ = std::fs::write(t.dir.join("check.txt"), &res.1);
@@ -1025,7 +1026,7 @@ impl Runner {
             t.done = true;
             return Ok(true);
         }
-        let failed_hard = t.ended.as_deref() == Some("void");
+        let failed_hard = t.ended.as_deref() == Some("void") || refused_file.is_some();
         if t.kind == Kind::Main && !failed_hard && t.handed_in.is_some() && t.refused.is_none() {
             // one retry: the fixed message, 5 minutes, the phase's money left
             let err = first_error(&res.1);
@@ -1598,7 +1599,7 @@ pub fn cgroup_limits(pid: u32) -> Value {
 const LANE_HOLD_RETRY_S: f64 = 300.0;
 
 /// What hand_in adds to a turn's `limits_hit` when tank.js is not a plain file (see src/hostfile.rs); finish() reads it.
-const HOST_FILE_REFUSED: &str = "void: host file refused: ";
+const HOST_FILE_REFUSED: &str = "host file refused: ";
 
 /// A length of time in words: seconds, minutes or hours.
 fn span(s: f64) -> String {
