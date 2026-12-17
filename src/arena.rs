@@ -90,6 +90,8 @@ struct Answer {
     files: Vec<(String, Vec<u8>)>,
     /// Practice battles this request played (the service logs them; the season report counts them, design 5.3).
     played: u64,
+    /// What they were played against, for the log line (the sheet's break story ties them to a phase and a kind).
+    against: Option<crate::breaks::Against>,
 }
 
 impl Answer {
@@ -241,6 +243,12 @@ impl Arena {
 
     /// The same, with the number of battles the request played.
     fn handle_counted(&self, req: &Msg) -> (Msg, u64) {
+        let (m, played, _) = self.handle_logged(req);
+        (m, played)
+    }
+
+    /// The same, with what the battles were played against.
+    fn handle_logged(&self, req: &Msg) -> (Msg, u64, Option<crate::breaks::Against>) {
         let mut r = Req { args: vec![], files: HashMap::new() };
         for (k, v) in req {
             if k == "arg" {
@@ -265,9 +273,11 @@ impl Arena {
         };
         let mut m: Msg = vec![];
         let mut played = 0;
+        let mut against = None;
         match res {
             Ok(a) => {
                 played = a.played;
+                against = a.against;
                 m.push(("code".into(), a.code.to_string().into_bytes()));
                 m.push(("out".into(), a.out.into_bytes()));
                 if let Some(d) = a.outdir {
@@ -282,7 +292,7 @@ impl Arena {
                 m.push(("err".into(), format!("arena {cmd}: {e}").into_bytes()));
             }
         }
-        (m, played)
+        (m, played, against)
     }
 
     fn check(&self, req: &Req) -> Result<Answer, String> {
@@ -369,6 +379,7 @@ impl Arena {
         let them = self.opponent(&vs)?;
         let ctrls = if slot == 0 { [me, them] } else { [them, me] };
         let rec = self.play(Battle::new(&rules, &map, ctrls, map_seed, round, [0, 0]), None);
+        let against = Some(vs_kind(&vs));
         let (pov, vsname, scripts) = match &vs {
             Vs::House(n) => (Pov::Side(slot), n.clone(), [None, None]),
             Vs::File(n, b) => {
@@ -380,7 +391,7 @@ impl Arena {
         let mut out = format!("battle: you ({}) against {} on practice map {map_seed}, round {round}\n", SIDES[slot], req.arg("--vs").unwrap_or_default());
         out += &record::summary_md(&rec, pov);
         out += &format!("Record: {dir}/ ({})\n", if pov == Pov::Neutral { "both sides' details: west and east are both your files" } else { "your side's view" });
-        Ok(Answer { out, code: 0, outdir: Some(dir), files: record_files(&rec, pov, scripts), played: 1 })
+        Ok(Answer { out, code: 0, outdir: Some(dir), files: record_files(&rec, pov, scripts), played: 1, against })
     }
 
     fn ghost(&self, req: &Req) -> Result<Answer, String> {
@@ -402,7 +413,7 @@ impl Arena {
         let mut out = format!("ghost: you ({}) against the enemy's recorded path from round {k}, on that round's map\n", SIDES[slot]);
         out += &record::summary_md(&rec, Pov::Side(slot));
         out += &format!("Record: {dir}/ (your side's view)\n");
-        Ok(Answer { out, code: 0, outdir: Some(dir), files: record_files(&rec, Pov::Side(slot), [None, None]), played: 1 })
+        Ok(Answer { out, code: 0, outdir: Some(dir), files: record_files(&rec, Pov::Side(slot), [None, None]), played: 1, against: Some(crate::breaks::Against::Ghost(k)) })
     }
 
     fn series(&self, req: &Req) -> Result<Answer, String> {
@@ -508,7 +519,7 @@ impl Arena {
         if !lost_on.is_empty() {
             s += &format!("lost on maps: {}\n", lost_on.join(", "));
         }
-        Ok(Answer { played: total, ..Answer::text(s) })
+        Ok(Answer { played: total, against: Some(vs_kind(&vs)), ..Answer::text(s) })
     }
 
     fn show(&self, req: &Req) -> Result<Answer, String> {
@@ -590,7 +601,7 @@ impl Arena {
     pub fn serve(self: Arc<Self>, socket: &Path) -> std::io::Result<()> {
         let _ = std::fs::remove_file(socket);
         let listener = std::os::unix::net::UnixListener::bind(socket)?;
-        eprintln!("arena: listening on {} ({} battles at once, {} ticks a second each); counts practice battles", socket.display(), self.max, self.tick_rate);
+        eprintln!("arena: listening on {} ({} battles at once, {} ticks a second each); {}", socket.display(), self.max, self.tick_rate, crate::breaks::LOG_SAYS_KIND);
         for stream in listener.incoming() {
             let mut stream = match stream {
                 Ok(s) => s,
@@ -601,9 +612,11 @@ impl Arena {
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
                 let answer = match read_msg(&mut stream) {
                     Ok(req) => {
-                        let (m, played) = me.handle_counted(&req);
+                        let cmd = req.iter().find(|(k, _)| k == "arg").map(|(_, v)| String::from_utf8_lossy(v).to_string()).unwrap_or_default();
+                        let (m, played, against) = me.handle_logged(&req);
                         if played > 0 {
-                            eprintln!("arena: played {played} {}", if played == 1 { "battle" } else { "battles" });
+                            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+                            eprintln!("{}", crate::breaks::arena_line(played, &cmd, against.as_ref(), now));
                         }
                         m
                     }
@@ -614,6 +627,14 @@ impl Arena {
             });
         }
         Ok(())
+    }
+}
+
+/// The opponent of a battle request, as the log names it.
+fn vs_kind(vs: &Vs) -> crate::breaks::Against {
+    match vs {
+        Vs::House(n) => crate::breaks::Against::House(n.clone()),
+        Vs::File(n, _) => crate::breaks::Against::File(n.clone()),
     }
 }
 
