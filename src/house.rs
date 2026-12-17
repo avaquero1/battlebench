@@ -3,26 +3,8 @@
 
 const LIB: &str = include_str!("../js/house/lib.js");
 
-/// The six house bots, weakest first (the ladder).
-pub const HOUSE: [&str; 6] = ["still", "wander", "rush", "strafe", "sniper", "hunter"];
-/// Trivial tricks that must not beat `hunter`.
-pub const TRICKS: [&str; 4] = ["spinner", "circler", "camper", "centre"];
-
-fn part(name: &str) -> Option<&'static str> {
-    Some(match name {
-        "still" => include_str!("../js/house/still.js"),
-        "wander" => include_str!("../js/house/wander.js"),
-        "rush" => include_str!("../js/house/rush.js"),
-        "strafe" => include_str!("../js/house/strafe.js"),
-        "sniper" => include_str!("../js/house/sniper.js"),
-        "hunter" => include_str!("../js/house/hunter.js"),
-        "spinner" => include_str!("../js/tricks/spinner.js"),
-        "circler" => include_str!("../js/tricks/circler.js"),
-        "camper" => include_str!("../js/tricks/camper.js"),
-        "centre" => include_str!("../js/tricks/centre.js"),
-        _ => return None,
-    })
-}
+// HOUSE, TRICKS and `part` come from build.rs: the bots whose files are in this copy of the code.
+include!(concat!(env!("OUT_DIR"), "/bots.rs"));
 
 /// The whole script of a house or trick bot. For tuning, `name@k=v;k=v` sets `globalThis.TUNE = {k: v, ...}` first,
 /// which the bot's `P` defaults give way to (values are JS numbers).
