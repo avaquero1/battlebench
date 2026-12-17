@@ -83,6 +83,10 @@ fn the_hook_holds_the_start_and_pauses_and_resumes_a_metered_side() {
     assert!(runner_log.contains("side A build: pause (test: the window is full)"), "{runner_log}");
     let resume = std::fs::read_to_string(repo().join("prompts/resume-pause.txt")).unwrap();
     assert_eq!(std::fs::read_to_string(out.join("sides/A/phases/build/prompt-2.txt")).unwrap(), resume);
+    // the side's TASK.md is its first message's, filled with this deal's numbers
+    let task = std::fs::read_to_string(out.join("sides/A/work/TASK.md")).unwrap();
+    assert!(!task.contains('{') && task.contains("All one rounds are played") && task.contains("a limit of 0.3 minutes and $1."), "{task}");
+    assert!(std::fs::read_to_string(out.join("sides/A/phases/build/prompt-1.txt")).unwrap().ends_with(&task));
 
     // what the hook was given: precheck (twice) with the sides, which is metered, and the deal
     let ev = |e: &str| log.iter().filter(|x| x["event"] == e).cloned().collect::<Vec<_>>();

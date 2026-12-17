@@ -28,7 +28,7 @@ battlebench (bb1): the engine core and the script sandbox
       view to DIR/west and DIR/east (--secret-map: with the map seed left out). The map comes from --map-seed (default:
       the battle's seed). --score is the match score before this round; --rounds N says it is a round of an N-round
       match (the side summaries then give the score after it and the next round's side).
-  battlebench match --a LANE:MODEL[:EFFORT]|house:BOT --b ... [--deal bb1|test|FILE] [--maps S1,..,S5 | --set FILE]
+  battlebench match --a LANE:MODEL[:EFFORT]|house:BOT --b ... [--deal bb1|smoke|test|FILE] [--maps S1,..,S5 | --set FILE]
                     [--seed N] [--id ID] [--out DIR] [--wait]
       Plays a whole match (design 4): the build, five rounds and four breaks, and writes the match folder (RUNNER.md).
   battlebench box SIDE_DIR [--ro-at SRC DEST]... [--env K=V]... -- CMD...

@@ -10,6 +10,7 @@ use battlebench::map::generate;
 use battlebench::pack::{numbers_table, thousands};
 use battlebench::record::{summary_json, Pov};
 use battlebench::rules::Rules;
+use battlebench::runner::{deal_words, fill, Deal};
 use battlebench::sandbox::{controller, guest_sha256, Limits, Script, JS_HEAP};
 
 fn pack(name: &str) -> String {
@@ -166,33 +167,58 @@ fn summary_json_carries_the_sandbox_and_the_guest_hash() {
 
 #[test]
 fn task_md_and_the_fixed_messages_say_the_deals_numbers() {
-    // pack/TASK.md (design 4.9) and prompts/check-failed.txt tell the model its limits in words; deals/bb1.json is what
-    // the runner enforces. They must agree: a change to one without the other fails here.
+    // pack/TASK.md (design 4.9) and prompts/check-failed.txt tell the model its limits in words, filled from the deal
+    // the runner enforces (runner::deal_words). Every deal in deals/ fills them completely, and says its own numbers.
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let deal: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(root.join("deals/bb1.json")).unwrap()).unwrap();
-    let n = |p: &str| deal.pointer(p).and_then(|v| v.as_f64()).unwrap_or_else(|| panic!("deals/bb1.json has no {p}"));
     let words = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"];
-    let min = |s: f64| {
-        assert_eq!(s % 60.0, 0.0, "{s} s is not whole minutes");
-        format!("{} minutes", s / 60.0)
-    };
+    // whole minutes in a real deal; a test deal's seconds come out as tenths of a minute
+    let min = |s: f64| if s % 60.0 == 0.0 { format!("{} minutes", s / 60.0) } else { format!("{:.1} minutes", s / 60.0) };
     let usd = |d: f64| if d.fract() == 0.0 { format!("${d:.0}") } else { format!("${d:.2}") };
-    let task = pack("TASK.md").split_whitespace().collect::<Vec<_>>().join(" ");
-    let rounds = n("/rounds") as usize;
-    for want in [
-        format!("best of {} rounds", words[rounds]),
-        format!("All {} rounds are played", words[rounds]),
-        format!("This phase has a limit of {} and {}.", min(n("/build/time_s")), usd(n("/build/usd"))),
-        format!("Each break has a limit of {} and {}.", min(n("/break/time_s")), usd(n("/break/usd"))),
-        format!("you get one message and {} to fix it", min(n("/retry/time_s"))),
-    ] {
-        assert!(task.contains(&want), "TASK.md doesn't say {want:?} (deals/bb1.json)");
+    let template = pack("TASK.md");
+    let check_t = std::fs::read_to_string(root.join("prompts/check-failed.txt")).unwrap();
+    let mut names = vec![];
+    for e in std::fs::read_dir(root.join("deals")).unwrap() {
+        let f = e.unwrap().path();
+        let deal = Deal::load(&f).unwrap();
+        let v = &deal.raw;
+        let n = |p: &str| v.pointer(p).and_then(|v| v.as_f64()).unwrap_or_else(|| panic!("{} has no {p}", f.display()));
+        if !deal.test {
+            for p in ["/build/time_s", "/break/time_s", "/retry/time_s"] {
+                assert_eq!(n(p) % 60.0, 0.0, "{}: {p} is not whole minutes", f.display());
+            }
+        }
+        let filled = fill(&template, &deal_words(&deal));
+        assert!(!filled.contains('{') && !filled.contains('}'), "{}: TASK.md has a field the deal doesn't fill:\n{filled}", f.display());
+        let task = filled.split_whitespace().collect::<Vec<_>>().join(" ");
+        let rounds = n("/rounds") as usize;
+        for want in [
+            format!("best of {} rounds", words[rounds]),
+            format!("All {} rounds are played", words[rounds]),
+            format!("This phase has a limit of {} and {}.", min(n("/build/time_s")), usd(n("/build/usd"))),
+            format!("Each break has a limit of {} and {}.", min(n("/break/time_s")), usd(n("/break/usd"))),
+            format!("you get one message and {} to fix it", min(n("/retry/time_s"))),
+        ] {
+            assert!(task.contains(&want), "TASK.md doesn't say {want:?} ({})", f.display());
+        }
+        let mut vals = deal_words(&deal);
+        vals.push(("error", "x".into()));
+        let check = fill(&check_t, &vals);
+        assert!(check.contains(&format!("You have {} to fix it", min(n("/retry/time_s")))) && !check.contains('{'), "{check}");
+        names.push(deal.name.clone());
     }
-    let check = std::fs::read_to_string(root.join("prompts/check-failed.txt")).unwrap();
-    assert!(check.contains(&format!("You have {} to fix it", min(n("/retry/time_s")))), "{check}");
+    names.sort();
+    assert_eq!(names, ["bb1", "smoke", "test"]);
     // the break message fills its limits from the deal, and the runner fills the rounds too: nothing else to tie
     let brk = std::fs::read_to_string(root.join("prompts/break.txt")).unwrap();
     assert!(brk.contains("{minutes} minutes and ${usd}"), "{brk}");
-    // the minutes are whole, and the design's numbers (4.1, 4.5): 60 min and $15, 15 min and $4, 5 rounds
-    assert_eq!((n("/build/time_s"), n("/build/usd"), n("/break/time_s"), n("/break/usd"), rounds), (3600.0, 15.0, 900.0, 4.0, 5));
+    // the design's numbers (4.1, 4.5): 60 min and $15, 15 min and $4, 5 rounds; bb1's text as the model reads it
+    let bb1 = Deal::load(&root.join("deals/bb1.json")).unwrap();
+    assert_eq!((bb1.build, bb1.brk, bb1.rounds), ((3600.0, 15.0), (900.0, 4.0), 5));
+    let task = fill(&template, &deal_words(&bb1)).split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(task.contains("best of five rounds") && task.contains("a limit of 60 minutes and $15. Each break has a limit of 15 minutes and $4."), "{task}");
+    // the smoke deal (design 8.2's smoke match): small, and still a real deal (not a test deal)
+    let smoke = Deal::load(&root.join("deals/smoke.json")).unwrap();
+    assert!(!smoke.test && smoke.build.1 + (smoke.rounds - 1) as f64 * smoke.brk.1 < 1.0, "a side spends at most under $1");
+    let task = fill(&template, &deal_words(&smoke)).split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(task.contains("best of three rounds") && task.contains("a limit of 20 minutes and $0.50. Each break has a limit of 5 minutes and $0.15."), "{task}");
 }

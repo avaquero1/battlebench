@@ -189,6 +189,30 @@ pub fn pack_id(pack: &Path) -> String {
 }
 
 /// Fills `{name}` in a prompt template.
+/// The deal's numbers as TASK.md and the fixed messages say them (design 4.9: the model is told the limits it gets):
+/// `{rounds}` (a word up to nine), `{build_minutes}`, `{build_usd}`, `{break_minutes}`, `{break_usd}`, `{retry_minutes}`.
+pub fn deal_words(deal: &Deal) -> Vec<(&'static str, String)> {
+    const WORDS: [&str; 10] = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"];
+    let min = |s: f64| if s % 60.0 == 0.0 { format!("{}", s / 60.0) } else { format!("{:.1}", s / 60.0) };
+    vec![
+        ("rounds", WORDS.get(deal.rounds as usize).map(|w| w.to_string()).unwrap_or(deal.rounds.to_string())),
+        ("build_minutes", min(deal.build.0)),
+        ("build_usd", usd_words(deal.build.1)),
+        ("break_minutes", min(deal.brk.0)),
+        ("break_usd", usd_words(deal.brk.1)),
+        ("retry_minutes", min(deal.retry_s)),
+    ]
+}
+
+/// Dollars as the messages say them: `15`, `0.50`.
+pub fn usd_words(d: f64) -> String {
+    if d.fract() == 0.0 {
+        format!("{d:.0}")
+    } else {
+        format!("{d:.2}")
+    }
+}
+
 pub fn fill(t: &str, vals: &[(&str, String)]) -> String {
     let mut s = t.to_string();
     for (k, v) in vals {
@@ -514,6 +538,9 @@ impl Runner {
                 std::fs::create_dir_all(d.join(sub)).map_err(|e| e.to_string())?;
             }
             copy_tree(&pack, &d.join("work")).map_err(|e| e.to_string())?;
+            // the side's TASK.md says this deal's numbers, as its first message does
+            let task = std::fs::read_to_string(pack.join("TASK.md")).map_err(|e| e.to_string())?;
+            std::fs::write(d.join("work/TASK.md"), fill(&task, &deal_words(&self.deal))).map_err(|e| e.to_string())?;
             for sub in ["rounds", "scripts", "notes"] {
                 std::fs::create_dir_all(d.join("work").join(sub)).map_err(|e| e.to_string())?;
             }
@@ -976,7 +1003,9 @@ impl Runner {
         if t.kind == Kind::Main && !failed_hard && t.handed_in.is_some() && t.refused.is_none() {
             // one retry: the fixed message, 5 minutes, the phase's money left
             let err = first_error(&res.1);
-            let prompt = fill(&std::fs::read_to_string(self.root.join("prompts/check-failed.txt")).unwrap_or_default(), &[("error", err)]);
+            let mut vals = deal_words(&self.deal);
+            vals.push(("error", err));
+            let prompt = fill(&std::fs::read_to_string(self.root.join("prompts/check-failed.txt")).unwrap_or_default(), &vals);
             let mut r = self.new_turn(t.slot, &t.phase.clone(), Kind::Retry, prompt, self.deal.retry_s, t.limit_usd);
             r.resume = true;
             r.voids = t.voids;
@@ -1277,7 +1306,7 @@ impl Runner {
                 self.sides[i].label = Some("house".into());
             }
         }
-        let task = std::fs::read_to_string(self.root.join("pack/TASK.md")).map_err(|e| e.to_string())?;
+        let task = fill(&std::fs::read_to_string(self.root.join("pack/TASK.md")).map_err(|e| e.to_string())?, &deal_words(&self.deal));
         let first = std::fs::read_to_string(self.root.join("prompts/first.txt")).map_err(|e| e.to_string())?;
         // the build
         self.phase_no = 0;
@@ -1350,7 +1379,7 @@ impl Runner {
                         ("next", (k + 1).to_string()),
                         ("next_side", if next_west == i { "west".into() } else { "east".into() }),
                         ("minutes", format!("{}", (self.deal.brk.0 / 60.0 * 10.0).round() / 10.0)),
-                        ("usd", format!("{}", self.deal.brk.1)),
+                        ("usd", usd_words(self.deal.brk.1)),
                     ],
                 );
                 turns.push(self.new_turn(i, &format!("break-{k}"), Kind::Main, p, self.deal.brk.0, self.deal.brk.1));
