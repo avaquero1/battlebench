@@ -122,7 +122,7 @@
   const sides = D.sides;
   const nameOf = (s) => sides[s].name;
   const date = (D.ended || D.created || "").slice(0, 10);
-  $("meta").textContent = [D.test ? "test deal" : "bb1", `Match ${D.id}`, date].filter(Boolean).join(" · ");
+  $("meta").textContent = [D.test ? "test deal" : "bb1", `Match ${D.id}`, date, D.environment].filter(Boolean).join(" · ");
   document.title = `${nameOf(0)} vs ${nameOf(1)} · Battle Bench`;
   $("app").hidden = false;
 

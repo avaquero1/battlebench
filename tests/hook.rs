@@ -89,7 +89,9 @@ fn the_hook_holds_the_start_and_pauses_and_resumes_a_metered_side() {
     assert!(std::fs::read_to_string(out.join("sides/A/phases/build/prompt-1.txt")).unwrap().ends_with(&task));
     // and its TOOLS.md lists the house bots of this copy of the code
     let tools = std::fs::read_to_string(repo().join("pack/TOOLS.md")).unwrap();
-    assert_eq!(std::fs::read_to_string(out.join("sides/A/work/TOOLS.md")).unwrap(), battlebench::pack::tools_md(&tools));
+    // (and, with `tsc` only when the box has it, as the match's record says)
+    let tsc = serde_json::from_str::<Value>(&std::fs::read_to_string(out.join("match.json")).unwrap()).unwrap()["environment"]["tsc"] == true;
+    assert_eq!(std::fs::read_to_string(out.join("sides/A/work/TOOLS.md")).unwrap(), battlebench::pack::tools_md_for(&tools, tsc));
 
     // what the hook was given: precheck (twice) with the sides, which is metered, and the deal
     let ev = |e: &str| log.iter().filter(|x| x["event"] == e).cloned().collect::<Vec<_>>();

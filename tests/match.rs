@@ -126,6 +126,19 @@ fn a_whole_match_with_stand_ins_on_both_sides() {
             assert_eq!(caps["seen"][s]["memory.max"], "4294967296", "{caps}");
         }
     }
+    // what it ran on (a workbench image or the host's /usr, with or without tsc, caps or none) is in both records, and
+    // a side's TOOLS.md promises `tsc` only when the box has it
+    let env = &json(&out.join("match.json"))["environment"];
+    assert_eq!(&r["environment"], env, "result.json says what the match ran on");
+    assert_eq!(env["arena_caps"], caps["how"], "{env}");
+    let words = env["words"].as_str().unwrap();
+    assert!(words.contains(if env["tsc"] == true { "· tsc ·" } else { "· no tsc ·" }), "{words}");
+    assert!(words.contains(if caps["how"] == "systemd" { "arena caps systemd" } else { "no arena caps" }), "{words}");
+    assert!(env["image"].is_string() == words.starts_with("workbench image"), "{words}");
+    for s in ["A", "B"] {
+        let tools = std::fs::read_to_string(out.join("sides").join(s).join("work/TOOLS.md")).unwrap();
+        assert_eq!(tools.contains("- `tsc`"), env["tsc"] == true, "TOOLS.md and the box's tsc ({words})");
+    }
 }
 
 #[test]
