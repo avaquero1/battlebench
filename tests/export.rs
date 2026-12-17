@@ -49,7 +49,7 @@ fn an_export_of_head_passes_and_a_planted_private_file_fails() {
     let ip = format!("{}.{}.{}.{}", 192, 168, 1, 20);
     let mut plants: Vec<(String, String, &str)> = vec![
         (format!("{}-step1.md", "HANDOFF"), "notes\n".into(), "not in release/public.txt"),
-        ("evidence/run.txt".into(), "log\n".into(), "a private path"),
+        (format!("{}/run.txt", "evidence"), "log\n".into(), "a private path"),
         ("lanes/plan/claude/lane.json".into(), "{}\n".into(), "a private path"),
         ("src/planted.rs".into(), format!("// see {home}\n"), "home folder"),
         ("pack/planted.md".into(), format!("write to {mail}\n"), "e-mail address"),
