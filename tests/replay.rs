@@ -40,7 +40,8 @@ fn a_changed_record_is_caught() {
     let rec = play(&rules, &map, ["seeker", "sentry"], 5, 1).unwrap();
     let dir = tmp("replay-tampered");
     write(&dir, &rec, Pov::Neutral).unwrap();
-    let t = std::fs::read_to_string(dir.join("ticks.csv")).unwrap().replacen(",100,", ",99,", 1);
+    let full = format!(",{},", rules.armour);
+    let t = std::fs::read_to_string(dir.join("ticks.csv")).unwrap().replacen(&full, ",99,", 1);
     std::fs::write(dir.join("ticks.csv"), t).unwrap();
     let res = replay(&dir).unwrap();
     assert!(res.iter().any(|(n, same)| n == "ticks.csv" && !same));

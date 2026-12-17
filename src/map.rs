@@ -27,6 +27,46 @@ pub struct MapStats {
     pub centre_block: bool,
 }
 
+/// The numbers of the map recipe (design 3.1) and its checks (3.2). Step 3 tunes them; `Recipe::BB1` is what `generate`
+/// and `check` use.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Recipe {
+    pub pieces: (i64, i64),      // wall pieces in the west half, each with its twin (inclusive range)
+    pub centre_block: (u64, u64), // chance of the 2 x 2 centre block, num / den
+    pub cover: (i64, i64),       // walls, tenths of a percent of all tiles (inclusive)
+    pub open: (i64, i64),        // sampled open-tile pairs that see each other, tenths of a percent (inclusive)
+    pub path_min: i64,           // tiles between the starts
+}
+
+impl Recipe {
+    // step 3: the cover band was 11-19%; the recipe never makes more than about 15% (tuning.md)
+    pub const BB1: Recipe = Recipe { pieces: (7, 10), centre_block: (1, 2), cover: (110, 160), open: (300, 600), path_min: 30 };
+
+    /// This recipe with some numbers changed, for tuning: `"pieces=9-12,centre=1/2,cover=110-190,open=300-600,path=30"`.
+    pub fn with(&self, spec: &str) -> Result<Recipe, String> {
+        let mut r = self.clone();
+        for kv in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let (k, v) = kv.split_once('=').ok_or_else(|| format!("{kv:?}: expected key=value"))?;
+            let pair = |sep: char| -> Result<(i64, i64), String> {
+                let (a, b) = v.split_once(sep).ok_or_else(|| format!("{k}: expected a{sep}b"))?;
+                Ok((a.parse().map_err(|_| format!("{k}: {a:?}"))?, b.parse().map_err(|_| format!("{k}: {b:?}"))?))
+            };
+            match k {
+                "pieces" => r.pieces = pair('-')?,
+                "centre" => {
+                    let (a, b) = pair('/')?;
+                    r.centre_block = (a as u64, b as u64);
+                }
+                "cover" => r.cover = pair('-')?,
+                "open" => r.open = pair('-')?,
+                "path" => r.path_min = v.parse().map_err(|_| format!("path: {v:?}"))?,
+                _ => return Err(format!("unknown recipe key {k:?}")),
+            }
+        }
+        Ok(r)
+    }
+}
+
 const FINAL: (i64, i64, i64, i64) = (17, 9, 23, 15); // the zone's last square, tiles x1, y1, x2, y2 (exclusive ends)
 const CENTRE_BLOCK: [(i64, i64); 4] = [(19, 11), (20, 11), (19, 12), (20, 12)];
 const PAIRS: usize = 400;
@@ -186,7 +226,7 @@ fn piece(rng: &mut Rng) -> (&'static str, Vec<(i64, i64)>) {
 }
 
 /// One candidate map from the stream (no checks).
-fn draw(rules: &Rules, rng: &mut Rng) -> Map {
+fn draw(rules: &Rules, recipe: &Recipe, rng: &mut Rng) -> Map {
     let mut m = Map::empty(rules);
     let (w, h) = (m.width, m.height);
     let sy = rng.range(4, h - 5);
@@ -207,10 +247,10 @@ fn draw(rules: &Rules, rng: &mut Rng) -> Map {
         }
     }
     let mut walls: Vec<(i64, i64)> = Vec::new();
-    if rng.chance(1, 2) {
+    if rng.chance(recipe.centre_block.0, recipe.centre_block.1) {
         walls.extend(CENTRE_BLOCK);
     }
-    let target = rng.range(7, 10);
+    let target = rng.range(recipe.pieces.0, recipe.pieces.1);
     let (mut placed, mut tries) = (0, 0);
     while placed < target && tries < 600 {
         tries += 1;
@@ -247,15 +287,20 @@ fn draw(rules: &Rules, rng: &mut Rng) -> Map {
 
 /// The map of a seed: the first draw of the seed's stream that passes every check (design 3.1, step 6).
 pub fn generate(rules: &Rules, seed: u64) -> Map {
+    generate_with(rules, &Recipe::BB1, seed)
+}
+
+/// The same with another recipe (tuning).
+pub fn generate_with(rules: &Rules, recipe: &Recipe, seed: u64) -> Map {
     let mut rng = Rng::new(derive(seed, "map"));
     for d in 0..100_000u32 {
-        let mut m = draw(rules, &mut rng);
+        let mut m = draw(rules, recipe, &mut rng);
         // cheap rejects first; check() repeats them
         let cover = m.wall_count() * 1000 / (m.width * m.height);
-        if !(110..=190).contains(&cover) {
+        if !(recipe.cover.0..=recipe.cover.1).contains(&cover) {
             continue;
         }
-        if check(rules, &m).is_ok() {
+        if check_with(rules, recipe, &m).is_ok() {
             m.seed = Some(seed);
             m.draw = d;
             return m;
@@ -311,6 +356,11 @@ pub fn path_len(m: &Map, a: (i64, i64), b: (i64, i64)) -> i64 {
 
 /// The checks of design 3.2. Ok with what they measured, or the first rule the map breaks.
 pub fn check(rules: &Rules, m: &Map) -> Result<MapStats, String> {
+    check_with(rules, &Recipe::BB1, m)
+}
+
+/// The same with another recipe's bands (tuning).
+pub fn check_with(rules: &Rules, recipe: &Recipe, m: &Map) -> Result<MapStats, String> {
     if m.width != rules.width || m.height != rules.height {
         return Err("size".into());
     }
@@ -353,10 +403,10 @@ pub fn check(rules: &Rules, m: &Map) -> Result<MapStats, String> {
             }
         }
     }
-    // Cover: walls on 11-19% of the tiles.
+    // Cover: walls on 11-16% of the tiles (the recipe's band).
     let tiles = m.width * m.height;
     let cover = m.wall_count() * 1000 / tiles;
-    if !(110..=190).contains(&cover) {
+    if !(recipe.cover.0..=recipe.cover.1).contains(&cover) {
         return Err(format!("cover {}.{}%", cover / 10, cover % 10));
     }
     // Passable: every open tile can be reached from both starts. A tank (radius 0.45) at an open tile's centre touches
@@ -369,12 +419,13 @@ pub fn check(rules: &Rules, m: &Map) -> Result<MapStats, String> {
             return Err(format!("{} open tiles can't be reached from start {slot}", open_tiles - reach));
         }
     }
-    // The starts can't see each other, and the path between them is at least 30 tiles.
+    // The starts can't see each other, and the path between them is at least 30 tiles (always true: they are 33 columns
+    // apart; kept as a floor, see tuning.md).
     if sight(m, m.starts[0], m.starts[1]) {
         return Err("the starts see each other".into());
     }
     let path = path_len(m, m.start_tile(0), m.start_tile(1));
-    if path < 30 {
+    if path < recipe.path_min {
         return Err(format!("path between starts is {path} tiles"));
     }
     // Not a maze: 30-60% of a fixed sample of open-tile pairs see each other.
@@ -392,7 +443,7 @@ pub fn check(rules: &Rules, m: &Map) -> Result<MapStats, String> {
         }
     }
     let open = seen * 1000 / PAIRS as i64;
-    if !(300..=600).contains(&open) {
+    if !(recipe.open.0..=recipe.open.1).contains(&open) {
         return Err(format!("openness {}.{}%", open / 10, open % 10));
     }
     Ok(MapStats { cover_pct10: cover, open_pct10: open, path, centre_block: block == 4 })

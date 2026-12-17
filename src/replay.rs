@@ -27,11 +27,11 @@ pub fn replay(dir: &Path) -> Result<Vec<(String, bool)>, String> {
         }
     }
     let mk = |n: &str, side: &str| -> Result<Box<dyn crate::api::Controller>, String> {
-        if n.starts_with("js:") {
-            // a script: the copy beside the record, checked against the hash in its name
+        if let Some((_, hash)) = n.split_once(':') {
+            // a script (`js:` or a house bot's name, then its hash): the copy beside the record, checked against the hash
             let p = dir.join("scripts").join(format!("{side}.js"));
             let src = std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-            if Script::hash_name(&src) != n {
+            if Script::hash_name(&src)[3..] != *hash {
                 return Err(format!("{} is not the script {n} that played", p.display()));
             }
             return Ok(Box::new(Script::new(n, &src, Limits::BB1)));

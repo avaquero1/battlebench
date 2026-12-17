@@ -1,5 +1,5 @@
 //! The numbers of design 1.12, in the engine's integer units: positions in thousandths of a tile ("milli"), headings in
-//! tenths of a degree, speeds in milli per tick. Step 3 tunes them; `Rules::BB1` is the draft.
+//! tenths of a degree, speeds in milli per tick. Step 3 tuned them against the house bots (tuning.md).
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rules {
@@ -28,27 +28,45 @@ pub struct Rules {
 
 pub const TILE: i64 = 1000;
 
+/// A decimal like "0.45" or "-3" as a whole number of 10^-places: fixed("0.45", 3) = 450. Exact, no floats.
+pub fn fixed(s: &str, places: u32) -> Result<i64, String> {
+    let bad = || format!("not a decimal with at most {places} places: {s:?}");
+    let (neg, t) = match s.strip_prefix('-') {
+        Some(t) => (true, t),
+        None => (false, s),
+    };
+    let (int, frac) = t.split_once('.').unwrap_or((t, ""));
+    if int.is_empty() && frac.is_empty() || frac.len() > places as usize || !(int.chars().chain(frac.chars())).all(|c| c.is_ascii_digit()) {
+        return Err(bad());
+    }
+    let mut v: i64 = if int.is_empty() { 0 } else { int.parse().map_err(|_| bad())? };
+    for i in 0..places as usize {
+        v = v * 10 + frac.as_bytes().get(i).map(|b| (b - b'0') as i64).unwrap_or(0);
+    }
+    Ok(if neg { -v } else { v })
+}
+
 impl Rules {
     pub const BB1: Rules = Rules {
         width: 40,
         height: 24,
         max_ticks: 1800,
         tank_radius: 450,
-        armour: 100,
+        armour: 140, // step 3: was 100 (tuning.md)
         speed_ahead: 100,
         speed_reverse: 50,
         accel: 10,
         decel: 20,
         hull_turn: 30,
         turret_turn: 60,
-        reload: 20,
+        reload: 40, // step 3: was 20 (tuning.md)
         shell_speed: 400,
         shell_substeps: 4,
         shell_radius: 100,
         muzzle: 600,
         damage: 10,
-        zone_start: 900,
-        zone_end: 1500,
+        zone_start: 850, // step 3: was 900
+        zone_end: 1450,  // step 3: was 1500
         zone_final: [17_000, 9_000, 23_000, 15_000],
         zone_damage: 1,
     };
@@ -74,6 +92,50 @@ impl Rules {
     /// The 180° turn about the arena's centre.
     pub fn rot(&self, x: i64, y: i64) -> (i64, i64) {
         (self.w_milli() - x, self.h_milli() - y)
+    }
+
+    /// These rules with some numbers changed, for tuning: `"reload=15,shell_speed=0.5,zone_final=16:8:24:16"`. Values are
+    /// in the units of design 1.12 (tiles, tiles per tick, degrees, ticks), as `to_json` writes them.
+    pub fn with(&self, spec: &str) -> Result<Rules, String> {
+        let mut r = self.clone();
+        for kv in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let (k, v) = kv.split_once('=').ok_or_else(|| format!("{kv:?}: expected key=value"))?;
+            let m = || fixed(v, 3);
+            let d = || fixed(v, 1).map(|x| x as i32);
+            let n = || v.parse::<i64>().map_err(|_| format!("{k}: not a whole number: {v:?}"));
+            match k {
+                "max_ticks" => r.max_ticks = n()? as u32,
+                "tank_radius" => r.tank_radius = m()?,
+                "armour" => r.armour = n()? as i32,
+                "speed_ahead" => r.speed_ahead = m()?,
+                "speed_reverse" => r.speed_reverse = m()?,
+                "accel" => r.accel = m()?,
+                "decel" => r.decel = m()?,
+                "hull_turn" => r.hull_turn = d()?,
+                "turret_turn" => r.turret_turn = d()?,
+                "reload" => r.reload = n()? as i32,
+                "shell_speed" => r.shell_speed = m()?,
+                "shell_radius" => r.shell_radius = m()?,
+                "muzzle" => r.muzzle = m()?,
+                "damage" => r.damage = n()? as i32,
+                "zone_start" => r.zone_start = n()? as u32,
+                "zone_end" => r.zone_end = n()? as u32,
+                "zone_damage" => r.zone_damage = n()? as i32,
+                "zone_final" => {
+                    let p: Vec<i64> = v.split(':').map(|x| fixed(x, 3)).collect::<Result<_, _>>()?;
+                    r.zone_final = p.try_into().map_err(|_| "zone_final needs x1:y1:x2:y2".to_string())?;
+                }
+                _ => return Err(format!("unknown rule {k:?}")),
+            }
+        }
+        if r.shell_speed % r.shell_substeps != 0 {
+            return Err("shell_speed must split into 4 equal sub-steps (a multiple of 0.004)".into());
+        }
+        let [x1, y1, x2, y2] = r.zone_final;
+        if x1 + x2 != r.w_milli() || y1 + y2 != r.h_milli() || x1 >= x2 || y1 >= y2 {
+            return Err("zone_final must be centred on the arena".into());
+        }
+        Ok(r)
     }
 
     /// The rules as JSON, for map.json and the replay.

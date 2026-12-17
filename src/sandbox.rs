@@ -609,16 +609,26 @@ impl Core {
     }
 }
 
-/// A controller from a name: a Rust test bot (`seeker`), or a path to a `.js` file. Also returns the script's bytes.
+/// A controller from a name: a house bot (`hunter`), a trick bot, a Rust test bot (`seeker`), or a path to a `.js` file. Also returns the script's bytes.
 pub fn controller(spec: &str) -> Result<(Box<dyn Controller>, Option<Vec<u8>>), String> {
     if spec.ends_with(".js") || spec.contains('/') {
         let src = std::fs::read(spec).map_err(|e| format!("{spec}: {e}"))?;
         let name = Script::hash_name(&src);
         return Ok((Box::new(Script::new(&name, &src, Limits::BB1)), Some(src)));
     }
-    crate::bots::by_name(spec)
-        .map(|b| (b, None))
-        .ok_or_else(|| format!("unknown bot {spec:?} (have: {}, or a path to a .js file)", crate::bots::NAMES.join(", ")))
+    if let Some(src) = crate::house::source(spec) {
+        let src = src.into_bytes();
+        let name = format!("{spec}:{}", &Script::hash_name(&src)[3..]);
+        return Ok((Box::new(Script::new(&name, &src, Limits::BB1)), Some(src)));
+    }
+    crate::bots::by_name(spec).map(|b| (b, None)).ok_or_else(|| {
+        format!(
+            "unknown bot {spec:?} (have: {}, {}, {}, or a path to a .js file)",
+            crate::house::HOUSE.join(", "),
+            crate::house::TRICKS.join(", "),
+            crate::bots::NAMES.join(", ")
+        )
+    })
 }
 
 /// The game as the script's `setup(game)` gets it.

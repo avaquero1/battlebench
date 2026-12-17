@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use battlebench::engine::Battle;
-use battlebench::map::{check, generate};
+use battlebench::map::{check_with, generate_with, Recipe};
 use battlebench::record::{self, Pov};
 use battlebench::rules::Rules;
 use battlebench::{bots, replay, sandbox, show};
@@ -30,7 +30,10 @@ battlebench (bb1): the engine core and the script sandbox
                                          The text picture of a record after tick T (also: battlebench arena show).
   battlebench map --seed N [--json]      A map from a seed, its checks and its picture (also: battlebench arena map).
   battlebench maps [--from N] [--count C] Generates and checks C maps; prints draws, cover and openness.
-  battlebench bots                       The Rust test bots.
+  battlebench series [--bots a,b,..] [--pairs ladder|all|self|a:b,..] [--maps N] [--from S] [--threads 3] [--jsonl FILE]
+                                         Many battles in one process, on maps S..S+N, both sides each; prints the table.
+                                         --rules k=v,.. and --recipe k=v,.. change the numbers (tuning; also for map/maps).
+  battlebench bots                       The house bots (JS), the trick bots and the Rust test bots.
   battlebench calibrate [--tick-ops N] [--maps M]
                                          What the ops budget buys (a full-arena path search) and how fast battles run.
 
@@ -58,8 +61,57 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
     }
     let cmd = args.first().cloned().unwrap_or_default();
     let rest = &args[1.min(args.len())..];
-    let rules = Rules::BB1;
+    let rules = match arg(rest, "--rules") {
+        Some(spec) => Rules::BB1.with(&spec)?,
+        None => Rules::BB1,
+    };
+    let recipe = match arg(rest, "--recipe") {
+        Some(spec) => Recipe::BB1.with(&spec)?,
+        None => Recipe::BB1,
+    };
     match cmd.as_str() {
+        "series" => {
+            let bots: Vec<String> = arg(rest, "--bots").unwrap_or(battlebench::house::HOUSE.join(",")).split(',').map(String::from).collect();
+            let pairs: Vec<(String, String)> = match arg(rest, "--pairs").as_deref().unwrap_or("ladder") {
+                "ladder" => bots.windows(2).map(|w| (w[1].clone(), w[0].clone())).collect(),
+                "all" => (0..bots.len()).flat_map(|i| (0..i).map(move |j| (i, j))).map(|(i, j)| (bots[i].clone(), bots[j].clone())).collect(),
+                "self" => bots.iter().map(|b| (b.clone(), b.clone())).collect(),
+                list => list.split(',').map(|p| p.split_once(':').map(|(a, b)| (a.to_string(), b.to_string())).ok_or(format!("pair {p:?}: a:b"))).collect::<Result<_, _>>()?,
+            };
+            let from = arg(rest, "--from").map(|s| num(&s)).transpose()?.unwrap_or(1000);
+            let count = arg(rest, "--maps").map(|s| num(&s)).transpose()?.unwrap_or(50);
+            let threads = arg(rest, "--threads").map(|s| num(&s)).transpose()?.unwrap_or(3) as usize;
+            if threads > 3 {
+                return Err("at most 3 battles at once (step 3's machine rule)".into());
+            }
+            let maps: Vec<u64> = (from..from + count).collect();
+            let jsonl = arg(rest, "--jsonl").map(PathBuf::from);
+            let sink = std::sync::Mutex::new(match &jsonl {
+                Some(p) => Some(std::fs::File::create(p).map_err(|e| format!("{}: {e}", p.display()))?),
+                None => None,
+            });
+            let t0 = std::time::Instant::now();
+            let done = std::sync::atomic::AtomicUsize::new(0);
+            let total = pairs.len() * maps.len() * 2;
+            let games = battlebench::series::run(&rules, &recipe, &pairs, &maps, threads, &|g| {
+                if let Some(f) = sink.lock().unwrap().as_mut() {
+                    let _ = writeln!(f, "{}", g.json());
+                }
+                let n = done.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                if n % 100 == 0 {
+                    eprintln!("{n}/{total} battles, {:.0} s", t0.elapsed().as_secs_f64());
+                }
+            })?;
+            if rules != Rules::BB1 {
+                sayln!("rules: {}", rules.to_json());
+            }
+            if recipe != Recipe::BB1 {
+                sayln!("recipe: {recipe:?}");
+            }
+            sayln!("maps {from}..{} ({count}), both sides each; {:.0} s on {threads} threads", from + count - 1, t0.elapsed().as_secs_f64());
+            say!("{}", battlebench::series::report(&games));
+            Ok(())
+        }
         "battle" => {
             let west = arg(rest, "--west").ok_or("--west BOT is needed")?;
             let east = arg(rest, "--east").ok_or("--east BOT is needed")?;
@@ -67,7 +119,10 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
             let map_seed = arg(rest, "--map-seed").map(|s| num(&s)).transpose()?.unwrap_or(seed);
             let round = arg(rest, "--round").map(|s| num(&s)).transpose()?.unwrap_or(1) as u32;
             let out = PathBuf::from(arg(rest, "--out").unwrap_or(format!("out/battle-{seed}")));
-            let map = generate(&rules, map_seed);
+            if recipe != Recipe::BB1 {
+                return Err("--recipe is for series and map only (a record's map must be what its seed makes)".into());
+            }
+            let map = generate_with(&rules, &recipe, map_seed);
             let (w, wsrc) = sandbox::controller(&west)?;
             let (e, esrc) = sandbox::controller(&east)?;
             let t0 = std::time::Instant::now();
@@ -115,12 +170,12 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
         }
         "map" => {
             let seed = num(&arg(rest, "--seed").ok_or("--seed N is needed")?)?;
-            let map = generate(&rules, seed);
+            let map = generate_with(&rules, &recipe, seed);
             if rest.iter().any(|a| a == "--json") {
                 sayln!("{}", record::map_json_of(&map, &rules.to_json()));
                 return Ok(());
             }
-            let st = check(&rules, &map)?;
+            let st = check_with(&rules, &recipe, &map)?;
             sayln!(
                 "map seed {seed} (draw {}): walls {}.{}%, open sight {}.{}%, start path {} tiles, centre block {}",
                 map.draw,
@@ -139,8 +194,8 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
             let count = arg(rest, "--count").map(|s| num(&s)).transpose()?.unwrap_or(100);
             let (mut draws, mut worst, mut failed) = (0u64, 0u32, 0u64);
             for seed in from..from + count {
-                let m = generate(&rules, seed);
-                if let Err(e) = check(&rules, &m) {
+                let m = generate_with(&rules, &recipe, seed);
+                if let Err(e) = check_with(&rules, &recipe, &m) {
                     sayln!("seed {seed}: {e}");
                     failed += 1;
                 }
@@ -160,7 +215,7 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
             Ok(())
         }
         "bots" => {
-            sayln!("{}", bots::NAMES.join("\n"));
+            sayln!("house: {}\ntricks: {}\nrust: {}", battlebench::house::HOUSE.join(", "), battlebench::house::TRICKS.join(", "), bots::NAMES.join(", "));
             Ok(())
         }
         _ => Err(USAGE.into()),
