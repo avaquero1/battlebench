@@ -302,6 +302,8 @@ struct Hold {
     why: String,
     phase: String,
     next_ask: Instant,
+    /// A hold from a lane (the plan's window ran out): with no hook answer it ends at this time (unix), not at once.
+    until: Option<f64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -383,6 +385,9 @@ pub struct Runner {
     meter_at: Instant,
     held: Option<Hold>,
     holds: Vec<Value>,
+    /// A lane's proxy saw the plan's usage window run out (a `plan-limit` line with `hold`): the match is held at the
+    /// next look (run_turns), with the reason and the window's reset time when the provider gave one.
+    lane_hold: Option<(String, Option<f64>)>,
     /// 0 in the build, k in break k (for the time a hold's match has left).
     phase_no: u32,
 }
@@ -494,7 +499,7 @@ impl Runner {
             });
         }
         let pack_tank = std::fs::read(root.join("pack/tank.js")).map_err(|e| e.to_string())?;
-        Ok(Runner { root, cfg, exe, out, id, deal, prices, prices_file, sides, log, hook, secrets, pack_tank, pauses: 0, meter_at: Instant::now(), held: None, holds: vec![], phase_no: 0 })
+        Ok(Runner { root, cfg, exe, out, id, deal, prices, prices_file, sides, log, hook, secrets, pack_tank, pauses: 0, meter_at: Instant::now(), held: None, holds: vec![], lane_hold: None, phase_no: 0 })
     }
 
     fn rel(&self, p: &Path) -> String {
@@ -914,8 +919,15 @@ impl Runner {
             self.cut(t, "void");
         } else if t.sum.plan_limits > t.plan_limit_seen {
             t.plan_limit_seen = t.sum.plan_limits;
-            self.pauses += 1;
-            self.pause(t, "a provider usage limit (the lane's proxy saw it)");
+            let pl = t.sum.plan_limit.clone().unwrap_or_default();
+            if pl["hold"] == true {
+                // the plan's window is empty: our limit, not the model's (design 5.6), so the whole match holds
+                let why = format!("the plan's usage window ({})", pl["why"].as_str().unwrap_or("the lane's proxy saw it"));
+                self.lane_hold.get_or_insert((why, pl["reset_unix"].as_f64()));
+            } else {
+                self.pauses += 1;
+                self.pause(t, "a provider usage limit (the lane's proxy saw it)");
+            }
         } else if t.sum.limit || t.sum.usd >= t.limit_usd {
             self.cut(t, "money");
         } else if self.running_s(t) >= t.limit_s {
@@ -969,6 +981,10 @@ impl Runner {
             }
             t.pause_follow = false;
             self.log(&format!("side {} {}: resumed after a pause ({why}, {:.1} s)", SIDE_NAMES[t.slot], t.phase, since.elapsed().as_secs_f64()));
+            // a plan limit its lane wrote while it was being stopped was this pause's or hold's, not a new one
+            let tp = self.sides[t.slot].lane.as_ref().and_then(|l| l.test_price().cloned());
+            t.sum = sum_ledger(&std::fs::read_to_string(self.ledger_of(t)).unwrap_or_default(), &self.prices, tp.as_ref());
+            t.plan_limit_seen = t.sum.plan_limits;
             // a turn held before its first launch starts with its own message
             if t.launches > 0 {
                 t.prompt = std::fs::read_to_string(self.root.join("prompts/resume-pause.txt")).unwrap_or_default();
@@ -1076,6 +1092,14 @@ impl Runner {
             if all {
                 break;
             }
+            if let Some((why, reset)) = self.lane_hold.take() {
+                if self.held.is_none() {
+                    self.hold(&mut turns, &why);
+                    if let Some(h) = &mut self.held {
+                        h.until = Some(reset.unwrap_or(h.since_unix + LANE_HOLD_RETRY_S));
+                    }
+                }
+            }
             self.meter(&mut turns, false)?;
             self.pauses_together(&mut turns)?;
             std::thread::sleep(Duration::from_millis(200));
@@ -1087,11 +1111,12 @@ impl Runner {
     /// the match (see `hold`); `pause` pauses the metered turns until the hook says `ok` (pauses_together then pauses
     /// the other side too). While the match is held, the hook is asked `hold` instead. `now` asks at once.
     fn meter(&mut self, turns: &mut [Turn], now: bool) -> Result<(), String> {
-        if self.hook.is_none() {
-            return Ok(());
-        }
+        // a hold from a lane is checked with no hook too (it then waits for the window's reset)
         if self.held.is_some() {
             return self.hold_check(turns);
+        }
+        if self.hook.is_none() {
+            return Ok(());
         }
         if !now && self.meter_at.elapsed().as_secs_f64() < self.deal.meter_every_s {
             return Ok(());
@@ -1157,7 +1182,7 @@ impl Runner {
                 self.cut(t, "hold");
             }
         }
-        self.held = Some(Hold { since: Instant::now(), since_unix: now_unix(), from: iso_now(), why: why.into(), phase, next_ask: Instant::now() });
+        self.held = Some(Hold { since: Instant::now(), since_unix: now_unix(), from: iso_now(), why: why.into(), phase, next_ask: Instant::now(), until: None });
     }
 
     /// While held: once every held lane has stopped, asks the hook `hold` (every `retry_s` it gives). `wait` keeps
@@ -1171,8 +1196,15 @@ impl Runner {
         if h.since.elapsed().as_secs_f64() > self.deal.hold_max_s {
             return Err(format!("the match was held longer than the deal's hold_max_s ({} s): {}", self.deal.hold_max_s, h.why));
         }
-        let input = json!({"match": self.id, "phase": h.phase, "why": h.why, "held_since_unix": h.since_unix, "left_s": self.left_s(turns).round()});
-        let ans = self.hook("hold", &input);
+        let input = json!({"match": self.id, "phase": h.phase, "why": h.why, "held_since_unix": h.since_unix, "left_s": self.left_s(turns).round(), "lane": h.until.is_some(), "until_unix": h.until});
+        let until = h.until;
+        let mut ans = self.hook("hold", &input);
+        // a lane's hold with no hook answer waits for the window's reset (or LANE_HOLD_RETRY_S), then tries again
+        if let (None, Some(u)) = (&ans, until) {
+            if now_unix() < u {
+                ans = Some(json!({"wait": "the plan's usage window is empty (no hook to read its meter)", "retry_s": (u - now_unix()).clamp(1.0, 60.0)}));
+            }
+        }
         let _ = std::fs::OpenOptions::new().create(true).append(true).open(self.out.join("meter.jsonl")).and_then(|mut f| writeln!(f, "{}", json!({"t": iso_now(), "event": "hold", "answer": ans})));
         if let Some(a) = ans.as_ref().filter(|a| a["wait"].is_string()) {
             let retry = a["retry_s"].as_f64().unwrap_or(60.0).max(1.0);
@@ -1423,6 +1455,55 @@ impl Runner {
         Ok(v)
     }
 
+    /// The real charge of a side on a plan with a usage window (design 5.3): its share of the window, from the meter
+    /// readings its lane wrote before and after each turn (`meter` ledger lines: `used_pct` and the window's
+    /// `window_end`). The match's use is the rise of the used percentage between readings in time order (a reading in
+    /// a new window counts what that window had used so far). Both sides' turns run at once on the same window, so the
+    /// use is split between the metered sides by their output tokens times the lane's `window_weight` for the model (how
+    /// much of the window one output token of it takes, relative; measured). None for a side with no readings.
+    fn window_shares(&self) -> Vec<Value> {
+        let mut readings: Vec<(String, f64, Value)> = vec![];
+        let mut weights = vec![0.0; self.sides.len()];
+        for (i, s) in self.sides.iter().enumerate() {
+            let mut last: BTreeMap<String, &Value> = BTreeMap::new();
+            for p in &s.phases {
+                last.insert(p["phase"].as_str().unwrap_or("").into(), p);
+                for m in p["ledger"]["meters"].as_array().into_iter().flatten() {
+                    if let (Some(t), Some(u)) = (m["t"].as_str(), m["used_pct"].as_f64()) {
+                        readings.push((t.into(), u, m["window_end"].clone()));
+                    }
+                }
+            }
+            let out: f64 = last.values().map(|p| p["ledger"]["tokens"]["output"].as_f64().unwrap_or(0.0)).sum();
+            let model = match &s.spec {
+                SideSpec::Lane { model, .. } => model.clone(),
+                _ => String::new(),
+            };
+            let w = s.lane.as_ref().and_then(|l| l.v["window_weight"][&model].as_f64()).unwrap_or(1.0);
+            weights[i] = out * w;
+        }
+        readings.sort_by(|a, b| a.0.cmp(&b.0));
+        readings.dedup_by(|a, b| a.0 == b.0);
+        let mut used = 0.0;
+        for w in readings.windows(2) {
+            used += if w[1].2 == w[0].2 { (w[1].1 - w[0].1).max(0.0) } else { w[1].1 };
+        }
+        let metered: Vec<bool> = self.sides.iter().map(|s| s.phases.iter().any(|p| p["ledger"]["meters"].as_array().is_some_and(|a| !a.is_empty()))).collect();
+        let total: f64 = weights.iter().zip(&metered).filter(|(_, &m)| m).map(|(w, _)| w).sum();
+        let n = metered.iter().filter(|&&m| m).count().max(1) as f64;
+        (0..self.sides.len()).map(|i| {
+            if !metered[i] {
+                return Value::Null;
+            }
+            let share = if total > 0.0 { used * weights[i] / total } else { used / n };
+            json!({
+                "pct": (share * 10.0).round() / 10.0, "match_pct": (used * 10.0).round() / 10.0, "readings": readings.len(),
+                "first": readings.first().map(|r| r.1), "last": readings.last().map(|r| r.1),
+                "how": "the rise of the plan's used percentage between readings, split by output tokens x the lane's window_weight",
+            })
+        }).collect()
+    }
+
     fn result(&self, rounds: &[Value], score: [u32; 2], error: Option<&str>) -> Value {
         let labels: Vec<String> = self.sides.iter().map(|s| s.label.clone().unwrap_or("void".into())).collect();
         let failed = |l: &str| matches!(l, "refused" | "no-script" | "stalled");
@@ -1443,6 +1524,7 @@ impl Runner {
             json!("draw")
         };
         let mut sides = serde_json::Map::new();
+        let windows = self.window_shares();
         for (i, s) in self.sides.iter().enumerate() {
             // a retry shares its phase's ledger, so money is counted once a phase (its last row has the total)
             let mut by_phase: BTreeMap<String, f64> = BTreeMap::new();
@@ -1458,6 +1540,7 @@ impl Runner {
                 "usd": (usd * 1e4).round() / 1e4,
                 "time_s": (secs * 10.0).round() / 10.0,
                 "flags": s.flags,
+                "window": windows[i],
                 "phases": s.phases,
                 "scripts": s.scripts,
             }));
@@ -1487,6 +1570,9 @@ pub fn cgroup_limits(pid: u32) -> Value {
     let r = |f: &str| std::fs::read_to_string(d.join(f)).ok().map(|s| s.trim().to_string());
     json!({"cgroup": path.rsplit('/').next(), "cpu.max": r("cpu.max"), "memory.max": r("memory.max"), "memory.swap.max": r("memory.swap.max")})
 }
+
+/// How long a hold from a lane waits for the plan's window when neither the provider nor a hook says when it has room.
+const LANE_HOLD_RETRY_S: f64 = 300.0;
 
 /// A length of time in words: seconds, minutes or hours.
 fn span(s: f64) -> String {

@@ -47,8 +47,8 @@ pub fn price_request(row: &Value, tokens: &Map<String, Value>) -> (f64, bool) {
 }
 
 /// A ledger added up. Lines (JSONL, written by the lane; `lanes/README.md`):
-/// `request` (model, effort, tokens), `retry` (s), `limit`, `infra` (what), `refused` (why), `plan-limit` (reset),
-/// `blocked`; anything else counts as activity only.
+/// `request` (model, effort, tokens, thinking), `retry` (s), `limit`, `infra` (what), `refused` (why), `plan-limit`
+/// (reset; with `hold`, the match holds), `meter` (a plan's usage window), `blocked`; anything else counts as activity only.
 #[derive(Debug, Default, Clone)]
 pub struct Sum {
     pub usd: f64,
@@ -62,6 +62,12 @@ pub struct Sum {
     pub plan_limits: usize,
     pub unpriced: Vec<String>,
     pub efforts: Map<String, Value>,
+    /// Requests per model (every request's model is in the ledger; a side should use only its own).
+    pub models: Map<String, Value>,
+    /// Thinking tokens, where the provider counts them apart (they are also in `output`).
+    pub thinking: u64,
+    /// A plan's meter readings (`meter` lines: the lane reads the plan's usage window before and after each turn).
+    pub meters: Vec<Value>,
     pub lines: u64,
 }
 
@@ -70,6 +76,7 @@ impl Sum {
         serde_json::json!({
             "usd": (self.usd * 1e6).round() / 1e6, "requests": self.requests, "tokens": self.tokens, "retry_s": self.retry_s,
             "infra": self.infra, "refused": self.refused, "limit": self.limit, "unpriced": self.unpriced, "efforts": self.efforts,
+            "models": self.models, "thinking": self.thinking, "meters": self.meters,
         })
     }
 }
@@ -89,6 +96,9 @@ pub fn sum_ledger(text: &str, prices: &Prices, test_price: Option<&Value>) -> Su
                     let n = s.efforts.get(eff).and_then(Value::as_u64).unwrap_or(0);
                     s.efforts.insert(eff.into(), (n + 1).into());
                 }
+                let n = s.models.get(model).and_then(Value::as_u64).unwrap_or(0);
+                s.models.insert(model.into(), (n + 1).into());
+                s.thinking += e["thinking"].as_u64().unwrap_or(0);
                 let empty = Map::new();
                 let tokens = e["tokens"].as_object().unwrap_or(&empty);
                 for (k, v) in tokens {
@@ -105,6 +115,7 @@ pub fn sum_ledger(text: &str, prices: &Prices, test_price: Option<&Value>) -> Su
             "limit" => s.limit = true,
             "infra" => s.infra.push(e["what"].as_str().unwrap_or("infra").into()),
             "refused" => s.refused = s.refused.take().or(Some(e["why"].as_str().unwrap_or("refused").into())),
+            "meter" => s.meters.push(e.clone()),
             "plan-limit" => {
                 s.plan_limit = Some(e.clone());
                 s.plan_limits += 1;
