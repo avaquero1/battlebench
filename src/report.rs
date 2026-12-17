@@ -66,7 +66,7 @@ fn round1(v: f64) -> f64 {
 }
 
 /// The ratings file (bb1-ratings/1). A player with no chain of games to the zero gets no rating (`unlinked`).
-pub fn ratings_file(players: &[String], games: &[Game], fixed: &[Option<f64>], r: &Rated, zero: &str, matches: usize, extra: &BTreeMap<String, Map<String, Value>>) -> Value {
+pub fn ratings_file(players: &[String], games: &[Game], fixed: &[Option<f64>], r: &Rated, zero: &str, matches: usize, ids: Option<&[String]>, extra: &BTreeMap<String, Map<String, Value>>) -> Value {
     let link = linked(players.len(), games, fixed);
     let mut cells = Map::new();
     let mut unlinked = vec![];
@@ -104,7 +104,7 @@ pub fn ratings_file(players: &[String], games: &[Game], fixed: &[Option<f64>], r
     } else {
         vec![]
     };
-    json!({
+    let mut file = json!({
         "format": "bb1-ratings/1",
         "made_up": false,
         "fitted": crate::runner::iso_now(),
@@ -116,7 +116,14 @@ pub fn ratings_file(players: &[String], games: &[Game], fixed: &[Option<f64>], r
         "unlinked": unlinked,
         "apart": apart,
         "cells": cells,
-    })
+    });
+    // The matches the fit is from, so that a page made later can tell a file from other matches.
+    if let Some(ids) = ids {
+        let mut v = ids.to_vec();
+        v.sort();
+        file["match_ids"] = json!(v);
+    }
+    file
 }
 
 const USAGE: &str = "battlebench report [MATCH_DIR...] [--matches DIR] [--out DIR] [--name NAME] [--title T] [--house FILE]
@@ -225,7 +232,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
         }
         gauntlet_note = Some(format!("{} maps; {versions} script versions, {} played now, the rest kept ({:.0} s)", cache.maps(), cache.played, t0.elapsed().as_secs_f64()));
     }
-    let mut ratings = ratings_file(&players, &games, &fixed, &r, zero, rated, &extra);
+    let mut ratings = ratings_file(&players, &games, &fixed, &r, zero, rated, Some(&played.iter().map(|p| p.id.clone()).collect::<Vec<_>>()), &extra);
     ratings["experiments"] = json!(picked.experiments);
     ratings["mixed"] = json!(picked.experiments.len() > 1);
     ratings["left_out"] = json!(picked.left_out.iter().map(|(id, why)| json!({"id": id, "why": why})).collect::<Vec<_>>());
@@ -269,7 +276,7 @@ pub fn markdown(title: &str, cells: &BTreeMap<String, Cell>, played: &[Played], 
     )
     .unwrap();
     for n in season::experiment_notes(played, Some(ratings)) {
-        writeln!(s, "{}{n}\n", if n.starts_with("Mixed") { "**Warning.** " } else { "" }).unwrap();
+        writeln!(s, "{}{n}\n", if season::is_warning(&n) { "**Warning.** " } else { "" }).unwrap();
     }
     if played.iter().any(|p| p.test) {
         writeln!(s, "Matches on a test deal (stand-ins and house bots) have limits in seconds and made-up test prices.\n").unwrap();
@@ -332,24 +339,10 @@ pub fn markdown(title: &str, cells: &BTreeMap<String, Cell>, played: &[Played], 
         }
         writeln!(s, "\n## Cost and time per side (design 5.3)\n\n| Cell | $ per side | Build $ | Break $ | Real charge | Build time | Break time | Paused · held | Practice battles |\n|---|---|---|---|---|---|---|---|---|").unwrap();
         for (_, c) in &models {
-            let sides = c.completed.max(1) as f64;
-            writeln!(
-                s,
-                "| {} | {} | {} | {} | {} | {} | {} | {} · {} | {}{} |",
-                c.display_name(),
-                c.usd_per_side().map(money).unwrap_or("—".into()),
-                Cell::mean(&c.build_usd).map(money).unwrap_or("—".into()),
-                Cell::mean(&c.break_usd).map(money).unwrap_or("—".into()),
-                c.charge(),
-                Cell::mean(&c.build_s).map(season::minutes).unwrap_or("—".into()),
-                Cell::mean(&c.break_s).map(season::minutes).unwrap_or("—".into()),
-                season::minutes(c.paused_s / sides),
-                season::minutes(c.held_s / sides),
-                if c.practice_floor { "≥ " } else { "" },
-                thousands(c.practice as f64 / c.played.max(1) as f64),
-            )
-            .unwrap();
+            let t = season::cost_text(c);
+            writeln!(s, "| {} | {} | {} | {} | {} | {} | {} | {} · {} | {} |", c.display_name(), t.usd, t.build_usd, t.break_usd, t.charge, t.build_s, t.break_s, t.paused, t.held, t.practice).unwrap();
         }
+        writeln!(s, "\n{}", season::COST_NOTE).unwrap();
         writeln!(s).unwrap();
     }
     let rt = |k: &str| get(k, "rating").map(thousands).unwrap_or("—".into());
@@ -369,11 +362,11 @@ pub fn markdown(title: &str, cells: &BTreeMap<String, Cell>, played: &[Played], 
         .unwrap();
     }
     let diags: Vec<season::DiagText> = rows.iter().map(|(_, c)| season::diag_text(c)).collect();
-    writeln!(s, "\n### How it worked\n\n| Cell | Rating | Read the record first | Battled after the last edit | Errors · soft stops · restarts a round | Ops a tick: median · largest |\n|---|---|---|---|---|---|").unwrap();
+    writeln!(s, "\n### How it worked\n\n| Cell | Rating | Read the record first | Battled after the last edit | Errors · soft stops · restarts a battle | Errors · soft stops · restarts a round | Ops a tick: median · largest |\n|---|---|---|---|---|---|---|").unwrap();
     for ((k, c), d) in rows.iter().zip(&diags) {
-        writeln!(s, "| {} | {} | {} | {} | {} | {} |", c.display_name(), rt(k), d.read_first, d.tested, d.running, d.ops).unwrap();
+        writeln!(s, "| {} | {} | {} | {} | {} | {} | {} |", c.display_name(), rt(k), d.read_first, d.tested, d.running, d.running_round, d.ops).unwrap();
     }
-    writeln!(s, "\nGrounded (from the tool log): breaks where the model read that round's record before its first edit of tank.js, and phases where it battled (arena battle, series or ghost) after its last edit; unseen = the script changed but no edit was in the log. Running: ticks a round that ended in an error, a soft stop or a restart; ops a tick against the 100 M budget.").unwrap();
+    writeln!(s, "\nGrounded (from the tool log): breaks where the model read that round's record before its first edit of tank.js, and phases where it battled (arena battle, series or ghost) after its last edit; unseen = the script changed but no edit was in the log. Running: ticks that ended in an error, a soft stop or a restart, as a mean per battle and per round (a round is the sum of its three battles); ops a tick against the 100 M budget.").unwrap();
     writeln!(s, "\n### Size\n\n| Cell | Rating | Lines in tank.js | Lines changed per break | Context per phase |\n|---|---|---|---|---|").unwrap();
     for ((k, c), d) in rows.iter().zip(&diags) {
         writeln!(s, "| {} | {} | {} | {} | {} |", c.display_name(), rt(k), d.lines, d.changed, d.context).unwrap();
@@ -418,10 +411,15 @@ pub fn markdown(title: &str, cells: &BTreeMap<String, Cell>, played: &[Played], 
 /// Design 5.7's Grounded, Running and Size of one cell, for the ratings file.
 pub fn diagnostics(c: &Cell) -> Value {
     let r = &c.running;
-    let per = |n: u64| if r.rounds == 0 { Value::Null } else { json!(round1(n as f64 / r.rounds as f64 * 10.0) / 10.0) };
+    let per = |n: u64, of: u32| if of == 0 { Value::Null } else { json!((n as f64 / of as f64 * 10.0).round() / 10.0) };
     let (med, max) = r.ops_median_max().map_or((Value::Null, Value::Null), |(m, x)| (json!(m), json!(x)));
     let mut v = json!({
-        "running": {"rounds": r.rounds, "errors_a_round": per(r.errors), "soft_stops_a_round": per(r.soft_stops), "restarts_a_round": per(r.restarts), "dead_rounds": r.dead_rounds, "ops_median": med, "ops_max": max},
+        "running": {
+            "rounds": r.rounds, "battles": r.battles,
+            "errors_a_battle": per(r.errors, r.battles), "soft_stops_a_battle": per(r.soft_stops, r.battles), "restarts_a_battle": per(r.restarts, r.battles), "dead_battles": r.dead_battles,
+            "errors_a_round": per(r.errors, r.rounds), "soft_stops_a_round": per(r.soft_stops, r.rounds), "restarts_a_round": per(r.restarts, r.rounds), "dead_rounds": r.dead_rounds,
+            "ops_median": med, "ops_max": max,
+        },
     });
     if !c.house {
         let sum = |f: fn(&crate::diag::Side) -> [u32; 2]| c.sides.iter().map(f).fold([0, 0], |a, b| [a[0] + b[0], a[1] + b[1]]);
@@ -503,6 +501,7 @@ pub fn ladder_main(args: &[String]) -> Result<(), String> {
     }
     let resamples: usize = opt.get("resamples").map(|s| s.parse().map_err(|_| "--resamples N")).transpose()?.unwrap_or(1000);
     let house = opt.get("house").map(|p| read_json(Path::new(p))).transpose()?;
+    let mut ids: Option<Vec<String>> = None;
     let (players, games, matches) = if let Some(s) = opt.get("series") {
         let files: Vec<PathBuf> = s.split(',').map(PathBuf::from).collect();
         let (p, g) = series_games(&files)?;
@@ -518,6 +517,7 @@ pub fn ladder_main(args: &[String]) -> Result<(), String> {
             println!("left out {id}: {why}");
         }
         let (_, played) = season::count(&picked.dirs)?;
+        ids = Some(played.iter().map(|p| p.id.clone()).collect());
         games(&played)
     };
     if games.is_empty() {
@@ -536,7 +536,7 @@ pub fn ladder_main(args: &[String]) -> Result<(), String> {
         println!("{:<32} {:>7} ({} to {}){}", players[i], thousands(r.rating[i]), thousands(r.lo[i]), thousands(r.hi[i]), if fixed[i].is_some() { " fixed" } else { "" });
     }
     if let Some(out) = opt.get("out") {
-        let mut v = ratings_file(&players, &games, &fixed, &r, zero, matches, &BTreeMap::new());
+        let mut v = ratings_file(&players, &games, &fixed, &r, zero, matches, ids.as_deref(), &BTreeMap::new());
         if opt.contains_key("series") {
             v["source"] = json!("house-bot battles (series); every battle a game, bootstrap over each pair's maps");
         }
