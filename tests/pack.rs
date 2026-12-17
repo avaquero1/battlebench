@@ -331,3 +331,15 @@ fn the_environment_says_what_the_match_ran_on() {
     assert!(box_has(Some(&dir), "tsc"));
     assert!(box_has(None, "sh"), "no image: the host's /usr");
 }
+
+#[test]
+fn record_md_counts_the_lines_of_a_battles_summary_and_names_the_round_summarys_match_line() {
+    let record = pack("RECORD.md");
+    let row = record.lines().find(|l| l.starts_with("| `summary.md` |")).expect("a battle's summary.md row");
+    assert!(row.contains("Five lines:"), "{row}");
+    // "Five lines" lists five things: the lines are separated by semicolons before the sentences on line 5
+    let list = row.split("Five lines:").nth(1).unwrap().split(". ").next().unwrap();
+    assert_eq!(list.split(';').count(), 5, "five lines, five items: {list}");
+    let round = record.lines().find(|l| l.starts_with("| `rounds/k/summary.md` |")).expect("the round's summary.md row");
+    assert!(round.contains("`Match:` line"), "{round}");
+}

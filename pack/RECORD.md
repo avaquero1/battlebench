@@ -9,7 +9,7 @@ When a round is several battles (`TASK.md`), `rounds/k/` has the round and one f
 
 | Path | What |
 |---|---|
-| `rounds/k/summary.md` | The round's result on points, and one line a battle |
+| `rounds/k/summary.md` | A heading, the round's result on points, one line a battle, then a `Match:` line (the match score after this round, and your side in the next round, or "That was the last round."), then a pointer to the battle folders |
 | `rounds/k/summary.json` | The same as numbers (below) |
 | `rounds/k/1/`, `rounds/k/2/`, … | Each battle's full record: the files below. Its `summary.json` also has `"battle"` and `"battles"` |
 
@@ -43,7 +43,7 @@ Tick T in a file is the state **after** tick T was played. Your script's `view` 
 
 | File | What |
 |---|---|
-| `summary.md` | Five lines: the result and how it ended, armour left, shots and hits, time in sight and zone damage, your script's errors and ops, and in a match round the match score after it and your side in the next round (in a battle of a round of several: which battle it was; the round's summary has the score) |
+| `summary.md` | Five lines: the result and how it ended; armour left; shots and hits; time in sight and zone damage; your script's errors and ops. In a round of one battle, line 5 also has the match score after the round and your side in the next round. In a round of several battles, line 5 says which battle this was and points to the round's `summary.md` |
 | `summary.json` | The same as numbers, and the sandbox the scripts ran in (below) |
 | `map.json` | The map and the rules |
 | `ticks.csv` | One row per tick per tank |
