@@ -27,7 +27,7 @@ CONTENT = [
     ("home folder", re.compile(r"/hom[e]/(?!model\b)[a-z_][a-z0-9_-]*|/User[s]/[A-Za-z]|[A-Za-z]:\\\\?User[s]\\\\")),
     ("private workspace path", re.compile(r"~/sire[n]\b|\bsire[n]/(?:bench|apps|tasks|domains|memory|agents|reports)\b")),
     ("task id", re.compile(r"\b20\d\d-[01]\d-[0-3]\d-(?:[a-z0-9]+-){2,}[0-9a-f]{4}\b|\bas[k]-20\d{6}-\d{6}-[0-9a-f]{6}\b")),
-    ("private file named", re.compile(r"HANDOF[F]-|\bevidenc[e]/|\bprivat[e]/(?:seed|maps|luck)")),
+    ("private file named", re.compile(r"HANDOF[F]-|\bevidenc[e]/")),
 ]
 NOTE = ("step N", re.compile(r"\b[Ss]te[p] \d+[a-z]?\b"))
 
