@@ -11,6 +11,7 @@ pub mod fmt;
 pub mod geom;
 pub mod ghost;
 pub mod house;
+pub mod ladder;
 pub mod load;
 pub mod map;
 pub mod mapset;
