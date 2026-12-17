@@ -88,7 +88,13 @@ pub const GLOSSARY: &[(&str, &str, &str)] = &[
     ("errors", "Script errors",
      "Errors: ticks where the script threw an error (summary.json). Ignored orders: events of type warning. Ticks without orders: ticks in orders.csv whose outcome is not ok (an error, a soft stop, a restart or a dead VM)."),
     ("note", "Break note",
-     "The first two lines of notes/round-k.md in the side's workspace that have anything in them, as the model wrote them (blank lines are skipped; a line is cut at 600 characters). k is the round just played."),
+     "The side's notes/round-k.md, k the round just played: the task asks for a decision summary of at most 80 words (what it changed or kept, and why). The Breaks card shows the whole note up to 1,200 characters with its word count, and marks a note over 80 words. The JSON's breaks_before note holds its first two lines that have anything in them (a line cut at 600 characters)."),
+    ("story", "Break story",
+     "What the side did in the build and in each break, in one line, from its own tool calls (phases/<phase>/lane.out) by fixed rules, with no model (src/breaks.rs). Each kind of activity is named once, in the order it first came up, with its time when that is 30 s or more. The first time is the phase's working time (time_s). Battles count from the side's arena log when its lines carry their time and kind (they are tied to the phase that had started last), else from the commands: battle and ghost 1, series 2 per map (20 maps unless --maps says), with simple for loops over listed words expanded. A part of a command that no rule fits is listed under Other with the command."),
+    ("activity", "What it did",
+     "The kinds of activity in a phase, with the tool calls of each kind and their time. A call's time runs from the end of the request that asked for it (the ledger's t) to its result's timestamp; a call with parts of several kinds counts its time once, for its first kind in this list's order. Self-play is a battle against a .js file of the side's own (an older version, or its own copy of how it thinks the enemy plays). Ghost battles drive the enemy's recorded path of a round (arena ghost). Its own code: files it wrote (.js, .py, .sh, .ts) and the code it ran with node or python, a file or inline. Tests: arena check, tsc, node --check, or tank.js run with node. Times are not shown for a lane whose log has no timestamps."),
+    ("thinking", "Thinking between calls",
+     "The model's own time in a phase: from each tool result (or the phase's start) to the end of the next request, plus the last answer. It includes writing, not only thinking."),
     ("score", "Score",
      "Rounds won by each side, from result.json. A drawn round counts for neither."),
 ];
@@ -711,7 +717,11 @@ pub fn sheet_data(dir: &Path) -> Result<Value, String> {
     let score = |s: &str| res["score"].get(s).and_then(Value::as_i64).unwrap_or(0);
     let mut sides = JMap::new();
     for (i, slot) in slots.iter().enumerate() {
-        sides.insert((*slot).into(), tape(slot, &res, &specs[i], &names[i]));
+        let mut t = tape(slot, &res, &specs[i], &names[i]);
+        if !house[i] {
+            t["breaks"] = json!(crate::breaks::side(dir, slot, &res));
+        }
+        sides.insert((*slot).into(), t);
     }
     Ok(json!({
         "format": FORMAT,
@@ -945,38 +955,140 @@ fn round_title(d: &Value, r: &Value) -> String {
     format!("Round {} · {who} · {} · {}", i(&r["round"]), html_escape(r["how"].as_str().unwrap_or("")), crate::fmt::clock(i(&r["ticks"]) as u32))
 }
 
-fn breaks_html(d: &Value) -> String {
+fn dur_words(s: f64) -> String {
+    let s = s.max(0.0).round() as i64;
+    if s < 60 {
+        format!("{s} s")
+    } else {
+        format!("{}:{:02}", s / 60, s % 60)
+    }
+}
+
+/// One side's entry of one phase in the Breaks card.
+fn story_html(d: &Value, slot: &str, n: usize, ph: &Value, change: Option<&Value>) -> String {
     let mut o = String::new();
-    let rounds = d["rounds"].as_array().cloned().unwrap_or_default();
-    let mut any = false;
-    let mut body = String::new();
-    for r in rounds.iter().skip(1) {
-        let k = i(&r["round"]) - 1;
-        body.push_str(&format!("<h3>Break {k}, after round {k}</h3>\n"));
-        for (n, slot) in ["A", "B"].iter().enumerate() {
-            let b = &r["breaks_before"][slot];
-            if b.is_null() {
-                continue;
-            }
-            any = true;
-            let what = if b["hand_in_failed"] == true {
-                format!("kept the old script, the hand-in failed{}", b["failed_why"].as_str().map_or(String::new(), |w| format!(" ({})", html_escape(w))))
-            } else if b["changed"] == true {
-                format!("changed the script · +{} −{} lines", i(&b["plus"]), i(&b["minus"]))
-            } else {
-                "kept the script".to_string()
-            };
-            let note = match b["note"].as_array() {
-                Some(l) if !l.is_empty() => l.iter().map(|x| format!("<p class=\"q\">{}</p>", html_escape(x.as_str().unwrap_or("")))).collect::<String>(),
-                _ => "<p class=\"q t3\">No note.</p>".to_string(),
-            };
-            body.push_str(&format!("<div class=\"brk\"><div class=\"who {}\"><span class=\"dot {}\"></span><b>{}</b><span class=\"mono t2\">{what}</span></div>{note}</div>\n", ["a", "b"][n], ["a", "b"][n], side_label(d, slot)));
+    let usd = ph["usd"].as_f64().map_or("—".to_string(), |u| format!("${u:.2}"));
+    let out = ph["tokens"]["output"].as_i64().map_or("—".to_string(), num);
+    let script = &ph["script"];
+    let what = match change {
+        Some(b) if b["hand_in_failed"] == true => format!("kept the old script, the hand-in failed{}", b["failed_why"].as_str().map_or(String::new(), |w| format!(" ({})", html_escape(w)))),
+        Some(b) if b["changed"] == true => format!("changed the script · +{} −{} lines", i(&b["plus"]), i(&b["minus"])),
+        Some(_) => "kept the script".to_string(),
+        None if ph["phase"] == "build" => script["lines"].as_i64().map_or("no script".to_string(), |l| format!("{} lines", num(l))),
+        None if script["changed"] == true => format!("+{} −{} lines", i(&script["lines_added"]), i(&script["lines_removed"])),
+        None => "no change".to_string(),
+    };
+    let turn = if ph["turn"] == "retry" { " · retry" } else { "" };
+    o.push_str(&format!(
+        "<div class=\"brk\"><div class=\"who {c}\"><span class=\"dot {c}\"></span><b>{}</b><span class=\"mono t2\">{} · {out} out · {usd}{turn} · {what}</span></div>\n",
+        side_label(d, slot),
+        dur_words(ph["time_s"].as_f64().unwrap_or(0.0)),
+        c = ["a", "b"][n]
+    ));
+    o.push_str(&format!("<p class=\"story\">{}</p>\n", html_escape(ph["story"].as_str().unwrap_or(""))));
+    if ph["round_before"].is_i64() && ph["turn"] != "retry" {
+        let nt = &ph["note"];
+        if nt.is_null() {
+            o.push_str("<p class=\"q t3\">No note.</p>\n");
+        } else {
+            let over = if nt["over_cap"] == true { format!(" · <span class=\"flag\">over {} words</span>", crate::breaks::NOTE_WORDS_MAX) } else { String::new() };
+            o.push_str(&format!("<p class=\"q\">“{}”</p><p class=\"nw t3\">its note · {} words{over}</p>\n", html_escape(nt["text"].as_str().unwrap_or("")), i(&nt["words"])));
         }
     }
-    if any {
-        o.push_str(&format!("<section class=\"card\"><h2>The breaks</h2>\n<p class=\"t3 small\">{}</p>\n{body}</section>\n", html_escape(GLOSSARY.iter().find(|g| g.0 == "note").map_or("", |g| g.2))));
+    // what it did, kind by kind
+    let kinds = ph["kinds"].as_array().cloned().unwrap_or_default();
+    if !kinds.is_empty() {
+        o.push_str("<details class=\"act\"><summary>What it did</summary>\n<table>");
+        o.push_str("<tr><th>Kind</th><th>calls</th><th>time</th></tr>");
+        for k in &kinds {
+            let t = k["time_s"].as_f64().map_or("—".to_string(), dur_words);
+            o.push_str(&format!("<tr><td>{}</td><td>{}</td><td>{t}</td></tr>", html_escape(k["name"].as_str().unwrap_or("")), i(&k["calls"])));
+        }
+        if let Some(t) = ph["thinking_s"].as_f64() {
+            o.push_str(&format!("<tr><td>{}</td><td></td><td>{}</td></tr>", html_escape(gloss("thinking")), dur_words(t)));
+        }
+        o.push_str("</table>\n");
+        let b = &ph["battles"];
+        let list = |key: &str| -> String {
+            let mut v: Vec<(String, i64)> = b[key].as_object().map(|m| m.iter().map(|(k, v)| (k.clone(), v.as_i64().unwrap_or(0))).collect()).unwrap_or_default();
+            v.sort_by(|x, y| y.1.cmp(&x.1).then(x.0.cmp(&y.0)));
+            v.iter().map(|(k, n)| format!("{} × {}", num(*n), html_escape(k))).collect::<Vec<_>>().join(", ")
+        };
+        let mut facts = vec![];
+        for (key, label) in [("house", "Practice"), ("files", "Self-play"), ("ghost", "Ghost")] {
+            let l = list(key);
+            if !l.is_empty() {
+                facts.push(format!("<b>{label}</b> {l}"));
+            }
+        }
+        if i(&b["total"]) > 0 {
+            facts.push(format!("<span class=\"t3\">battles counted from the {}</span>", html_escape(ph["battles_from"].as_str().unwrap_or(""))));
+        }
+        let oc = &ph["own_code"];
+        let wrote: Vec<String> = oc["wrote"].as_array().into_iter().flatten().filter_map(Value::as_str).map(html_escape).collect();
+        if !wrote.is_empty() {
+            facts.push(format!("<b>Wrote</b> <span class=\"mono\">{}</span>", wrote.join(", ")));
+        }
+        let ran: Vec<String> = oc["ran"].as_array().into_iter().flatten().map(|r| format!("{} × {}", i(&r["runs"]), html_escape(r["file"].as_str().unwrap_or("")))).collect();
+        if !ran.is_empty() {
+            facts.push(format!("<b>Ran</b> <span class=\"mono\">{}</span>", ran.join(", ")));
+        }
+        if i(&ph["edits"]) > 0 {
+            facts.push(format!("<b>Edits to tank.js</b> {}", i(&ph["edits"])));
+        }
+        let saved: Vec<String> = ph["saved"].as_array().into_iter().flatten().filter_map(Value::as_str).map(html_escape).collect();
+        if !saved.is_empty() {
+            facts.push(format!("<b>Saved</b> <span class=\"mono\">{}</span>", saved.join(", ")));
+        }
+        let other: Vec<String> = ph["other"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|c| format!("<li class=\"mono\">{}</li>", html_escape(c))).collect();
+        for f in facts {
+            o.push_str(&format!("<p class=\"small\">{f}</p>\n"));
+        }
+        if !other.is_empty() {
+            o.push_str(&format!("<p class=\"small\"><b>Other</b></p><ul>{}</ul>\n", other.join("")));
+        }
+        o.push_str("</details>\n");
     }
+    o.push_str("</div>\n");
     o
+}
+
+fn breaks_html(d: &Value) -> String {
+    let rounds = d["rounds"].as_array().cloned().unwrap_or_default();
+    let mut body = String::new();
+    // the phases in order: the build, then break 1, 2, ... (a retry beside its phase)
+    let mut names: Vec<String> = vec![];
+    for slot in ["A", "B"] {
+        for p in d["sides"][slot]["breaks"].as_array().into_iter().flatten() {
+            let n = p["phase"].as_str().unwrap_or("").to_string();
+            if !names.contains(&n) {
+                names.push(n);
+            }
+        }
+    }
+    let key = |n: &String| if n == "build" { 0 } else { n.strip_prefix("break-").and_then(|k| k.parse::<i64>().ok()).unwrap_or(9999) + 1 };
+    names.sort_by_key(key);
+    for name in &names {
+        let k = name.strip_prefix("break-").and_then(|k| k.parse::<i64>().ok());
+        body.push_str(&match k {
+            Some(k) => format!("<h3>Break {k}, after round {k}</h3>\n"),
+            None if name == "build" => "<h3>The build</h3>\n".to_string(),
+            None => format!("<h3>{}</h3>\n", html_escape(name)),
+        });
+        for (n, slot) in ["A", "B"].iter().enumerate() {
+            let change = k.and_then(|k| rounds.iter().find(|r| i(&r["round"]) == k + 1)).map(|r| &r["breaks_before"][slot]).filter(|v| !v.is_null());
+            for ph in d["sides"][slot]["breaks"].as_array().into_iter().flatten().filter(|p| p["phase"] == name.as_str()) {
+                body.push_str(&story_html(d, slot, n, ph, if ph["turn"] == "retry" { None } else { change }));
+            }
+        }
+    }
+    if names.is_empty() {
+        return String::new();
+    }
+    format!(
+        "<section class=\"card\" id=\"breaks\"><h2>The breaks</h2>\n<p class=\"t3 small\">{}</p>\n{body}</section>\n",
+        "Per side, the build and each break: what it did, in one line read from its own tool calls; its own note; and the phase's working time, output tokens and cost. The glossary says how each part is counted (Break story, What it did, Thinking between calls)."
+    )
 }
 
 /// The sheet's page.

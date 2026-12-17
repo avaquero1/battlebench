@@ -65,3 +65,14 @@ p { margin-top: 8px; }
 dl { margin-top: 8px; }
 dt { font: 600 14px/20px var(--ui); margin-top: 14px; }
 dd { font: 400 13px/19px var(--ui); color: var(--t2); }
+.story { font: 400 14px/21px var(--ui); color: var(--t1); margin: 6px 0 0 18px; overflow-wrap: anywhere; }
+.nw { font: 400 12px/17px var(--ui); margin: 2px 0 0 18px; }
+.flag { color: #FFC1DE; }
+.act { margin: 6px 0 4px 18px; }
+.act > summary { font: 500 13px/18px var(--ui); min-height: 36px; color: var(--t2); }
+.act table { width: 100%; border-collapse: collapse; font: 400 13px/19px var(--ui); font-variant-numeric: tabular-nums; }
+.act th { font: 500 11px/14px var(--ui); letter-spacing: .5px; text-transform: uppercase; color: var(--t3); text-align: left; padding: 4px 0; }
+.act td { padding: 4px 0; border-top: 1px solid var(--hair); color: var(--t2); }
+.act th + th, .act td + td { text-align: right; padding-left: 10px; white-space: nowrap; }
+.act ul { margin: 4px 0 0 18px; }
+.act li { color: var(--t2); overflow-wrap: anywhere; }
