@@ -1,0 +1,2 @@
+# long-note: break 1 writes a note over the task's cap (tests/sheet.rs); the rest as ok
+break-1 main long-note

@@ -343,6 +343,31 @@ fn the_breaks_card_tells_what_each_side_did_from_its_tool_log_and_the_arenas_log
 }
 
 #[test]
+fn a_note_over_the_cap_is_kept_and_flagged() {
+    let (cfg, views) = settings("long-note");
+    let dir = repo().join("target/test-sheet/long-note/matches/long-note");
+    run_ok(&["match", "--a", "test/standin:long-note", "--b", "house:still", "--deal", "test", "--id", "long-note", "--out", dir.to_str().unwrap()], &cfg);
+    // the runner keeps the whole note and flags it in result.json, so the replay page shows the flag by its round
+    let note = std::fs::read_to_string(dir.join("sides/A/work/notes/round-1.md")).unwrap();
+    assert_eq!(battlebench::breaks::note_words(&note), 90);
+    let res = json(&dir.join("result.json"));
+    let flags: Vec<&str> = res["sides"]["A"]["flags"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(flags.contains(&"break-1: the note is over 80 words (90)"), "{flags:?}");
+    assert!(!flags.iter().any(|f| f.starts_with("break-2: the note")), "{flags:?}");
+    let (data, _) = battlebench::viewer::match_page(&dir).unwrap();
+    assert!(data.contains("the note is over 80 words (90)"), "the replay page carries the flag");
+    // the sheet shows the whole note, its words and the mark
+    run_ok(&["sheet", dir.to_str().unwrap(), "--out", views.to_str().unwrap()], &cfg);
+    let d = json(&views.join("long-note-sheet.json"));
+    let n = &d["sides"]["A"]["breaks"][1]["note"];
+    assert_eq!(n["words"], 90);
+    assert_eq!(n["over_cap"], true);
+    assert_eq!(n["text"], note.trim());
+    let page = std::fs::read_to_string(views.join("long-note-sheet.html")).unwrap();
+    assert!(page.contains("over 80 words") && page.contains("word90"));
+}
+
+#[test]
 fn every_number_has_one_definition() {
     let keys: Vec<&str> = battlebench::sheet::GLOSSARY.iter().map(|g| g.0).collect();
     let mut sorted = keys.clone();

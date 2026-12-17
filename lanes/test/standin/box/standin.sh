@@ -41,6 +41,10 @@ case "$BB_DO" in
     cp example/tank.js tank.js; rm -rf rounds/1; ln -s "$BB_STANDIN_TARGET/dir" rounds/1 ;;
   evil-note)    # a break: its note for the page is a link to a host file
     rm -f "notes/round-$k.md"; ln -s "$BB_STANDIN_TARGET/host-note.txt" "notes/round-$k.md" ;;
+  long-note)  # a break: reads the record and writes a note of 90 words, over the task's cap of 80
+    run "head -1 rounds/$k/summary.md"
+    for i in $(seq 1 90); do printf 'word%s ' "$i"; done > "notes/round-$k.md"
+    run 'arena check | head -1' ;;
   blind)   # edits before it reads the record, then battles
     run "printf '// blind in break %s\\n' $k >> tank.js"
     run "head -1 rounds/$k/summary.md"
