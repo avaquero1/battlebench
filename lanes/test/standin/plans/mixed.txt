@@ -1,0 +1,6 @@
+# Grounded and the gauntlet's versions (tests/diagnostics.rs): the example, a comment added after reading the record
+# (no battle after it), back to the example (a script handed in before: the gauntlet plays it once), unchanged, then
+# a comment added before reading the record (a battle after it).
+break-2 main revert
+break-3 main same
+break-4 main blind

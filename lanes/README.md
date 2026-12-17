@@ -20,6 +20,14 @@ the model's turn ends, with 75 when our side failed. Ledger lines: `request` (mo
 `upstream-error`, `limit`, `infra` (our side failed: the turn is void and resumed), `refused`, `plan-limit` (a plan's
 usage window: the runner pauses the turn and resumes it). A lane's `secret_env` names the variables only it gets.
 
+## The tool log
+
+The season report's Grounded column (design 5.7) reads each turn's lane output (`phases/<phase>/lane.out`, the lane's
+stdout) as JSON lines. A Claude lane's is Claude Code's stream-json; any other lane prints one line per tool call
+before it runs it: `{"type":"tool_use","name":"Bash","input":{"command":"…"}}` (an edit tool: `"name":"Edit"` and
+`"input":{"file_path":"…"}`; add `"is_error":true` for a call that failed). Other lines are ignored. The stand-in
+(`test/standin`) writes this plain form.
+
 ## Kinds
 
 - **`api-key/`** (public): the CLI unmodified, on the user's own key from the environment (`ANTHROPIC_API_KEY`). The

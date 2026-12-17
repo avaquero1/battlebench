@@ -1,0 +1,6 @@
+# Running (tests/diagnostics.rs): box/faulty.js errs twice, runs out of ops once and restarts once in each round.
+build main faulty
+break-1 main same
+break-2 main same
+break-3 main same
+break-4 main same

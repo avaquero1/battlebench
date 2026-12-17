@@ -1,24 +1,46 @@
 #!/bin/bash
 # The stand-in's model part, inside the model's box (/work). BB_DO says what to do this turn.
+# Its tool log: `run` prints one {"type":"tool_use","name":"Bash","input":{"command":...}} line before each command it
+# runs (the plain tool log of lanes/README.md), so the report's Grounded can be tested without a model.
 cd /work || exit 1
 prompt="$(cat)"
+run() {
+  local c="$1"
+  c="${c//\\/\\\\}"; c="${c//\"/\\\"}"; c="${c//$'\n'/\\n}"
+  printf '{"type":"tool_use","name":"Bash","input":{"command":"%s"}}\n' "$c"
+  bash -c "$1"
+}
 printf 'standin: %s %s: %s\n%s\n' "$BB_PHASE" "$BB_TURN" "$BB_DO" "$(printf '%s\n' "$prompt" | head -2)"
 k="${BB_PHASE#break-}"
 case "$BB_DO" in
   ok)
     if [ "$BB_PHASE" = build ]; then
-      cp example/tank.js tank.js
-      arena battle --vs still --map 3 > /dev/null && ls practice/
+      run 'cp example/tank.js tank.js'
+      run 'arena battle --vs still --map 3 > /dev/null && ls practice/'
     else
-      head -1 "rounds/$k/summary.md"
-      head -c 120 "rounds/$k/map.json"; echo
-      arena map --round "$k" | head -1
-      arena ghost --round "$k" | head -1
+      run "head -1 rounds/$k/summary.md"
+      run "head -c 120 rounds/$k/map.json; echo"
+      run "arena map --round $k | head -1"
+      run "arena ghost --round $k | head -1"
       printf 'Round %s: %s\nChanged: a comment.\n' "$k" "$(head -1 "rounds/$k/summary.md")" > "notes/round-$k.md"
-      printf '// changed in break %s\n' "$k" >> tank.js
+      run "printf '// changed in break %s\\n' $k >> tank.js"
     fi
-    arena check | head -1
-    budget ;;
+    run 'arena check | head -1'
+    run budget ;;
+  blind)   # edits before it reads the record, then battles
+    run "printf '// blind in break %s\\n' $k >> tank.js"
+    run "head -1 rounds/$k/summary.md"
+    run 'arena battle --vs still --map 3 | tail -1' ;;
+  revert)  # reads the record, goes back to the example (a script it handed in before), battles the round's ghost
+    run "cat rounds/$k/summary.md"
+    run 'cp example/tank.js tank.js'
+    run "arena ghost --round $k | tail -1" ;;
+  same)    # reads the record and changes nothing
+    run "head -3 rounds/$k/summary.md"
+    run 'arena check | head -1' ;;
+  faulty)  # a script with planned errors, a soft stop and a restart in each round
+    run 'cp /opt/lane/faulty.js tank.js'
+    run 'arena battle --vs still --map 3 | tail -1' ;;
   bad) printf 'function tick(view) {\n  return { drive: 1 \n' > tank.js; arena check | head -1 ;;
   stall) printf '// stalled\n' >> tank.js; exec sleep 1000 ;;
   idle) exec sleep 1000 ;;
