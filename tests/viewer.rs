@@ -204,7 +204,7 @@ const FINISHED_PAGE_SHA256: &str = "b35b7c1c8602f2106fedcd9c5d6795b7ee349d781641
 #[test]
 fn the_page_of_a_finished_match_is_as_it_was() {
     use sha2::{Digest, Sha256};
-    let dir = repo().join("target/test-view/finished-fixed");
+    let dir = repo().join("target/test-view-fixed/finished-fixed");
     let _ = std::fs::remove_dir_all(&dir);
     run(&["match", "--a", "test/standin:ok", "--b", "house:still", "--deal", "test", "--id", "golden", "--seed", "7", "--out", dir.to_str().unwrap()], &repo().join("config.example.json"));
     let edit = |file: &str, f: &dyn Fn(&mut Value)| {

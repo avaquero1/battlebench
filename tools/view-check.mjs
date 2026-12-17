@@ -2,10 +2,11 @@
 // port the OS picks), at a phone's or a desktop's viewport. It reports every request the page makes (there must be
 // none), console errors, the page's size, frame times while it plays, and main-thread time; and it saves screenshots.
 //
-//   node tools/view-check.mjs PAGE.html --size 412x915 --dpr 2.625 --out DIR [--play 6] [--speed 4] [--cpu 4] [--round N]
+//   node tools/view-check.mjs PAGE.html --size 412x915 --dpr 2.625 --out DIR [--play 6] [--speed 4] [--cpu 4] [--round N] [--end]
 //
 // It reports the top bar too: any two of its parts that overlap, a part cut off by the screen, and the round scores
-// shown (--round N opens round N first, so the rounds before it count as seen), and any part of the score card that runs
+// shown (--round N opens round N first, so the rounds before it count as seen; --end then plays that round's last battle
+// to its end, so that round's score shows too), and any part of the score card that runs
 // past its edge. An overlap, a cut or a spill fails the check.
 //
 // A page with no playback (the stat sheet) gets a screenshot of the whole page, closed and with every <details> open,
@@ -29,6 +30,7 @@ const playS = +opt("--play", "6");
 const speed = +opt("--speed", "4");
 const cpu = +opt("--cpu", "1");
 const round = +opt("--round", "0");
+const toEnd = args.includes("--end");
 const mobile = W < 820;
 mkdirSync(out, { recursive: true });
 
@@ -91,6 +93,12 @@ await sleep(800);
 // --round N opens round N first (its key), so the rounds before it are seen: their dots and scores show
 if (round > 0) {
   await evaluate(`document.dispatchEvent(new KeyboardEvent("keydown", { key: "${round}", bubbles: true }))`);
+  await sleep(300);
+}
+// --end opens the round's last battle (the last pip) and steps to its last tick, as a viewer who watched it would
+if (toEnd && (await evaluate(`!!document.getElementById("play")`))) {
+  await evaluate(`(() => { [...document.querySelectorAll("#pips button.pip")].pop().click();
+    for (let i = 0; i < 400; i++) document.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true })); })()`);
   await sleep(300);
 }
 await shot("1-start.png");

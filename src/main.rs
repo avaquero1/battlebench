@@ -336,7 +336,9 @@ fn run(args: Vec<String>) -> Result<(), String> {
             for (what, dir, res) in groups {
                 let bad: Vec<&String> = res.iter().filter(|r| !r.1).map(|r| &r.0).collect();
                 if !bad.is_empty() {
-                    failed.push(format!("{what}different: {}", bad.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")));
+                    // said where it comes, so the lines stay in battle order, then the round's own
+                    sayln!("{what}different: {}", bad.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "));
+                    failed.push(what.trim_end_matches([':', ' ']).to_string());
                 } else if what == "round: " {
                     sayln!("{what}identical: {} files ({})", res.len(), res.iter().map(|r| r.0.as_str()).collect::<Vec<_>>().join(", "));
                 } else {
@@ -344,7 +346,13 @@ fn run(args: Vec<String>) -> Result<(), String> {
                     sayln!("{what}identical: {} files (replay.json sha256 {})", res.len(), sha(&replay));
                 }
             }
-            if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
+            if failed.is_empty() {
+                Ok(())
+            } else if failed.iter().all(String::is_empty) {
+                Err("not identical".to_string())
+            } else {
+                Err(format!("not identical: {}", failed.join(", ")))
+            }
         }
         "show" => {
             let dir = PathBuf::from(rest.first().ok_or("show DIR --tick T")?);

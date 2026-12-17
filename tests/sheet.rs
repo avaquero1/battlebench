@@ -246,8 +246,8 @@ fn nothing_is_fetched_and_the_page_is_small() {
 /// The sheet of a fixed match, as it was made when this test was written: the stand-in against `still` (seed 7), with a
 /// fixed start and end time, one clock for each side and one machine description. A change to the sheet (src/sheet.rs,
 /// viewer/sheet.*) changes this on purpose; then take the new hashes from the failure message.
-const FIXTURE_JSON_SHA256: &str = "86d281168a496344fadfb4150f62167b487af3cdd14f487efdcba3c9f0028903";
-const FIXTURE_PAGE_SHA256: &str = "896dd3cfcf3024397607b5d3ac9c8b1c0fe33ba1cb3c4941d0ca87f522948867";
+const FIXTURE_JSON_SHA256: &str = "19de375408f365370b19f48263d257ec114e9ea1e0a2c93c27db18a6bbbb90d6";
+const FIXTURE_PAGE_SHA256: &str = "40ee0ac98aa8e8471f72f985c0e4555431b5232008c25c498f4d8289d855f961";
 
 #[test]
 fn the_sheet_of_a_fixed_match_is_as_it_was() {
@@ -589,6 +589,27 @@ fn the_sheet_says_the_units_and_the_side_name_once() {
     assert_eq!((name("stand-in"), name("ok")), ("stand-in".to_string(), "stand-in ok".to_string()));
 }
 
+#[test]
+fn the_sheet_uses_plain_words_for_ops_endings_flying_shells_and_ticks() {
+    let (dir, _, _) = played();
+    let s = battlebench::sheet::sheet_data(dir).unwrap();
+    let page = battlebench::sheet::sheet_page(&s, None);
+    // ops: a unit and one decimal (the model's median is in the tens of thousands or millions), the largest "in one tick"
+    assert!(page.contains(" ops<small>most ") && page.contains(" in one tick</small>"), "ops row");
+    assert!(!page.contains(".0<small>most ") && !page.contains(".5<small>most "), "a raw ops median");
+    // how a battle ended: words, not the engine's "destroyed" or "time"
+    assert!(page.contains("Battle 1: "), "a round's battle lines");
+    for raw in [" · destroyed · ", " · time · ", " · both-destroyed · "] {
+        assert!(!page.contains(raw), "{raw:?} on the page");
+    }
+    assert!(page.contains("by destroying the enemy (") || page.contains("on armour at the time limit (") || page.contains("a draw"), "an ending in words");
+    // shells in the air at the end
+    assert!(page.contains("more still in the air at the end") && !page.contains("still flying"));
+    // ticks: a pointer to the Time entry
+    assert!(page.contains("A tick is 1/20 of a second: see <a href=\"#glossary\">Time in the glossary</a>"), "the pointer to Time");
+    assert!(page.contains("<dt>Time</dt>"), "and the entry it points to");
+}
+
 /// tools/view-check.mjs on the replay page and the sheet, at a phone's two widths and a desktop's: nothing in the top
 /// bar overlaps or is cut off, nothing runs past the score card, the round scores show, and the sheet (a page with no
 /// playback) gets its full-page screenshots and report. Needs node and chromium; without them the test says so and
@@ -632,4 +653,36 @@ fn view_check_sees_no_overlap_at_360_412_and_1440_and_reads_the_sheet() {
     assert_eq!(r["layout"]["scrollW"], r["layout"]["innerW"]);
     let files = r["screenshots"]["open"]["files"].as_array().unwrap();
     assert!(!files.is_empty() && files.iter().all(|f| views.join("sheet-412").join(f.as_str().unwrap()).is_file()));
+}
+
+/// A round's score is on the pages once its last battle has played, the last round's too: the viewer opens round 5 and
+/// steps to the end of its last battle (`--end`); before that round 5 shows no score, and rounds 1 to 4 do.
+#[test]
+fn the_last_rounds_score_shows_once_its_last_battle_has_played() {
+    let have = |cmd: &str| Command::new(cmd).arg("--version").output().is_ok_and(|o| o.status.success());
+    let chromium = std::env::var("CHROMIUM").unwrap_or_else(|_| "chromium".into());
+    if !have("node") || !have(&chromium) {
+        eprintln!("view-check skipped: node or {chromium} is not here");
+        return;
+    }
+    let (dir, _, _) = played();
+    let (config, views) = settings("view-check-end");
+    run_ok(&["view", dir.to_str().unwrap()], &config);
+    let scores = |extra: &[&str], out: &str| -> Vec<String> {
+        let out = views.join(out);
+        let o = Command::new("node")
+            .arg(repo().join("tools/view-check.mjs"))
+            .args([views.join("standin-vs-house.html").to_str().unwrap(), "--size", "412x915", "--dpr", "1", "--play", "1", "--round", "5", "--out", out.to_str().unwrap()])
+            .args(extra)
+            .output()
+            .unwrap();
+        let report = json(&out.join("report.json"));
+        assert!(o.status.success(), "{report}\n{}", String::from_utf8_lossy(&o.stderr));
+        report["top"]["round_scores"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect()
+    };
+    let before = scores(&[], "before");
+    assert!((1..=4).all(|k| before.iter().any(|s| s.starts_with(&format!("{k}: ")))), "rounds 1 to 4 are seen: {before:?}");
+    assert!(!before.iter().any(|s| s.starts_with("5: ")), "round 5 is not played yet: {before:?}");
+    let after = scores(&["--end"], "after");
+    assert!(after.iter().any(|s| s.starts_with("5: ")), "round 5 after its last battle: {after:?}");
 }

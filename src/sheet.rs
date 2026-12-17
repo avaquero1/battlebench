@@ -48,11 +48,11 @@ pub const GLOSSARY: &[(&str, &str, &str)] = &[
     ("bands", "Accuracy by range",
      "Shots and hits sorted by the range of the shot: the distance between the two tank centres in the tick before the shell appeared (the state the script saw when it chose to fire). Close is under 8 tiles, mid is 8 to under 16 tiles, far is 16 tiles or more."),
     ("wall", "Shots into walls",
-     "Shells of the tank that burst on a wall. Shells still in the air when the round ended are counted apart; shots = hits + walls + still flying."),
+     "Shells of the tank that burst on a wall. Shells still in the air when the round ended are counted apart; shots = hits + walls + still in the air."),
     ("blind", "Shots out of sight",
      "Shots fired when the two tanks were out of sight of each other in the tick before the shell appeared."),
     ("first_hit", "First hit",
-     "The tick (and game time) of the tank's first hit on the enemy, and which shot of the round it was. Over the match: the mean of those ticks over the rounds that had a hit."),
+     "The tick (see Time) and game time of the tank's first hit on the enemy, and which shot of the round it was. Over the match: the mean of those ticks over the rounds that had a hit."),
     ("dealt", "Damage dealt",
      "The sum of the damage of the tank's hits on the enemy, in armour points (a hit takes 10 armour, pack/RULES.md)."),
     ("taken", "Damage taken",
@@ -84,7 +84,7 @@ pub const GLOSSARY: &[(&str, &str, &str)] = &[
     ("script_change", "Change at the break",
      "At the break before a round: the script of that round against the script of the round before, by bytes (kept: the same bytes) and, when it changed, the lines added and removed. 'Kept, the hand-in failed' is a flag in result.json: the check refused the new script and the old one played."),
     ("ops", "Ops",
-     "What the script's ticks cost, from orders.csv: the median and the largest ops of one tick. Over the match: the median of every tick of every round, and the largest."),
+     "What the script's ticks cost, from orders.csv, in ops (the operations the script's VM counts; a tick may use 100 M, pack/API.md): the median and the largest of one tick. Shown as 26.0 k for thousands and 41.9 M for millions, with one decimal. Over the match: the median of every tick of every round, and the largest."),
     ("errors", "Script errors",
      "Errors: ticks where the script threw an error (summary.json). Ignored orders: events of type warning. Ticks without orders: ticks in orders.csv whose outcome is not ok (an error, a soft stop, a restart or a dead VM)."),
     ("note", "Break note",
@@ -830,6 +830,18 @@ fn row(key: &str, a: &str, b: &str, bars: Option<(Option<f64>, Option<f64>)>) ->
     )
 }
 
+/// Ops as a readable number with its unit: `812 ops`, `26.0 k ops`, `41.9 M ops` (a whole number of ops or a median of two).
+fn ops_text(v: &Value) -> String {
+    let Some(x) = v.as_f64() else { return "—".to_string() };
+    if x < 1_000.0 {
+        format!("{} ops", x.round() as i64)
+    } else if x < 1_000_000.0 {
+        format!("{:.1} k ops", x / 1_000.0)
+    } else {
+        format!("{:.1} M ops", x / 1_000_000.0)
+    }
+}
+
 fn row2(key: &str, a: String, b: String) -> String {
     row(key, &a, &b, None)
 }
@@ -857,7 +869,7 @@ fn block(a: &Value, b: &Value, sh: &Value, whole: bool, out: &mut String) {
         let (va, vb) = both(&|v| f(&v["shooting"]));
         out.push_str(&format!("<div class=\"row sub\"><div class=\"cap\">{} · {label}</div><div class=\"vals\"><div class=\"va\"><span class=\"v\">{va}</span></div><div class=\"vb\"><span class=\"v\">{vb}</span></div></div></div>\n", html_escape(gloss("bands"))));
     }
-    out.push_str(&row2("wall", format!("{}<small>{} still flying</small>", i(&sa["walls"]), i(&sa["flying"])), format!("{}<small>{} still flying</small>", i(&sb["walls"]), i(&sb["flying"]))));
+    out.push_str(&row2("wall", format!("{}<small>{} more still in the air at the end</small>", i(&sa["walls"]), i(&sa["flying"])), format!("{}<small>{} more still in the air at the end</small>", i(&sb["walls"]), i(&sb["flying"]))));
     out.push_str(&row2("blind", num(i(&sa["out_of_sight"])), num(i(&sb["out_of_sight"]))));
     let rounds = i(&a["rounds"]);
     let fh = |s: &Value| {
@@ -929,7 +941,7 @@ fn block(a: &Value, b: &Value, sh: &Value, whole: bool, out: &mut String) {
             }
         };
         out.push_str(&row2("script_size", size(xa), size(xb)));
-        let ops = |x: &Value| if x.is_null() { "—".to_string() } else { format!("median {}<small>most {}</small>", x["ops_median"].as_i64().map_or_else(|| fl(&x["ops_median"], 1), num), num(i(&x["ops_max"]))) };
+        let ops = |x: &Value| if x.is_null() { "—".to_string() } else { format!("median {}<small>most {} in one tick</small>", ops_text(&x["ops_median"]), ops_text(&x["ops_max"])) };
         out.push_str(&row2("ops", ops(xa), ops(xb)));
         let errs = |x: &Value| {
             if x.is_null() { "—".to_string() } else { format!("{} errors<small>{} ignored orders · {} ticks without orders</small>", num(i(&x["errors"])), num(i(&x["ignored_orders"])), num(i(&x["ticks_without_orders"]))) }
@@ -996,7 +1008,20 @@ fn round_title(d: &Value, r: &Value) -> String {
         let p = |s: &str| crate::viewer::points_halves(&r["points"][s]).map_or("—".to_string(), crate::viewer::points_text);
         return format!("Round {} · {who} · {} – {} on battle points", i(&r["round"]), p("A"), p("B"));
     }
-    format!("Round {} · {who} · {} · {}", i(&r["round"]), html_escape(r["how"].as_str().unwrap_or("")), crate::fmt::clock(i(&r["ticks"]) as u32))
+    format!("Round {} · {}", i(&r["round"]), ending_words(&who, r["how"].as_str().unwrap_or(""), i(&r["ticks"])))
+}
+
+/// How a battle or a round of one battle ended, in plain words: "Opus 5.5 won on armour at the time limit (1:30.0)".
+/// `who` is "X won" or "a draw". `how` is the engine's word (destroyed, both-destroyed, time).
+fn ending_words(who: &str, how: &str, ticks: i64) -> String {
+    let at = crate::fmt::clock(ticks as u32);
+    match (who, how) {
+        ("a draw", "both-destroyed") => format!("a draw, both tanks destroyed ({at})"),
+        ("a draw", "time") => format!("a draw on armour at the time limit ({at})"),
+        (_, "destroyed") => format!("{who} by destroying the enemy ({at})"),
+        (_, "time") => format!("{who} on armour at the time limit ({at})"),
+        _ => format!("{who} · {} · {at}", html_escape(how)),
+    }
 }
 
 fn dur_words(s: f64) -> String {
@@ -1187,7 +1212,7 @@ pub fn sheet_page(d: &Value, replay_link: Option<&str>) -> String {
         body.push_str("<section class=\"card\"><h2>No rounds were played</h2><p class=\"t2\">There is nothing to measure.</p></section>\n");
     } else {
         let played = if i(&d["battles_played"]) > i(&d["rounds_played"]) { format!("{} rounds, {} battles", i(&d["rounds_played"]), i(&d["battles_played"])) } else { format!("{} rounds", i(&d["rounds_played"])) };
-        body.push_str(&format!("<section class=\"card\"><h2>The whole match</h2>\n<p class=\"t3 small\">{played}. Counts are added over the battles; ratios are made from the added counts.</p>\n"));
+        body.push_str(&format!("<section class=\"card\"><h2>The whole match</h2>\n<p class=\"t3 small\">{played}. Counts are added over the battles; ratios are made from the added counts. A tick is 1/20 of a second: see <a href=\"#glossary\">Time in the glossary</a> at the bottom of the page.</p>\n"));
         body.push_str(&card_head(d));
         block(&d["match"]["A"], &d["match"]["B"], &d["match"]["shared"], true, &mut body);
         body.push_str("</section>\n");
@@ -1198,7 +1223,7 @@ pub fn sheet_page(d: &Value, replay_link: Option<&str>) -> String {
             if several {
                 let each: Vec<String> = r["battles"].as_array().into_iter().flatten().map(|b| {
                     let who = b["winner"].as_str().map_or("a draw".to_string(), |w| format!("{} won", side_label(d, w)));
-                    format!("Battle {}: {who} · {} · {}", i(&b["battle"]), html_escape(b["how"].as_str().unwrap_or("")), crate::fmt::clock(i(&b["ticks"]) as u32))
+                    format!("Battle {}: {}", i(&b["battle"]), ending_words(&who, b["how"].as_str().unwrap_or(""), i(&b["ticks"])))
                 }).collect();
                 body.push_str(&format!("<p class=\"t2 small\">{}</p><p class=\"t3 small\">The numbers below are added over the round's battles.</p>", each.join("<br>")));
             }
@@ -1326,6 +1351,24 @@ mod tests {
         assert!(first_two_lines("\n  \n").is_empty());
         let long = "x".repeat(700);
         assert_eq!(first_two_lines(&long)[0].chars().count(), NOTE_LINE_MAX + 1);
+    }
+
+    #[test]
+    fn ops_have_a_unit_and_one_decimal() {
+        assert_eq!(ops_text(&json!(812)), "812 ops");
+        assert_eq!(ops_text(&json!(26017.0)), "26.0 k ops");
+        assert_eq!(ops_text(&json!(30704056.5)), "30.7 M ops");
+        assert_eq!(ops_text(&json!(78639926)), "78.6 M ops");
+        assert_eq!(ops_text(&json!(41887841.0)), "41.9 M ops");
+        assert_eq!(ops_text(&Value::Null), "—");
+    }
+
+    #[test]
+    fn an_ending_is_said_in_plain_words() {
+        assert_eq!(ending_words("Opus 5.5 won", "time", 1800), "Opus 5.5 won on armour at the time limit (1:30.0)");
+        assert_eq!(ending_words("Fable 5.2 won", "destroyed", 1113), "Fable 5.2 won by destroying the enemy (0:55.6)");
+        assert_eq!(ending_words("a draw", "both-destroyed", 1113), "a draw, both tanks destroyed (0:55.6)");
+        assert_eq!(ending_words("a draw", "time", 1800), "a draw on armour at the time limit (1:30.0)");
     }
 
     #[test]
