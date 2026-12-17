@@ -223,18 +223,16 @@ pub fn count(dirs: &[PathBuf]) -> Result<(BTreeMap<String, Cell>, Vec<Played>), 
                 }
             }
             if !c.house {
-                for p in s["phases"].as_array().into_iter().flatten() {
-                    let usd = p["ledger"]["usd"].as_f64().unwrap_or(0.0);
-                    let t = p["time_s"].as_f64().unwrap_or(0.0);
-                    if p["phase"].as_str() == Some("build") {
-                        c.build_usd.push(usd);
-                        c.build_s.push(t);
+                for p in phase_costs(s["phases"].as_array().map(Vec::as_slice).unwrap_or(&[])) {
+                    if p.name == "build" {
+                        c.build_usd.push(p.usd);
+                        c.build_s.push(p.time_s);
                     } else {
-                        c.break_usd.push(usd);
-                        c.break_s.push(t);
+                        c.break_usd.push(p.usd);
+                        c.break_s.push(p.time_s);
                     }
-                    c.paused_s += p["paused_s"].as_f64().unwrap_or(0.0);
-                    c.held_s += p["held_s"].as_f64().unwrap_or(0.0);
+                    c.paused_s += p.paused_s;
+                    c.held_s += p.held_s;
                 }
                 let (n, floor) = practice(&dir.join("sides").join(slot));
                 c.practice += n;
@@ -274,6 +272,39 @@ pub fn count(dirs: &[PathBuf]) -> Result<(BTreeMap<String, Cell>, Vec<Played>), 
                 bucket[1] += 1.0;
                 if lost_before {
                     c.bounce[0] += pts;
+/// What one phase (the build, or a break) cost a side: its main turn and its load-check retry together.
+#[derive(Debug, PartialEq)]
+pub struct PhaseCost {
+    pub name: String,
+    pub usd: f64,
+    pub time_s: f64,
+    pub paused_s: f64,
+    pub held_s: f64,
+}
+
+/// The phases of a side from its result.json rows, one entry a phase. A retry runs on its phase's ledger, so its row
+/// holds the phase's money so far, the main turn's included: a phase's money is its last row's, not the rows' sum.
+/// Each turn has its own clock, so time, pauses and holds add.
+pub fn phase_costs(rows: &[Value]) -> Vec<PhaseCost> {
+    let mut out: Vec<PhaseCost> = vec![];
+    for p in rows {
+        let name = p["phase"].as_str().unwrap_or("");
+        let at = match out.iter().position(|c| c.name == name) {
+            Some(i) => i,
+            None => {
+                out.push(PhaseCost { name: name.to_string(), usd: 0.0, time_s: 0.0, paused_s: 0.0, held_s: 0.0 });
+                out.len() - 1
+            }
+        };
+        let c = &mut out[at];
+        c.usd = p["ledger"]["usd"].as_f64().unwrap_or(0.0);
+        c.time_s += p["time_s"].as_f64().unwrap_or(0.0);
+        c.paused_s += p["paused_s"].as_f64().unwrap_or(0.0);
+        c.held_s += p["held_s"].as_f64().unwrap_or(0.0);
+    }
+    out
+}
+
                     c.bounce[1] += 1.0;
                 }
                 lost_before = idx == 1;
