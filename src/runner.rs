@@ -4,7 +4,7 @@
 //! The phases: the build, then five rounds with a break after each of the first four (design decision 1: all five
 //! rounds are played). Both sides work at the same time; a round starts when both have ended their turn or hit a limit.
 //! In each turn the runner keeps the side's budget file, prices its ledger, and cuts it at the phase's time or money,
-//! after a stall, at a cap of the optional hook, or when our side failed (void: resumed at most `void_resumes` times).
+//! after a stall, or when our side failed (void: resumed at most `void_resumes` times).
 //! A cut copies `tank.js` first, then sends SIGINT to the lane (which ends the model's turn) and kills the lane's
 //! process group after `grace_s`. The handed-in script gets the load check (design 4.7) and one retry of 5 minutes.
 //!
@@ -18,8 +18,9 @@
 //!   summary.md     the same in a few lines
 //!
 //! Host-only parts (a plan's usage meter, a quiet machine, rows for a usage ledger) are behind one optional hook (`hook` in the
-//! local settings, or BB_HOOK): `hook precheck|meter|event`, a JSON object on stdin and one on stdout (lanes/README.md,
-//! "The hook").
+//! local settings, or BB_HOOK): `hook precheck|meter|hold|event`, a JSON object on stdin and one on stdout (lanes/README.md,
+//! "The hook"). A cap of the host's (a plan's night window or nightly share) is ours, not the model's (design 5.6): it
+//! holds the whole match with both clocks stopped until the hook lets it go on, and cuts no side.
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -85,6 +86,8 @@ pub struct Deal {
     pub void_resumes: u32,
     pub max_pauses: u32,
     pub meter_every_s: f64,
+    /// The longest a match may be held by the host's caps (seconds; default a week). Past it the match is void.
+    pub hold_max_s: f64,
     pub raw: Value,
 }
 
@@ -107,6 +110,7 @@ impl Deal {
             void_resumes: f("/void_resumes")? as u32,
             max_pauses: f("/max_pauses")? as u32,
             meter_every_s: f("/meter_every_s")?,
+            hold_max_s: v["hold_max_s"].as_f64().unwrap_or(7.0 * 86_400.0),
             raw: v,
         })
     }
@@ -258,6 +262,24 @@ struct Cut {
     killed: bool,
 }
 
+impl Cut {
+    /// A pause or a hold: the turn's clock stops at the SIGINT, and the turn is launched again later.
+    fn stops_clock(&self) -> bool {
+        self.why == "pause" || self.why == "hold"
+    }
+}
+
+/// The match held by a cap of the host's (design 5.6, rule 3: our limit, not the model's). Every turn of the phase
+/// waits with its clock stopped; the hook's `hold` answer says when the match goes on.
+struct Hold {
+    since: Instant,
+    since_unix: f64,
+    from: String,
+    why: String,
+    phase: String,
+    next_ask: Instant,
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Kind {
     Main,
@@ -282,6 +304,8 @@ struct Turn {
     cut: Option<Cut>,
     paused: Option<(Instant, Option<f64>, String)>, // since, resume at (unix; None = when the hook says ok), why
     paused_s: f64,
+    /// The part of paused_s the match was held (a cap of the host's).
+    held_s: f64,
     /// Paused because the other side paused (design 4.2: a pause stops both sides' clocks); ready whenever it is.
     pause_follow: bool,
     last_act: Instant,
@@ -333,6 +357,10 @@ pub struct Runner {
     pack_tank: Vec<u8>,
     pauses: u32,
     meter_at: Instant,
+    held: Option<Hold>,
+    holds: Vec<Value>,
+    /// 0 in the build, k in break k (for the time a hold's match has left).
+    phase_no: u32,
 }
 
 impl Runner {
@@ -442,7 +470,7 @@ impl Runner {
             });
         }
         let pack_tank = std::fs::read(root.join("pack/tank.js")).map_err(|e| e.to_string())?;
-        Ok(Runner { root, cfg, exe, out, id, deal, prices, prices_file, sides, log, hook, secrets, pack_tank, pauses: 0, meter_at: Instant::now() })
+        Ok(Runner { root, cfg, exe, out, id, deal, prices, prices_file, sides, log, hook, secrets, pack_tank, pauses: 0, meter_at: Instant::now(), held: None, holds: vec![], phase_no: 0 })
     }
 
     fn rel(&self, p: &Path) -> String {
@@ -614,6 +642,7 @@ impl Runner {
             cut: None,
             paused: None,
             paused_s: 0.0,
+            held_s: 0.0,
             pause_follow: false,
             last_act: Instant::now(),
             act: 0,
@@ -685,7 +714,7 @@ impl Runner {
     }
 
     fn running_s(&self, t: &Turn) -> f64 {
-        let pause_at = t.cut.as_ref().filter(|c| c.why == "pause").map(|c| c.at);
+        let pause_at = t.cut.as_ref().filter(|c| c.stops_clock()).map(|c| c.at);
         t.used_s + t.launched.map(|l| pause_at.map_or(l.elapsed(), |p| p.saturating_duration_since(l)).as_secs_f64()).unwrap_or(0.0)
     }
 
@@ -736,7 +765,7 @@ impl Runner {
         if t.cut.is_some() || t.child.is_none() {
             return;
         }
-        if why != "pause" && why != "void" {
+        if why != "pause" && why != "hold" && why != "void" {
             self.hand_in(t);
         }
         let pid = t.child.as_ref().unwrap().id();
@@ -778,12 +807,16 @@ impl Runner {
             let code = st.code().unwrap_or(128);
             let cut = t.cut.take();
             // a pause stops the clock when the runner pauses, not when the lane has finished stopping
-            let pause_at = cut.as_ref().filter(|c| c.why == "pause").map(|c| c.at);
+            let pause_at = cut.as_ref().filter(|c| c.stops_clock()).map(|c| c.at);
             t.used_s += t.launched.take().map(|l| pause_at.map_or(l.elapsed(), |p| p.saturating_duration_since(l)).as_secs_f64()).unwrap_or(0.0);
             t.child = None;
             let infra = t.sum.infra.len() > t.infra_seen;
             self.log(&format!("side {} {}: lane exited {code}{}", SIDE_NAMES[t.slot], t.phase, cut.as_ref().map(|c| format!(" after the cut ({})", c.why)).unwrap_or_default()));
             if let Some(c) = &cut {
+                if c.why == "hold" || (c.why == "pause" && self.held.is_some()) {
+                    t.paused = Some((c.at, None, "hold".into()));
+                    return Ok(false);
+                }
                 if c.why == "pause" {
                     if t.pause_follow {
                         t.paused = Some((c.at, Some(0.0), "the other side's pause".into()));
@@ -813,7 +846,7 @@ impl Runner {
             match &cut {
                 Some(c) => {
                     t.ended = Some(c.why.clone());
-                    if c.why == "time" || c.why == "money" || c.why == "cap" || c.why == "window-out" {
+                    if c.why == "time" || c.why == "money" || c.why == "window-out" {
                         t.limits_hit.push(c.why.clone());
                     }
                 }
@@ -878,7 +911,7 @@ impl Runner {
     /// Design 4.2: a pause stops the match clock for both sides. While one turn is paused (or being paused), every
     /// other running turn of the phase is paused too; when every paused turn is ready, they all resume together.
     fn pauses_together(&mut self, turns: &mut [Turn]) -> Result<(), String> {
-        let pausing = |t: &Turn| t.paused.is_some() || t.cut.as_ref().is_some_and(|c| c.why == "pause");
+        let pausing = |t: &Turn| t.paused.is_some() || t.cut.as_ref().is_some_and(Cut::stops_clock);
         if !turns.iter().any(|t| pausing(t) && !t.pause_follow) {
             // only followers are left paused (the pause that held them ended in a cut or a finish): they are ready
         } else {
@@ -891,7 +924,7 @@ impl Runner {
                 }
             }
         }
-        if !turns.iter().any(|t| t.paused.is_some()) || turns.iter().any(|t| t.cut.as_ref().is_some_and(|c| c.why == "pause")) {
+        if !turns.iter().any(|t| t.paused.is_some()) || turns.iter().any(|t| t.cut.as_ref().is_some_and(Cut::stops_clock)) {
             return Ok(());
         }
         let now = now_unix();
@@ -901,10 +934,16 @@ impl Runner {
         for t in turns.iter_mut() {
             let Some((since, _, why)) = t.paused.take() else { continue };
             t.paused_s += since.elapsed().as_secs_f64();
+            if why == "hold" {
+                t.held_s += since.elapsed().as_secs_f64();
+            }
             t.pause_follow = false;
             self.log(&format!("side {} {}: resumed after a pause ({why}, {:.1} s)", SIDE_NAMES[t.slot], t.phase, since.elapsed().as_secs_f64()));
-            t.prompt = std::fs::read_to_string(self.root.join("prompts/resume-pause.txt")).unwrap_or_default();
-            t.resume = true;
+            // a turn held before its first launch starts with its own message
+            if t.launches > 0 {
+                t.prompt = std::fs::read_to_string(self.root.join("prompts/resume-pause.txt")).unwrap_or_default();
+                t.resume = true;
+            }
             self.launch(t)?;
         }
         Ok(())
@@ -959,6 +998,7 @@ impl Runner {
             "ended": t.ended,
             "time_s": (t.used_s * 10.0).round() / 10.0,
             "paused_s": (t.paused_s * 10.0).round() / 10.0,
+            "held_s": (t.held_s * 10.0).round() / 10.0,
             "time_limit_s": t.limit_s,
             "money_limit_usd": t.limit_usd,
             "ledger": t.sum.json(),
@@ -986,8 +1026,12 @@ impl Runner {
 
     /// Runs the turns of one phase for every model side, at the same time, until all are done.
     fn run_turns(&mut self, mut turns: Vec<Turn>) -> Result<Vec<Turn>, String> {
+        // a cap of the host's that is already due holds the phase before any lane starts
+        self.meter(&mut turns, true)?;
         for t in turns.iter_mut() {
-            self.launch(t)?;
+            if t.paused.is_none() {
+                self.launch(t)?;
+            }
         }
         self.meter_at = Instant::now();
         loop {
@@ -1000,48 +1044,47 @@ impl Runner {
             if all {
                 break;
             }
-            self.meter(&mut turns);
+            self.meter(&mut turns, false)?;
             self.pauses_together(&mut turns)?;
             std::thread::sleep(Duration::from_millis(200));
         }
         Ok(turns)
     }
 
-    /// The hook's meter, for plan lanes (a host's usage meter and nightly cap). `cap` cuts every running plan turn;
-    /// `pause` pauses them until the hook says `ok` (pauses_together then pauses the other side too).
-    fn meter(&mut self, turns: &mut [Turn]) {
-        if self.hook.is_none() || self.meter_at.elapsed().as_secs_f64() < self.deal.meter_every_s {
-            return;
+    /// The hook's meter, for plan lanes (a host's usage meter and nightly cap). `hold` (or `cap`, its old name) holds
+    /// the match (see `hold`); `pause` pauses the metered turns until the hook says `ok` (pauses_together then pauses
+    /// the other side too). While the match is held, the hook is asked `hold` instead. `now` asks at once.
+    fn meter(&mut self, turns: &mut [Turn], now: bool) -> Result<(), String> {
+        if self.hook.is_none() {
+            return Ok(());
+        }
+        if self.held.is_some() {
+            return self.hold_check(turns);
+        }
+        if !now && self.meter_at.elapsed().as_secs_f64() < self.deal.meter_every_s {
+            return Ok(());
         }
         let plan: Vec<usize> = (0..turns.len()).filter(|&i| !turns[i].done && self.sides[turns[i].slot].lane.as_ref().is_some_and(Lane::plan)).collect();
         if plan.is_empty() {
-            return;
+            return Ok(());
         }
         self.meter_at = Instant::now();
         // while paused: since when, and the plan's own reset time when its proxy saw one (a 429's reset header)
         let since = plan.iter().filter_map(|&i| turns[i].paused.as_ref().map(|p| now_unix() - p.0.elapsed().as_secs_f64())).reduce(f64::min);
         let reset = plan.iter().filter(|&&i| turns[i].paused.is_some()).filter_map(|&i| turns[i].sum.plan_limit.as_ref().and_then(|p| p["reset_unix"].as_f64())).reduce(f64::max);
         let ans = self.hook("meter", &json!({"match": self.id, "paused": since.is_some(), "paused_since_unix": since, "reset_unix": reset}));
-        let Some(ans) = ans else { return };
+        let Some(ans) = ans else { return Ok(()) };
+        let _ = std::fs::OpenOptions::new().create(true).append(true).open(self.out.join("meter.jsonl")).and_then(|mut f| writeln!(f, "{}", json!({"t": iso_now(), "answer": ans})));
+        if let Some(why) = ans["hold"].as_str().or(ans["cap"].as_str()) {
+            self.hold(turns, why);
+            return Ok(());
+        }
         if ans["pause"].is_string() && plan.iter().any(|&i| turns[i].paused.is_none() && turns[i].cut.is_none()) {
             self.pauses += 1;
         }
-        let _ = std::fs::OpenOptions::new().create(true).append(true).open(self.out.join("meter.jsonl")).and_then(|mut f| writeln!(f, "{}", json!({"t": iso_now(), "answer": ans})));
         for i in plan {
             let t = &mut turns[i];
-            if let Some(why) = ans["cap"].as_str() {
-                if t.paused.is_some() {
-                    t.paused = None;
-                    t.ended = Some("cap".into());
-                    t.limits_hit.push("cap".into());
-                    self.hand_in(t);
-                    let _ = self.finish(t);
-                } else {
-                    let why = format!("cap: {why}");
-                    self.log(&why);
-                    self.cut(t, "cap");
-                }
-            } else if let Some(why) = ans["pause"].as_str() {
+            if let Some(why) = ans["pause"].as_str() {
                 if t.paused.is_none() && t.cut.is_none() {
                     let why = why.to_string();
                     self.pause(t, &why);
@@ -1052,6 +1095,88 @@ impl Runner {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Holds the match: a cap of the host's fired (a plan's night window, its nightly share). Design 5.6 and andre's
+    /// rule 3: our limits are not the model's, so no side is cut. Every turn of the phase stops (a running one gets
+    /// SIGINT, one not yet started waits), both clocks stop, and all go on together when the hold ends (`hold_check`).
+    /// A hold is not a pause of the deal's `max_pauses`.
+    fn hold(&mut self, turns: &mut [Turn], why: &str) {
+        let phase = turns.first().map(|t| t.phase.clone()).unwrap_or_default();
+        self.log(&format!("hold ({why}): the match waits, both clocks stopped"));
+        for t in turns.iter_mut() {
+            if t.done {
+                continue;
+            }
+            if let Some(p) = &mut t.paused {
+                p.1 = None;
+                p.2 = "hold".into();
+                continue;
+            }
+            if t.child.is_none() {
+                t.paused = Some((Instant::now(), None, "hold".into()));
+                continue;
+            }
+            let _ = std::fs::OpenOptions::new().append(true).open(self.ledger_of(t)).and_then(|mut f| writeln!(f, "{}", json!({"type": "pause-start", "t": iso_now(), "why": format!("hold: {why}")})));
+            // a pause being stopped becomes a hold when its lane exits (poll); a cut of the turn's own goes on
+            if t.cut.is_none() {
+                self.log(&format!("side {} {}: pause (hold: both clocks stop)", SIDE_NAMES[t.slot], t.phase));
+                self.cut(t, "hold");
+            }
+        }
+        self.held = Some(Hold { since: Instant::now(), since_unix: now_unix(), from: iso_now(), why: why.into(), phase, next_ask: Instant::now() });
+    }
+
+    /// While held: once every held lane has stopped, asks the hook `hold` (every `retry_s` it gives). `wait` keeps
+    /// the hold; any other answer (or none) ends it, and pauses_together launches every turn again together. Past the
+    /// deal's `hold_max_s` the match is void (our side failed).
+    fn hold_check(&mut self, turns: &mut [Turn]) -> Result<(), String> {
+        let Some(h) = &self.held else { return Ok(()) };
+        if Instant::now() < h.next_ask || turns.iter().any(|t| t.cut.as_ref().is_some_and(Cut::stops_clock)) {
+            return Ok(());
+        }
+        if h.since.elapsed().as_secs_f64() > self.deal.hold_max_s {
+            return Err(format!("the match was held longer than the deal's hold_max_s ({} s): {}", self.deal.hold_max_s, h.why));
+        }
+        let input = json!({"match": self.id, "phase": h.phase, "why": h.why, "held_since_unix": h.since_unix, "left_s": self.left_s(turns).round()});
+        let ans = self.hook("hold", &input);
+        let _ = std::fs::OpenOptions::new().create(true).append(true).open(self.out.join("meter.jsonl")).and_then(|mut f| writeln!(f, "{}", json!({"t": iso_now(), "event": "hold", "answer": ans})));
+        if let Some(a) = ans.as_ref().filter(|a| a["wait"].is_string()) {
+            let retry = a["retry_s"].as_f64().unwrap_or(60.0).max(1.0);
+            let why = a["wait"].as_str().unwrap_or("").to_string();
+            self.log(&format!("held: {why} (asking again in {retry} s)"));
+            if let Some(h) = &mut self.held {
+                h.next_ask = Instant::now() + Duration::from_secs_f64(retry);
+            }
+            return Ok(());
+        }
+        let h = self.held.take().unwrap();
+        let s = h.since.elapsed().as_secs_f64();
+        self.log(&format!("hold over after {}: the match goes on", span(s)));
+        let mut slots = vec![];
+        for t in turns.iter_mut() {
+            if let Some(p) = &mut t.paused {
+                if p.2 == "hold" {
+                    p.1 = Some(now_unix());
+                    slots.push(t.slot);
+                }
+            }
+        }
+        for i in slots {
+            self.sides[i].flags.push(format!("{}: held {} by our cap ({})", h.phase, span(s), h.why));
+        }
+        self.holds.push(json!({"phase": h.phase, "why": h.why, "from": h.from, "to": iso_now(), "s": (s * 10.0).round() / 10.0}));
+        self.meter_at = Instant::now();
+        Ok(())
+    }
+
+    /// The longest the match can still run: the phase's time left and a retry, the breaks after it, and the rounds.
+    fn left_s(&self, turns: &[Turn]) -> f64 {
+        let phase = turns.iter().filter(|t| !t.done).map(|t| (t.limit_s - self.running_s(t)).max(0.0)).fold(0.0, f64::max) + self.deal.retry_s;
+        let breaks = self.deal.rounds.saturating_sub(1).saturating_sub(self.phase_no) as f64;
+        let rounds = self.deal.rounds.saturating_sub(self.phase_no) as f64;
+        phase + breaks * (self.deal.brk.0 + self.deal.retry_s) + rounds * 60.0
     }
 
     // ---- rounds ------------------------------------------------------------------------------------------------
@@ -1155,6 +1280,7 @@ impl Runner {
         let task = std::fs::read_to_string(self.root.join("pack/TASK.md")).map_err(|e| e.to_string())?;
         let first = std::fs::read_to_string(self.root.join("prompts/first.txt")).map_err(|e| e.to_string())?;
         // the build
+        self.phase_no = 0;
         let mut turns = vec![];
         for i in 0..2 {
             if self.sides[i].lane.is_some() {
@@ -1230,6 +1356,7 @@ impl Runner {
                 turns.push(self.new_turn(i, &format!("break-{k}"), Kind::Main, p, self.deal.brk.0, self.deal.brk.1));
             }
             let before: Vec<Option<String>> = self.sides.iter().map(|s| s.script.clone()).collect();
+            self.phase_no = k;
             let turns = self.run_turns(turns)?;
             for t in &turns {
                 let s = &mut self.sides[t.slot];
@@ -1310,6 +1437,7 @@ impl Runner {
             "score_line": format!("A {} : {} B", score[0], score[1]),
             "winner": winner,
             "rounds": rounds,
+            "holds": self.holds,
             "sides": sides,
             "prices": self.prices_file.file_name().map(|n| n.to_string_lossy().to_string()),
             "ended": iso_now(),
@@ -1324,6 +1452,17 @@ pub fn cgroup_limits(pid: u32) -> Value {
     let d = Path::new("/sys/fs/cgroup").join(path.trim_start_matches('/'));
     let r = |f: &str| std::fs::read_to_string(d.join(f)).ok().map(|s| s.trim().to_string());
     json!({"cgroup": path.rsplit('/').next(), "cpu.max": r("cpu.max"), "memory.max": r("memory.max"), "memory.swap.max": r("memory.swap.max")})
+}
+
+/// A length of time in words: seconds, minutes or hours.
+fn span(s: f64) -> String {
+    if s >= 3600.0 {
+        format!("{:.1} h", s / 3600.0)
+    } else if s >= 60.0 {
+        format!("{:.0} min", s / 60.0)
+    } else {
+        format!("{s:.0} s")
+    }
 }
 
 fn describe(s: &SideSpec) -> String {
@@ -1361,6 +1500,11 @@ pub fn summary_md(v: &Value) -> String {
             s += &format!(" (flags: {})", flags.join("; "));
         }
         s.push('\n');
+    }
+    let holds = v["holds"].as_array().cloned().unwrap_or_default();
+    if !holds.is_empty() {
+        let each: Vec<String> = holds.iter().map(|h| format!("{} for {} ({})", h["phase"].as_str().unwrap_or(""), span(h["s"].as_f64().unwrap_or(0.0)), h["why"].as_str().unwrap_or(""))).collect();
+        s += &format!("- Held by our caps, both clocks stopped, no side cut: {}\n", each.join("; "));
     }
     s.push('\n');
     for r in v["rounds"].as_array().into_iter().flatten() {

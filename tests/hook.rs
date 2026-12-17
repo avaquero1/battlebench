@@ -1,5 +1,5 @@
-//! The runner's hook interface (lanes/README.md, "The hook"): `hook precheck|meter|event`, one JSON object in and one
-//! out. A scripted hook (tests/scripted-hook.js) answers from a list; the metered stand-in (lanes/test/metered) is a
+//! The runner's hook interface (lanes/README.md, "The hook"): `hook precheck|meter|hold|event`, one JSON object in and
+//! one out. A scripted hook (tests/scripted-hook.js) answers from a list; the metered stand-in (lanes/test/metered) is a
 //! side the hook's meter watches, as it watches a plan lane. No model is called. The plan lane's own hook
 //! (lanes/plan/hook) has its own tests (lanes/plan/hook/test/hook.test.js, run here too).
 use std::path::{Path, PathBuf};
@@ -20,19 +20,23 @@ fn jsonl(p: &Path) -> Vec<Value> {
 /// One match at a time (the machine's rule: at most 3 battle processes at once).
 static ONE: Mutex<()> = Mutex::new(());
 
-/// A match with the scripted hook; returns the runner's output, the match folder and the hook's log.
-fn play(name: &str, a: &str, script: Value, wait: bool) -> (Output, PathBuf, Vec<Value>) {
+/// A match with the scripted hook; returns the runner's output, the match folder and the hook's log. `b` is side B
+/// (`house:still`, or a stand-in lane), and `deal` changes the test deal (one round unless it says otherwise).
+fn play_with(name: &str, a: &str, b: &str, deal_set: Value, script: Value, wait: bool) -> (Output, PathBuf, Vec<Value>) {
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let dir = repo().join("target/test-hook").join(name);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let mut deal: Value = serde_json::from_str(&std::fs::read_to_string(repo().join("deals/test.json")).unwrap()).unwrap();
     deal["rounds"] = json!(1);
+    for (k, v) in deal_set.as_object().unwrap() {
+        deal[k] = v.clone();
+    }
     std::fs::write(dir.join("deal.json"), deal.to_string()).unwrap();
     std::fs::write(dir.join("hook.json"), script.to_string()).unwrap();
     let out = dir.join("match");
     let mut c = Command::new("nice");
-    c.args(["-n", "19", env!("CARGO_BIN_EXE_battlebench"), "match", "--a", a, "--b", "house:still", "--deal"])
+    c.args(["-n", "19", env!("CARGO_BIN_EXE_battlebench"), "match", "--a", a, "--b", b, "--deal"])
         .arg(dir.join("deal.json"))
         .arg("--out")
         .arg(&out)
@@ -48,28 +52,35 @@ fn play(name: &str, a: &str, script: Value, wait: bool) -> (Output, PathBuf, Vec
     (o, out, log)
 }
 
+fn play(name: &str, a: &str, script: Value, wait: bool) -> (Output, PathBuf, Vec<Value>) {
+    play_with(name, a, "house:still", json!({}), script, wait)
+}
+
+fn result(out: &Path) -> Value {
+    serde_json::from_str(&std::fs::read_to_string(out.join("result.json")).unwrap()).unwrap()
+}
+
 #[test]
-fn the_hook_holds_the_start_pauses_resumes_and_caps_a_metered_side() {
-    // precheck: wait once (--wait waits retry_s), then go. meter (each second): ok, pause, still paused, ok (resume),
-    // ok, then cap: the build is cut as `cap` (a limit hit, not a failure) and its script plays.
+fn the_hook_holds_the_start_and_pauses_and_resumes_a_metered_side() {
+    // precheck: wait once (--wait waits retry_s), then go. meter (at the build's start, then each second): ok, ok,
+    // pause, still paused, ok (resume). The metered stand-in works until the pause stops it, then ends its turn.
     let script = json!({
         "precheck": [{"wait": "test: not yet", "retry_s": 1}, {"go": true}],
-        "meter": [{"ok": true}, {"pause": "test: the window is full"}, {"pause": "test: still full"}, {"ok": true}, {"ok": true}, {"cap": "test: tonight's cap"}],
+        "meter": [{"ok": true}, {"ok": true}, {"pause": "test: the window is full"}, {"pause": "test: still full"}, {"ok": true}],
     });
-    let (o, out, log) = play("cap", "test/metered:metered", script, true);
+    let (o, out, log) = play("pause", "test/metered:held", script, true);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-    let r: Value = serde_json::from_str(&std::fs::read_to_string(out.join("result.json")).unwrap()).unwrap();
+    let r = result(&out);
     assert_eq!(r["label"], "rated", "{r:#}");
     let build = &r["sides"]["A"]["phases"][0];
-    assert_eq!((build["ended"].as_str(), build["launches"].as_u64()), (Some("cap"), Some(2)), "{build:#}");
-    assert_eq!(build["limits_hit"], json!(["cap"]));
-    assert_eq!(build["check"]["ok"], true, "the script it had when it was cut plays");
+    assert_eq!((build["ended"].as_str(), build["launches"].as_u64()), (Some("turn-ended"), Some(2)), "{build:#}");
+    assert_eq!(build["limits_hit"], json!([]));
     assert!(build["paused_s"].as_f64().unwrap() >= 1.0, "{build:#}");
-    assert!(r["sides"]["A"]["flags"].as_array().unwrap().iter().any(|f| f == "build: cap"));
+    assert_eq!(build["held_s"], 0.0);
     assert_eq!(r["rounds"].as_array().unwrap().len(), 1);
     let runner_log = std::fs::read_to_string(out.join("runner.log")).unwrap();
     assert!(runner_log.contains("waiting: test: not yet"), "{runner_log}");
-    assert!(runner_log.contains("side A build: pause (test: the window is full)") && runner_log.contains("cap: test: tonight's cap"), "{runner_log}");
+    assert!(runner_log.contains("side A build: pause (test: the window is full)"), "{runner_log}");
     let resume = std::fs::read_to_string(repo().join("prompts/resume-pause.txt")).unwrap();
     assert_eq!(std::fs::read_to_string(out.join("sides/A/phases/build/prompt-2.txt")).unwrap(), resume);
 
@@ -77,12 +88,12 @@ fn the_hook_holds_the_start_pauses_resumes_and_caps_a_metered_side() {
     let ev = |e: &str| log.iter().filter(|x| x["event"] == e).cloned().collect::<Vec<_>>();
     let pre = ev("precheck");
     assert_eq!(pre.len(), 2);
-    assert_eq!(pre[0]["input"]["sides"][0], json!({"kind": "lane", "lane": "test/metered", "model": "metered", "effort": null, "metered": true}));
+    assert_eq!(pre[0]["input"]["sides"][0], json!({"kind": "lane", "lane": "test/metered", "model": "held", "effort": null, "metered": true}));
     assert_eq!(pre[0]["input"]["sides"][1]["metered"], false);
     assert_eq!(pre[0]["input"]["deal"]["rounds"], 1);
     // meter: paused or not, since when; every answer kept in the match folder
     let meter = ev("meter");
-    assert!(meter.len() >= 6, "{meter:#?}");
+    assert!(meter.len() >= 5, "{meter:#?}");
     assert_eq!(meter[0]["input"]["paused"], false);
     let p = meter.iter().find(|x| x["input"]["paused"] == true).expect("a meter call while paused");
     assert!(p["input"]["paused_since_unix"].as_f64().unwrap() > 1.7e9);
@@ -90,7 +101,7 @@ fn the_hook_holds_the_start_pauses_resumes_and_caps_a_metered_side() {
     // events: the build's row, then the match's result
     let events: Vec<String> = ev("event").iter().map(|x| x["input"]["event"].as_str().unwrap().to_string()).collect();
     assert_eq!(events, ["phase-end", "match-end"]);
-    assert_eq!(ev("event")[0]["input"]["row"]["ended"], "cap");
+    assert_eq!(ev("event")[0]["input"]["row"]["ended"], "turn-ended");
     assert_eq!(ev("event")[1]["input"]["result"]["label"], "rated");
     // the hook's environment: the settings and the root, and no lane's secret or arena socket
     for x in &log {
@@ -98,6 +109,93 @@ fn the_hook_holds_the_start_pauses_resumes_and_caps_a_metered_side() {
         assert!(env.contains(&"BB_CONFIG") && env.contains(&"BB_ROOT"), "{env:?}");
         assert!(!env.iter().any(|k| ["BB_ARENA_SOCKET", "ANTHROPIC_API_KEY", "BB_CLAUDE_OAUTH_TOKEN"].contains(k)), "{env:?}");
     }
+}
+
+#[test]
+fn a_cap_of_ours_holds_the_whole_match_until_the_hook_lets_it_go_on_and_cuts_no_side() {
+    // Design 5.6 (andre's rule 3): a plan's night window or nightly share is our limit, not the model's. Side A is
+    // metered, side B is not; both work in the build. The meter answers `hold` (the night is over): both turns stop,
+    // both clocks stop. The hook says wait twice, then go: both resume together with the fixed message, finish their
+    // work and end their turns. No side is cut or flagged with a limit; the result and both sides flag the hold. The
+    // deal allows no pauses (max_pauses 0): a hold is not one.
+    let script = json!({
+        "meter": [{"ok": true}, {"ok": true}, {"hold": "test: the night is over"}, {"ok": true}],
+        "hold": [{"wait": "test: next night", "retry_s": 1}, {"wait": "test: still day", "retry_s": 1}, {"go": true}],
+    });
+    let (o, out, log) = play_with("hold", "test/metered:held", "test/standin:held", json!({"max_pauses": 0}), script, false);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let r = result(&out);
+    assert_eq!(r["label"], "rated", "{r:#}");
+    for s in ["A", "B"] {
+        let side = &r["sides"][s];
+        assert_eq!(side["label"], "completed", "{side:#}");
+        let build = &side["phases"][0];
+        assert_eq!((build["ended"].as_str(), build["launches"].as_u64()), (Some("turn-ended"), Some(2)), "side {s}: {build:#}");
+        assert_eq!(build["limits_hit"], json!([]), "side {s}: no limit was hit");
+        let held = build["held_s"].as_f64().unwrap();
+        assert!(held >= 1.5 && build["paused_s"].as_f64().unwrap() >= held, "side {s}: {build:#}");
+        // the clock stopped: working time is the time before the hold and after it, not the hold
+        assert!(build["time_s"].as_f64().unwrap() < build["time_limit_s"].as_f64().unwrap(), "side {s}: {build:#}");
+        let flags: Vec<&str> = side["flags"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert!(flags.len() == 1 && flags[0].starts_with("build: held ") && flags[0].ends_with("by our cap (test: the night is over)"), "{flags:?}");
+        let ledger = std::fs::read_to_string(out.join("sides").join(s).join("phases/build/ledger.jsonl")).unwrap();
+        assert!(ledger.contains(r#""why":"hold: test: the night is over""#), "{ledger}");
+        let resume = std::fs::read_to_string(repo().join("prompts/resume-pause.txt")).unwrap();
+        assert_eq!(std::fs::read_to_string(out.join("sides").join(s).join("phases/build/prompt-2.txt")).unwrap(), resume);
+    }
+    let holds = r["holds"].as_array().unwrap();
+    assert_eq!(holds.len(), 1, "{r:#}");
+    assert_eq!((holds[0]["phase"].as_str(), holds[0]["why"].as_str()), (Some("build"), Some("test: the night is over")));
+    assert!(holds[0]["s"].as_f64().unwrap() >= 1.5);
+    let summary = std::fs::read_to_string(out.join("summary.md")).unwrap();
+    assert!(summary.contains("Held by our caps, both clocks stopped, no side cut: build for "), "{summary}");
+    // the season table counts no limit for a hold
+    assert!(!summary.contains("cap,") && !r.to_string().contains(r#""build: cap""#));
+    // both resumed at the same moment, within a poll
+    let runner_log = std::fs::read_to_string(out.join("runner.log")).unwrap();
+    assert!(runner_log.contains("hold (test: the night is over): the match waits, both clocks stopped"), "{runner_log}");
+    assert!(runner_log.contains("held: test: next night (asking again in 1 s)") && runner_log.contains("hold over after "), "{runner_log}");
+    let at = |s: &str| runner_log.lines().find(|l| l.contains(&format!("side {s} build: lane started (launch 2"))).map(|l| l[..20].to_string()).unwrap();
+    let secs = |t: String| -> i64 { t[11..13].parse::<i64>().unwrap() * 3600 + t[14..16].parse::<i64>().unwrap() * 60 + t[17..19].parse::<i64>().unwrap() };
+    assert!((secs(at("A")) - secs(at("B"))).abs() <= 1, "{runner_log}");
+    // the hook's hold calls: the phase, why, since when, and how long the match can still run
+    let hold: Vec<&Value> = log.iter().filter(|x| x["event"] == "hold").collect();
+    assert_eq!(hold.len(), 3, "{hold:#?}");
+    let i = &hold[0]["input"];
+    assert_eq!((i["phase"].as_str(), i["why"].as_str()), (Some("build"), Some("test: the night is over")));
+    assert!(i["held_since_unix"].as_f64().unwrap() > 1.7e9);
+    let left = i["left_s"].as_f64().unwrap();
+    assert!(left > 6.0 + 60.0 && left <= 20.0 + 6.0 + 60.0, "the build's time left, a retry and one round: {left}");
+    // while held the meter is not asked; every answer is in meter.jsonl
+    let m = jsonl(&out.join("meter.jsonl"));
+    assert_eq!(m.iter().filter(|x| x["event"] == "hold").count(), 3);
+}
+
+#[test]
+fn a_hold_due_at_a_phases_start_launches_nothing_and_a_hold_past_its_limit_voids_the_match() {
+    // The meter's first answer, before any lane starts, is a hold: no lane runs until the hook says go, and then each
+    // starts with its own first message (not the resume message).
+    let script = json!({"meter": [{"hold": "test: outside the window"}, {"ok": true}], "hold": [{"wait": "test: later", "retry_s": 1}, {"go": true}]});
+    let (o, out, _) = play_with("hold-start", "test/metered:ok", "test/standin:ok", json!({}), script, false);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let r = result(&out);
+    assert_eq!(r["label"], "rated", "{r:#}");
+    for s in ["A", "B"] {
+        let build = &r["sides"][s]["phases"][0];
+        assert_eq!((build["ended"].as_str(), build["launches"].as_u64()), (Some("turn-ended"), Some(1)), "{build:#}");
+        assert!(build["held_s"].as_f64().unwrap() >= 0.9, "{build:#}");
+        let p = std::fs::read_to_string(out.join("sides").join(s).join("phases/build/prompt-1.txt")).unwrap();
+        assert!(p.starts_with(&format!("Match {}, side {s}.", r["id"].as_str().unwrap())), "{p}");
+    }
+    // A hold that outlasts the deal's hold_max_s: the match is void (our side failed), and no side was cut
+    let script = json!({"meter": [{"ok": true}, {"hold": "test: the night is over"}], "hold": [{"wait": "test: not yet", "retry_s": 1}]});
+    let (o, out, _) = play_with("hold-max", "test/metered:held", "house:still", json!({"hold_max_s": 2}), script, false);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("held longer than the deal's hold_max_s (2 s): test: the night is over"));
+    let r = result(&out);
+    assert_eq!(r["label"], "void", "{r:#}");
+    let runner_log = std::fs::read_to_string(out.join("runner.log")).unwrap();
+    assert!(!runner_log.contains("cut (cap)") && !runner_log.contains("cut (time)"), "{runner_log}");
 }
 
 #[test]
@@ -132,5 +230,5 @@ fn the_plan_lane_hook_tests_pass() {
     };
     let out = String::from_utf8_lossy(&o.stdout);
     assert!(o.status.success(), "{out}{}", String::from_utf8_lossy(&o.stderr));
-    assert!(out.contains("pass 5") && out.contains("fail 0"), "{out}");
+    assert!(out.contains("pass 6") && out.contains("fail 0"), "{out}");
 }

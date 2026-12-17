@@ -22,6 +22,7 @@ case "$what" in
     fi
     what=ok ;;
   refuse) led '{"type":"refused","why":"the stand-in plays a refusal"}'; echo "I will not do this task."; exit 0 ;;
+  work-once) if [ "$n" = 1 ]; then what=work; else what=ok; fi ;;
 esac
 req
 if [ "$what" = money ]; then ( while :; do req; sleep 0.2; done ) & fi

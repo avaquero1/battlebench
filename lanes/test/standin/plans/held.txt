@@ -1,0 +1,2 @@
+# Works until the runner stops it (a hold or a pause, tests/hook.rs), then does its work and ends its turn.
+build main work-once

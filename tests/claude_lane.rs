@@ -118,6 +118,7 @@ struct Run {
 }
 
 /// What a case changes: the build's time limit, the rounds, and the plan hook (its settings, and the clock it reads).
+/// With `next_night`, the hook's clock is a file: once the match is held, it moves to that time.
 struct Case {
     /// The box's system: the workbench image when it is built (workbench/build.sh), else the host's /usr.
     image: bool,
@@ -125,9 +126,10 @@ struct Case {
     rounds: u32,
     plan_hook: Option<Value>,
     now_ms: Option<i64>,
+    next_night: Option<i64>,
 }
 
-const PLAIN: Case = Case { image: false, build_s: 120, rounds: 2, plan_hook: None, now_ms: None };
+const PLAIN: Case = Case { image: false, build_s: 120, rounds: 2, plan_hook: None, now_ms: None, next_night: None };
 
 /// Plays one match: side A on the lane against the fake, side B `house:still`. `steps` are the fake's answers, one
 /// per main request in order (byCall).
@@ -221,6 +223,25 @@ fn play(name: &str, login: Login, steps: Value, case: Case) -> Option<(Run, Stri
     if let Some(t) = case.now_ms {
         c.env("BB_HOOK_NOW_MS", t.to_string());
     }
+    // the clock moves to the next night once the runner holds the match (its meter.jsonl has a hold answer)
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mover = case.next_night.map(|next| {
+        let now_file = dir.join("now.txt");
+        std::fs::write(&now_file, case.now_ms.unwrap().to_string()).unwrap();
+        c.env("BB_HOOK_NOW_FILE", &now_file);
+        let (meter, stop) = (out.join("meter.jsonl"), stop.clone());
+        std::thread::spawn(move || {
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                if jsonl(&meter).iter().any(|m| m["answer"]["hold"].is_string()) {
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                    std::fs::write(&now_file, next.to_string()).unwrap();
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            false
+        })
+    });
     match login {
         Login::PlanFile => {}
         Login::PlanEnv => {
@@ -231,6 +252,10 @@ fn play(name: &str, login: Login, steps: Value, case: Case) -> Option<(Run, Stri
         }
     }
     let o = c.output().unwrap();
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    if let Some(m) = mover {
+        assert!(m.join().unwrap(), "the match was never held");
+    }
     drop(fake);
     let runner_out = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
     assert!(o.status.success(), "{runner_out}\n{}", std::fs::read_to_string(out.join("runner.log")).unwrap_or_default());
@@ -404,34 +429,55 @@ fn api_key_lane_and_a_time_cut() {
 }
 
 #[test]
-fn plan_lane_under_the_plan_hook_is_capped_at_the_nights_cap() {
-    // The plan lane's own hook (lanes/plan/hook) with a fake meter and a fake quiet check, its clock set to 01:00 on a
-    // winter night: the precheck lets the match start (the night's base: 20% of the week). In the build the model's
-    // second tool call moves the fake meter to 31%: at the next meter reading the night has used 11 points of its 10,
-    // so the hook answers cap, and the runner cuts the build (SIGINT to claude in the box). The script it had plays.
+fn plan_lane_under_the_plan_hook_is_held_at_the_nights_cap_and_goes_on_the_next_night() {
+    // The plan lane's own hook (lanes/plan/hook) with a fake meter and a fake quiet check, its clock (a file) set to
+    // 01:00 on a winter night: the precheck lets the match start (the night's base: 20% of the week). In the build the
+    // model's second tool call moves the fake meter to 31%: at the next meter reading the night has used 11 points of
+    // its 10. That cap is ours, not the model's (design 5.6): the hook answers hold, and the runner stops claude in the
+    // box (SIGINT) with the clock stopped. The hook says wait while it is still that night; the test then moves the
+    // clock to 01:00 the next night, the hook says go (a new night, base 31), and the build resumes its session and
+    // ends its turn. No side is cut or flagged with a limit; the hold is flagged.
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let st = json!([
         {"tool": "Bash", "input": {"command": "cp example/tank.js tank.js && arena check && budget"}},
         {"tool": "Bash", "input": {"command": "sleep 100"}, "setMeter": {"weekly": 31}},
-        {"text": "never"},
+        {"text": "Done: tank.js is the example."},
     ]);
-    // 2026-12-14 01:00 in the defaults' time zone (America/New_York, EST: UTC-5)
+    // 2026-12-14 01:00 and 2026-12-15 01:00 in the defaults' time zone (America/New_York, EST: UTC-5)
     let now = 1_797_228_000_000i64; // 2026-12-14T06:00:00Z
-    let case = Case { image: false, build_s: 120, rounds: 1, plan_hook: Some(json!({})), now_ms: Some(now) };
+    let next = now + 86_400_000;
+    let case = Case { image: false, build_s: 120, rounds: 1, plan_hook: Some(json!({"waitRetryS": 1})), now_ms: Some(now), next_night: Some(next) };
     let Some((r, secret)) = play("plan-hook", Login::PlanFile, st, case) else { return };
     let side = r.out.join("sides/A");
     let build = &r.result["sides"]["A"]["phases"][0];
-    assert_eq!((build["ended"].as_str(), build["check"]["ok"].as_bool()), (Some("cap"), Some(true)), "{build:#}");
-    assert_eq!(build["limits_hit"], json!(["cap"]));
+    assert_eq!((build["ended"].as_str(), build["check"]["ok"].as_bool(), build["launches"].as_u64()), (Some("turn-ended"), Some(true), Some(2)), "{build:#}");
+    assert_eq!(build["limits_hit"], json!([]));
+    assert!(build["held_s"].as_f64().unwrap() > 1.0, "{build:#}");
     assert_eq!(r.result["label"], "rated");
-    let night: Value = serde_json::from_str(&std::fs::read_to_string(r.dir.join("plan-state/night-2026-12-14.json")).unwrap()).unwrap();
-    assert_eq!(night["base"], 20);
+    let holds = r.result["holds"].as_array().unwrap();
+    assert_eq!(holds.len(), 1, "{:#}", r.result);
+    assert!(holds[0]["why"].as_str().unwrap().contains("reached 11 points of the week (cap 10)"), "{holds:?}");
+    let flags = r.result["sides"]["A"]["flags"].to_string();
+    assert!(flags.contains("build: held ") && !flags.contains("build: cap"), "{flags}");
+    // two nights, each with its own base; the hook waited, then let the match go on
+    for (night, base) in [("2026-12-14", 20), ("2026-12-15", 31)] {
+        let n: Value = serde_json::from_str(&std::fs::read_to_string(r.dir.join(format!("plan-state/night-{night}.json"))).unwrap()).unwrap();
+        assert_eq!(n["base"], base, "{night}");
+    }
     let meter = jsonl(&r.out.join("meter.jsonl"));
-    let cap = meter.iter().find(|m| m["answer"]["cap"].is_string()).expect("a cap answer");
-    assert!(cap["answer"]["cap"].as_str().unwrap().contains("reached 11 points of the week (cap 10)"), "{cap}");
+    let hold = meter.iter().find(|m| m["answer"]["hold"].is_string()).expect("a hold answer");
+    assert!(hold["answer"]["hold"].as_str().unwrap().contains("reached 11 points of the week (cap 10)"), "{hold}");
+    let asks: Vec<&Value> = meter.iter().filter(|m| m["event"] == "hold").collect();
+    assert!(asks.len() >= 2 && asks[0]["answer"]["wait"].as_str().unwrap().contains("used 11 points"), "{asks:?}");
+    assert_eq!(asks.last().unwrap()["answer"]["go"], true, "{asks:?}");
+    // claude in the box was stopped by SIGINT, and the same session went on with the fixed message
     let lane_log = std::fs::read_to_string(side.join("phases/build/lane.log")).unwrap();
     assert!(lane_log.contains("SIGINT from the runner: SIGINT to claude ") && !lane_log.contains("(none found)"), "{lane_log}");
+    assert!(lane_log.contains("--resume "), "{lane_log}");
+    let resume = std::fs::read_to_string(repo().join("prompts/resume-pause.txt")).unwrap();
+    assert_eq!(std::fs::read_to_string(side.join("phases/build/prompt-2.txt")).unwrap(), resume);
     assert!(r.fake_log.iter().all(|x| x["authOk"] == true));
+    no_attribution(&r);
     let events = jsonl(&r.dir.join("plan-state/events.jsonl"));
     assert_eq!(events.iter().map(|e| e["event"].as_str().unwrap()).collect::<Vec<_>>(), ["phase-end", "match-end"]);
     let needles = vec![secret.clone(), base64(secret.as_bytes())];

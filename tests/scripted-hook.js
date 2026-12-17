@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 'use strict';
 // A scripted hook for tests/hook.rs (the runner's hook interface, lanes/README.md "The hook"). BB_TEST_HOOK names a
-// JSON file {"precheck": [answers], "meter": [answers]}: the n-th call of an event gets the n-th answer (the last one
-// again after the list ends; none: {}). Every call is logged to BB_TEST_HOOK.log: the event, its input, and which
-// variables the runner gave it.
+// JSON file {"precheck": [answers], "meter": [answers], "hold": [answers]}: the n-th call of an event gets the n-th
+// answer (the last one again after the list ends; none: {}). Every call is logged to BB_TEST_HOOK.log: the event, its
+// input, and which variables the runner gave it.
 const fs = require('fs');
 const event = process.argv[2];
 const f = process.env.BB_TEST_HOOK;

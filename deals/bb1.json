@@ -10,5 +10,6 @@
  "grace_s": 60,
  "void_resumes": 2,
  "max_pauses": 2,
- "meter_every_s": 60
+ "meter_every_s": 60,
+ "hold_max_s": 604800
 }

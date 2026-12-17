@@ -42,10 +42,19 @@ stdin, and reads one JSON object from stdout. Its environment is the runner's wi
 | Event | When | Input | Answer |
 |---|---|---|---|
 | `precheck` | Before anything starts, and again every `retry_s` while it says wait (with `--wait`) | `match`, `sides` (each with `metered`), `deal` | `{"refuse": why}`: no match. `{"wait": why, "retry_s": n}`: not now (without `--wait` the runner stops). Anything else: go |
-| `meter` | Every `meter_every_s` of the deal while a metered side (a `plan/` lane, or a test lane with `"metered": true`) has a turn | `match`, `paused`, `paused_since_unix`, `reset_unix` (a plan 429's reset time, when its proxy saw one) | `{"cap": why}`: cut the metered turns (a limit hit, design 5.6). `{"pause": why}`: pause them. `{"ok": true}`: go on, or resume a pause. Every answer goes to the match folder's `meter.jsonl` |
+| `meter` | When a phase with a metered side (a `plan/` lane, or a test lane with `"metered": true`) starts, then every `meter_every_s` of the deal while that side has a turn | `match`, `paused`, `paused_since_unix`, `reset_unix` (a plan 429's reset time, when its proxy saw one) | `{"hold": why}`: hold the whole match (below; `cap` is an old name for it). `{"pause": why}`: pause the metered turns. `{"ok": true}`: go on, or resume a pause. Every answer goes to the match folder's `meter.jsonl` |
+| `hold` | While the match is held, once every lane has stopped, then every `retry_s` it answers | `match`, `phase`, `why`, `held_since_unix`, `left_s` (the longest the match can still run) | `{"wait": why, "retry_s": n}`: stay held. Anything else: go on |
 | `event` | A turn ended (`phase-end`, with its row), the match ended (`match-end`, with `result.json`) | `event`, `match`, and the row or the result | ignored |
 
 A pause stops both sides' clocks (design 4.2): every running turn of the phase is paused, and all resume together
 with `prompts/resume-pause.txt` when each is ready (a plan-limit pause at its reset time, or when the hook says `ok`).
-Past the deal's `max_pauses`, a pause is a `window-out` cut. Tests: `tests/hook.rs` (a scripted hook,
+Past the deal's `max_pauses`, a pause is a `window-out` cut.
+
+A hold is for the host's own caps (a plan's night window, its nightly share of the week). They are our limits, not the
+model's (design 5.6, rule 3), so a hold cuts no side and is not a pause of `max_pauses`. Every turn of the phase stops
+(a running one gets SIGINT; one not yet started waits), both clocks stop, and the runner asks `hold` until the hook lets
+the match go on, maybe the next night. Then every turn resumes together with `prompts/resume-pause.txt` (a turn held
+before its first launch gets its own message). The match folder flags it: `result.json` `holds` (phase, why, from, to,
+seconds), each side's flag `PHASE: held … by our cap (why)`, the phase rows' `held_s`, and a line in `summary.md`. A
+hold longer than the deal's `hold_max_s` (default a week) makes the match void. Tests: `tests/hook.rs` (a scripted hook,
 `tests/scripted-hook.js`).
