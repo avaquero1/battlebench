@@ -1,7 +1,7 @@
 'use strict';
 // One turn of a Codex lane (lanes/README.md has the contract the runner keeps). The sibling of claude-turn.js, for
 // OpenAI's Codex CLI: the runner (src/runner.rs) owns the clock, the cut, the pauses and the resumes, so each launch is
-// one `codex exec` run. A lane's own lane.js calls run() with its login: lanes/plan/codex (andre's ChatGPT plan, a
+// one `codex exec` run. A lane's own lane.js calls run() with its login: lanes/plan/codex (a ChatGPT plan, with a
 // sign-in made once for the benchmark) and lanes/api-key/codex (an OpenAI API key). This file knows no login scheme. It:
 //   1. checks the pinned CLI (lane.json cli: version and sha256 of bin/codex) and writes lane-info.json;
 //   2. checks the login (the auth module's status(): a plan's sign-in must be valid for the whole match), reads the plan's
