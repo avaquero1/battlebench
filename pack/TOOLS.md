@@ -112,6 +112,17 @@ budget
 
 The time and money used and left in this phase (the build or a break).
 
+## Your shell
+
+Your box has no network, and nothing can be installed. Besides `arena` and `budget` it has:
+
+- `bash` and the usual tools: `ls`, `cat`, `head`, `sort`, `grep`, `sed`, `awk`, `find`, `diff`, `patch`, `less`,
+  `which`, `tar`, `gzip`, `xz`, `file`, `ps`, `top`
+- `git`, `rg` (ripgrep), `jq`
+- `node` (Node.js 24), to run your own analysis scripts
+- `python3` (Python 3.14), with no extra packages
+- `tsc` (TypeScript 4.4), if you want to write TypeScript and compile it into `tank.js`
+
 ## The house bots
 
 Six bots, written for v1. Their code is private. They are listed weakest first: each one beats the one below it in

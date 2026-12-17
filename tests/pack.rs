@@ -222,3 +222,43 @@ fn task_md_and_the_fixed_messages_say_the_deals_numbers() {
     let task = fill(&template, &deal_words(&smoke)).split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(task.contains("best of three rounds") && task.contains("a limit of 20 minutes and $0.50. Each break has a limit of 5 minutes and $0.15."), "{task}");
 }
+
+#[test]
+fn tools_md_names_only_commands_the_workbench_image_has() {
+    // pack/TOOLS.md "Your shell" lists the commands of the model's box. Each must be in the workbench image: in its
+    // folders when it is built (workbench/build.sh), else in its committed VERSIONS.txt. Nothing else is promised:
+    // no network tool, no package manager, no esbuild (design 4.3 named it; the image has tsc for TypeScript).
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let tools = pack("TOOLS.md");
+    let task = pack("TASK.md");
+    let shell = tools.split("## Your shell").nth(1).unwrap().split("\n## ").next().unwrap();
+    let named: Vec<&str> = shell.split('`').skip(1).step_by(2).filter(|c| !matches!(*c, "arena" | "budget" | "tank.js")).collect();
+    assert!(named.len() >= 20 && named.contains(&"node") && named.contains(&"tsc"), "{named:?}");
+    let versions = std::fs::read_to_string(root.join("workbench/VERSIONS.txt")).unwrap();
+    let image = root.join("workbench/rootfs");
+    for c in &named {
+        if image.join("usr/bin/bash").exists() {
+            let there = ["usr/bin", "usr/local/bin"].iter().any(|d| std::fs::symlink_metadata(image.join(d).join(c)).is_ok());
+            assert!(there, "TOOLS.md names `{c}`, which the workbench image doesn't have");
+        } else {
+            let pkg = match *c {
+                "ls" | "cat" | "head" | "sort" => "coreutils",
+                "awk" => "gawk",
+                "find" => "findutils",
+                "diff" => "diffutils",
+                "ps" | "top" => "procps-ng",
+                "rg" => "ripgrep",
+                "python3" => "python",
+                "tsc" => "typescript",
+                c => c,
+            };
+            assert!(versions.contains(&format!(" {pkg}")), "TOOLS.md names `{c}`, which workbench/VERSIONS.txt doesn't list");
+        }
+    }
+    for text in [&tools, &task] {
+        for never in ["esbuild", "npm", "curl", "wget", "pip", "internet access"] {
+            assert!(!text.contains(never), "the pack promises {never:?}");
+        }
+    }
+    assert!(versions.contains("curl                 (none") && versions.contains("pacman               (none"));
+}
