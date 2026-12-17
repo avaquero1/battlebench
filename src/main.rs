@@ -27,8 +27,8 @@ battlebench (bb1): the engine core and the script sandbox
       view to DIR/west and DIR/east. The map comes from --map-seed (default: the battle's seed).
   battlebench replay DIR                 Plays a record again and checks every file is byte-identical.
   battlebench show DIR --tick T [--to T2] [--every N]
-                                         The text picture of a record after tick T (also: battlebench arena show).
-  battlebench map --seed N [--json]      A map from a seed, its checks and its picture (also: battlebench arena map).
+                                         The text picture of a record after tick T .
+  battlebench map --seed N [--json]      A map from a seed, its checks and its picture .
   battlebench maps [--from N] [--count C] Generates and checks C maps; prints draws, cover and openness.
   battlebench series [--bots a,b,..] [--pairs ladder|all|self|a:b,..] [--maps N] [--from S] [--threads 3] [--jsonl FILE]
                                          Many battles in one process, on maps S..S+N, both sides each; prints the table.
@@ -36,6 +36,13 @@ battlebench (bb1): the engine core and the script sandbox
   battlebench bots                       The house bots (JS), the trick bots and the Rust test bots.
   battlebench calibrate [--tick-ops N] [--maps M]
                                          What the ops budget buys (a full-arena path search) and how fast battles run.
+  battlebench numbers                    The numbers table of pack/RULES.md, made from Rules::BB1 and Limits::BB1.
+  battlebench arena up --socket PATH [--budget FILE] [--threads 4]
+                                         The practice arena service in its own bwrap (no network), on a Unix socket.
+  battlebench arena serve --socket PATH [--budget FILE] [--threads 4] [--tick-rate 3600]
+                                         The same service without the bwrap (`up` runs this inside it).
+  battlebench arena COMMAND ...          The arena client (pack/TOOLS.md): check, battle, series, show, view, map, ghost,
+                                         budget. Uses --socket or BB_ARENA_SOCKET; without either, runs in this process.
 
 Seeds are whole numbers (decimal or 0x hex).";
 
@@ -55,9 +62,50 @@ fn sha(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn run(mut args: Vec<String>) -> Result<(), String> {
+/// `battlebench arena ...`: the service (`serve`, `up`) or the client. The client talks to the socket of `--socket` or
+/// BB_ARENA_SOCKET; without either it runs the same service in this process (handy for playing by hand).
+fn arena(args: Vec<String>) -> Result<(), String> {
+    use battlebench::arena::{Arena, BATTLES_AT_ONCE, TICKS_PER_SECOND};
+    let cmd = args.first().cloned().unwrap_or_default();
+    let rest = &args[1.min(args.len())..];
+    let budget = arg(rest, "--budget").map(PathBuf::from);
+    let threads = arg(rest, "--threads").map(|s| num(&s)).transpose()?.unwrap_or(BATTLES_AT_ONCE as u64) as usize;
+    match cmd.as_str() {
+        "serve" => {
+            let socket = PathBuf::from(arg(rest, "--socket").ok_or("arena serve --socket PATH")?);
+            let rate = arg(rest, "--tick-rate").map(|s| num(&s)).transpose()?.unwrap_or(TICKS_PER_SECOND as u64) as u32;
+            std::sync::Arc::new(Arena::new(threads, rate, budget)).serve(&socket).map_err(|e| format!("arena serve: {e}"))
+        }
+        "up" => {
+            let socket = PathBuf::from(arg(rest, "--socket").ok_or("arena up --socket PATH")?);
+            let socket = std::path::absolute(&socket).map_err(|e| e.to_string())?;
+            let budget = budget.map(|b| std::path::absolute(&b)).transpose().map_err(|e| e.to_string())?;
+            Err(format!("arena up: bwrap didn't start: {}", battlebench::arena::up(&socket, budget.as_deref(), threads)))
+        }
+        _ => {
+            let mut args = args;
+            if args.is_empty() {
+                args.push("help".into());
+            }
+            let code = if arg(&args, "--socket").is_some() || std::env::var_os("BB_ARENA_SOCKET").is_some() {
+                let socket = battlebench::arena_client::socket_of(&args);
+                battlebench::arena_client::main_with(args, &|req| battlebench::arena_client::call(&socket, req))
+            } else {
+                let a = Arena::new(threads.min(3), TICKS_PER_SECOND, budget);
+                battlebench::arena_client::main_with(args, &|req| Ok(a.handle(req)))
+            };
+            if code == 0 {
+                Ok(())
+            } else {
+                std::process::exit(code)
+            }
+        }
+    }
+}
+
+fn run(args: Vec<String>) -> Result<(), String> {
     if args.first().map(String::as_str) == Some("arena") {
-        args.remove(0);
+        return arena(args[1..].to_vec());
     }
     let cmd = args.first().cloned().unwrap_or_default();
     let rest = &args[1.min(args.len())..];
@@ -212,6 +260,10 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
             let tick_ops = arg(rest, "--tick-ops").map(|s| num(&s)).transpose()?.unwrap_or(sandbox::Limits::BB1.tick_ops);
             let maps = arg(rest, "--maps").map(|s| num(&s)).transpose()?.unwrap_or(5);
             say!("{}", battlebench::calibrate::run(tick_ops, maps));
+            Ok(())
+        }
+        "numbers" => {
+            say!("{}", battlebench::pack::numbers_table(&Rules::BB1, &sandbox::Limits::BB1));
             Ok(())
         }
         "bots" => {

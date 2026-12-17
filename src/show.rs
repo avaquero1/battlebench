@@ -83,7 +83,10 @@ struct Loaded {
 
 fn load(dir: &Path) -> Result<Loaded, String> {
     let path = if dir.is_dir() { dir.join("replay.json") } else { dir.to_path_buf() };
-    let v = load::read_json(&path)?;
+    load_value(&load::read_json(&path)?)
+}
+
+fn load_value(v: &Value) -> Result<Loaded, String> {
     let (map, rules) = load::map(v.get("map").ok_or("replay: map missing")?)?;
     let tanks = v.get("tanks").and_then(|t| t.as_array()).ok_or("replay: tanks missing")?;
     let name = |i: usize| tanks.get(i).and_then(|t| t.as_str()).unwrap_or("?").to_string();
@@ -158,11 +161,19 @@ fn frame(l: &Loaded, t: u32) -> Result<String, String> {
 }
 
 pub fn show_record(dir: &Path, from: u32, to: u32, every: u32) -> Result<String, String> {
-    let l = load(dir)?;
+    show_loaded(&load(dir)?, from, to, every)
+}
+
+/// The same from a record's replay.json, already read (the arena service gets the record's files, not a folder).
+pub fn show_value(replay: &Value, from: u32, to: u32, every: u32) -> Result<String, String> {
+    show_loaded(&load_value(replay)?, from, to, every)
+}
+
+fn show_loaded(l: &Loaded, from: u32, to: u32, every: u32) -> Result<String, String> {
     let mut s = String::new();
     let mut t = from;
     while t <= to {
-        s.push_str(&frame(&l, t)?);
+        s.push_str(&frame(l, t)?);
         s.push('\n');
         t += every.max(1);
     }

@@ -50,6 +50,35 @@ impl Limits {
     fn hard(&self, budget: u64) -> u64 {
         budget * self.hard_num / self.hard_den
     }
+
+    /// The limits as summary.json carries them (with the guest's hash), so a record says what sandbox it played in.
+    pub fn to_json(&self) -> String {
+        format!(
+            "{{\"tick_ops\":{},\"setup_ops\":{},\"hard_stop\":\"{}/{}\",\"js_heap_bytes\":{},\"wasm_memory_bytes\":{},\"js_stack_bytes\":{},\"restarts\":{},\"source_bytes\":{},\"guest_sha256\":\"{}\"}}",
+            self.tick_ops,
+            self.setup_ops,
+            self.hard_num,
+            self.hard_den,
+            JS_HEAP,
+            self.memory,
+            self.js_stack,
+            self.restarts,
+            self.source_bytes,
+            guest_sha256()
+        )
+    }
+}
+
+/// QuickJS's own heap limit (`MEM_LIMIT` in sandbox/guest.c; it is built into the guest, not set from here).
+pub const JS_HEAP: u64 = 64 << 20;
+
+/// The SHA-256 of the guest (sandbox/quickjs.wasm), as sandbox.md lists it.
+pub fn guest_sha256() -> &'static str {
+    static H: OnceLock<String> = OnceLock::new();
+    H.get_or_init(|| {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(WASM).iter().map(|b| format!("{b:02x}")).collect()
+    })
 }
 
 /// Fuel for the host's own work in the guest (parsing the view): not the script's, not counted, and far above need.
@@ -512,13 +541,14 @@ impl Core {
     }
 
     fn reply(&mut self, outcome: Outcome, ops: u64, error: Option<String>, mut warnings: Vec<String>, orders: Orders) -> Reply {
-        let (log, log_dropped) = match self.vm.as_mut() {
+        let (log, log_dropped, memory) = match self.vm.as_mut() {
             Some(vm) => {
+                let memory = vm.mem.data_size(&vm.store) as u64;
                 let h = vm.store.data_mut();
                 self.log_bytes = h.log_bytes;
-                (std::mem::take(&mut h.log), std::mem::take(&mut h.log_dropped))
+                (std::mem::take(&mut h.log), std::mem::take(&mut h.log_dropped), memory)
             }
-            None => (vec![], 0),
+            None => (vec![], 0, 0),
         };
         // a script that warns or fails every tick would fill its record: keep the first ones whole
         let before = self.warnings;
@@ -537,7 +567,7 @@ impl Core {
                 e
             }
         });
-        Reply { orders, ops, outcome, error, warnings, log, log_dropped }
+        Reply { orders, ops, outcome, error, warnings, log, log_dropped, memory }
     }
 
     /// Throws the VM away after a hard stop or a break; the 100th restart makes the script dead.

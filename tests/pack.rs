@@ -1,0 +1,165 @@
+//! Step 4's done-when for the pack (design 4.3): RULES.md, API.md and TOOLS.md carry the numbers of Rules::BB1 and
+//! Limits::BB1 (a test fails when one differs), the example script as shipped plays full battles against `still` and
+//! `wander`, no house bot code is in the pack, and summary.json carries the sandbox limits and the guest's hash.
+use std::path::PathBuf;
+
+use battlebench::api::{Controller, Outcome};
+use battlebench::engine::Battle;
+use battlebench::fmt::clock;
+use battlebench::map::generate;
+use battlebench::pack::{numbers_table, thousands};
+use battlebench::record::{summary_json, Pov};
+use battlebench::rules::Rules;
+use battlebench::sandbox::{controller, guest_sha256, Limits, Script, JS_HEAP};
+
+fn pack(name: &str) -> String {
+    std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("pack").join(name)).unwrap()
+}
+
+/// `1/20 s` steps as text: 850 -> "0:42.5".
+fn at(t: u32) -> String {
+    clock(t).trim_end_matches(".0").to_string()
+}
+
+#[test]
+fn rules_md_has_the_numbers_of_bb1() {
+    let r = Rules::BB1;
+    let l = Limits::BB1;
+    let rules = pack("RULES.md");
+    let table = numbers_table(&r, &l);
+    assert!(rules.contains(&table), "RULES.md's numbers table differs from Rules::BB1; `battlebench numbers` prints it:\n{table}");
+    let sec = |t: u32| if t % 20 == 0 { (t / 20).to_string() } else { format!("{}", t as f64 / 20.0) };
+    let tiles = |m: i64| battlebench::fmt::milli(m).trim_end_matches('0').to_string();
+    for phrase in [
+        format!("**{} ticks**", thousands(r.max_ticks as u64)),
+        format!("at most {} seconds", sec(r.max_ticks)),
+        format!("Ticks are numbered 0 to {}", thousands(r.max_ticks as u64 - 1)),
+        format!("radius of **{} tiles**, and **{} armour**", tiles(r.tank_radius), r.armour),
+        format!("needs **{} ticks** to reload", r.reload),
+        format!("`drive × {}` tiles per tick ahead, or `drive × {}`", battlebench::fmt::milli(r.speed_ahead).trim_end_matches('0').to_string() + "0", battlebench::fmt::milli(r.speed_reverse).trim_end_matches('0')),
+        format!("at most **{}° per tick**", r.hull_turn / 10),
+        format!("at most **{}° per tick**", r.turret_turn / 10),
+        format!("at most **{}** per tick when speeding up", tiles(r.accel)),
+        format!("at most **{}** per tick\n   when slowing down", tiles(r.decel)),
+        format!("**muzzle, {} tiles**", tiles(r.muzzle)),
+        format!("Firing sets `reload` to {}", r.reload),
+        format!("the view after a shot says\n{}", r.reload - 1),
+        format!("exactly {} ticks after the last shot", r.reload),
+        format!("move **{} tiles**, in four steps of {}", tiles(r.shell_speed), tiles(r.shell_speed / r.shell_substeps)),
+        format!("**{} armour per hit**", r.damage),
+        format!("at **{} tiles per tick** ({} tiles per second", tiles(r.shell_speed), r.shell_speed * 20 / 1000),
+        format!("**less than** {} tiles apart", tiles(r.tank_radius + r.shell_radius)),
+        format!("From tick {} ({})", thousands(r.zone_start as u64), at(r.zone_start)),
+        format!("at tick {} ({}) and then stays", thousands(r.zone_end as u64), at(r.zone_end)),
+        format!("loses **{} armour per tick**", r.zone_damage),
+        format!("At the end of tick {}", thousands(r.max_ticks as u64 - 1)),
+    ] {
+        assert!(rules.contains(&phrase), "RULES.md lacks {phrase:?} (Rules::BB1)");
+    }
+    // the draft numbers that step 3 changed must be gone
+    for stale in ["100 armour", "**20 ticks**", "tick 900", "1,500", "10 million", "500 million", "path between"] {
+        assert!(!rules.contains(stale), "RULES.md still says {stale:?}");
+    }
+}
+
+#[test]
+fn api_and_tools_md_have_the_limits() {
+    let l = Limits::BB1;
+    let api = pack("API.md");
+    for phrase in [
+        format!("| Ops per tick | **{} million** |", thousands(l.tick_ops / 1_000_000)),
+        format!("| **{} million** |", thousands(l.setup_ops / 1_000_000)),
+        format!("({} million, {} million)", thousands(l.tick_ops * l.hard_num / l.hard_den / 1_000_000), thousands(l.setup_ops * l.hard_num / l.hard_den / 1_000_000)),
+        format!("| Memory | {} MiB", JS_HEAP >> 20),
+        format!("| Stack | {} MiB |", l.js_stack >> 20),
+        format!("| Restarts | {} in a round |", l.restarts),
+        format!("at most {} KiB", l.source_bytes >> 10),
+        "Running out of memory can't be caught".into(),
+        "It sees `Date.now()` as 0".into(),
+        "`Math.random` starts again from the seed".into(),
+        "Unhandled promise rejections are silent".into(),
+        "`setup`'s ops are not in `orders.csv`".into(),
+    ] {
+        assert!(api.contains(&phrase), "API.md lacks {phrase:?}");
+    }
+    let tools = pack("TOOLS.md");
+    use battlebench::arena::{BATTLES_AT_ONCE, CHECK_TICKS, SERIES_MAX_MAPS, TICKS_PER_SECOND};
+    for phrase in [
+        format!("At most {BATTLES_AT_ONCE} battles at once"),
+        format!("at most {} ticks a second", thousands(TICKS_PER_SECOND as u64)),
+        format!("At most {SERIES_MAX_MAPS} maps in a `series`"),
+        format!("and {CHECK_TICKS} ticks against `still`"),
+    ] {
+        assert!(tools.contains(&phrase), "TOOLS.md lacks {phrase:?}");
+    }
+    for bot in battlebench::house::HOUSE {
+        assert!(tools.contains(&format!("| `{bot}` | ")), "TOOLS.md doesn't describe {bot}");
+    }
+    let record = pack("RECORD.md");
+    assert!(record.contains("\"sandbox\":{\"tick_ops\":100000000,\"setup_ops\":2000000000"));
+    assert!(record.contains(&guest_sha256()[..8]));
+}
+
+#[test]
+fn the_pack_has_no_house_code_and_the_files_of_design_4_3() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    for f in ["RULES.md", "API.md", "TOOLS.md", "RECORD.md", "example/tank.js", "tank.js"] {
+        assert!(root.join("pack").join(f).is_file(), "pack/{f} is missing");
+    }
+    let mut lines = vec![];
+    for e in std::fs::read_dir(root.join("js/house")).unwrap() {
+        for l in std::fs::read_to_string(e.unwrap().path()).unwrap().lines() {
+            if l.trim().len() >= 24 {
+                lines.push(l.trim().to_string());
+            }
+        }
+    }
+    for e in std::fs::read_dir(root.join("pack")).unwrap().chain(std::fs::read_dir(root.join("pack/example")).unwrap()) {
+        let p = e.unwrap().path();
+        if p.is_file() {
+            let text = std::fs::read_to_string(&p).unwrap();
+            let found: Vec<_> = lines.iter().filter(|l| text.contains(l.as_str())).collect();
+            assert!(found.is_empty(), "{} has house bot code: {found:?}", p.display());
+        }
+    }
+    let ex = pack("example/tank.js");
+    assert!(ex.lines().count() <= 30, "the example is about 25 lines (design 4.3)");
+}
+
+#[test]
+fn the_example_plays_full_battles_against_still_and_wander() {
+    let rules = Rules::BB1;
+    let src = pack("example/tank.js");
+    let mut shots = 0;
+    for bot in ["still", "wander"] {
+        for (map_seed, slot) in [(1u64, 0usize), (2, 1), (3, 0), (4, 1)] {
+            let me: Box<dyn Controller> = Box::new(Script::new("js:example", src.as_bytes(), Limits::BB1));
+            let them = controller(bot).unwrap().0;
+            let ctrls = if slot == 0 { [me, them] } else { [them, me] };
+            let rec = Battle::new(&rules, &generate(&rules, map_seed), ctrls, map_seed, 1, [0, 0]).run();
+            let res = rec.result.as_ref().expect("the battle ended");
+            assert!(res.ticks > 200, "{bot} map {map_seed}: a real battle");
+            let mine: Vec<_> = rec.orders.iter().filter(|o| o.tank == slot).collect();
+            assert_eq!(mine.len(), res.ticks as usize);
+            assert!(mine.iter().all(|o| o.outcome == Outcome::Ok), "{bot} map {map_seed}: every tick ok");
+            assert!(!rec.events.iter().any(|e| matches!(&e.ev, battlebench::engine::Ev::Warning { tank, .. } | battlebench::engine::Ev::Error { tank, .. } if *tank == slot)));
+            shots += rec.shells.iter().filter(|s| s.owner == slot).count();
+            // the record says what sandbox the battle ran in
+            let s = summary_json(&rec, Pov::Neutral);
+            assert!(s.contains(&format!("\"sandbox\":{}", Limits::BB1.to_json())), "{s}");
+        }
+    }
+    assert!(shots > 20, "the example fires at what it sees ({shots} shots)");
+}
+
+#[test]
+fn summary_json_carries_the_sandbox_and_the_guest_hash() {
+    let sandbox_md = std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("sandbox.md")).unwrap();
+    assert!(sandbox_md.contains(guest_sha256()), "sandbox.md lists the guest's SHA-256");
+    let j: serde_json::Value = serde_json::from_str(&format!("{{\"sandbox\":{}}}", Limits::BB1.to_json())).unwrap();
+    assert_eq!(j["sandbox"]["tick_ops"], 100_000_000u64);
+    assert_eq!(j["sandbox"]["setup_ops"], 2_000_000_000u64);
+    assert_eq!(j["sandbox"]["js_heap_bytes"], 64u64 << 20);
+    assert_eq!(j["sandbox"]["js_stack_bytes"], 1u64 << 20);
+    assert_eq!(j["sandbox"]["guest_sha256"], guest_sha256());
+}

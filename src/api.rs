@@ -119,11 +119,12 @@ pub struct Reply {
     pub warnings: Vec<String>, // bad orders that were ignored
     pub log: Vec<String>,      // console.log lines
     pub log_dropped: u32,      // lines the controller already dropped (the sandbox keeps 64 KiB a round)
+    pub memory: u64,           // bytes of the script VM's memory after the call (0 for Rust bots)
 }
 
 impl Reply {
     pub fn ok(orders: Orders) -> Reply {
-        Reply { orders, ops: 0, outcome: Outcome::Ok, error: None, warnings: vec![], log: vec![], log_dropped: 0 }
+        Reply { orders, ops: 0, outcome: Outcome::Ok, error: None, warnings: vec![], log: vec![], log_dropped: 0, memory: 0 }
     }
 }
 

@@ -15,7 +15,8 @@ Step 2 of the build (design 8.1), 2026-12-16. Design sections 2.3–2.6 and Appe
 | Rust | rustc 1.99.0 (the machine's toolchain) | rustup, already installed | `rust-version = "1.98"` in Cargo.toml (wasmtime 51 needs it) |
 | The guest | `sandbox/quickjs.wasm`, 1.1 MB | built by `sandbox/build.sh`, committed, embedded with `include_bytes!` | SHA-256 below; `sandbox/build.sh --check` rebuilds and compares byte for byte |
 
-`sandbox/quickjs.wasm` SHA-256: `f5bd801731e45909dec9d9678861503dc6032584f2138612a40eda42794f8ecd`. The build is
+`sandbox/quickjs.wasm` SHA-256: `f5bd801731e45909dec9d9678861503dc6032584f2138612a40eda42794f8ecd`. Since step 4 every
+record's `summary.json` carries it (`sandbox.guest_sha256`) with the limits below (`sandbox.tick_ops`, …). The build is
 reproducible: `sandbox/build.sh --check` gave the same bytes (local paths are mapped out with `-ffile-prefix-map`).
 
 I picked wasi-sdk 34 over 35 (released 5 days ago) and wasmtime 51.0.1 over 52.0.0-rc.1 to stay on settled releases.

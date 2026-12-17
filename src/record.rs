@@ -143,7 +143,9 @@ pub fn summary_json(rec: &Record, pov: Pov) -> String {
         }
         s.push('}');
     }
-    s.push_str("}}");
+    s.push('}');
+    // the sandbox the scripts ran in (step 4): a record made under other limits or another guest won't replay the same
+    write!(s, ",\"sandbox\":{}}}", crate::sandbox::Limits::BB1.to_json()).unwrap();
     s
 }
 
