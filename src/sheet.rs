@@ -88,7 +88,7 @@ pub const GLOSSARY: &[(&str, &str, &str)] = &[
     ("errors", "Script errors",
      "Errors: ticks where the script threw an error (summary.json). Ignored orders: events of type warning. Ticks without orders: ticks in orders.csv whose outcome is not ok (an error, a soft stop, a restart or a dead VM)."),
     ("note", "Break note",
-     "The first two lines of notes/round-k.md in the side's workspace, as the model wrote them (a line is cut at 600 characters). k is the round just played."),
+     "The first two lines of notes/round-k.md in the side's workspace that have anything in them, as the model wrote them (blank lines are skipped; a line is cut at 600 characters). k is the round just played."),
     ("score", "Score",
      "Rounds won by each side, from result.json. A drawn round counts for neither."),
 ];
@@ -140,9 +140,10 @@ fn read_bytes(dir: &Path, rel: &str) -> Result<Vec<u8>, String> {
     Ok(b)
 }
 
-/// The first two lines of a text file, as written (a line cut at `NOTE_LINE_MAX` characters gets an ellipsis).
+/// The first two lines of a text file that have anything in them, as written (a line cut at `NOTE_LINE_MAX` characters gets an ellipsis).
 fn first_two_lines(text: &str) -> Vec<String> {
     text.lines()
+        .filter(|l| !l.trim().is_empty())
         .take(2)
         .map(|l| {
             let l = l.trim_end_matches('\r');
@@ -1117,4 +1118,27 @@ pub fn main(args: &[String]) -> Result<(), String> {
         println!("{}\n{}", html.display(), json.display());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_note_is_its_first_two_lines_with_something_in_them() {
+        assert_eq!(first_two_lines("# Round 1\n\nlost 0-30\nmore\n"), ["# Round 1", "lost 0-30"]);
+        assert_eq!(first_two_lines("one\r\ntwo\r\nthree"), ["one", "two"]);
+        assert_eq!(first_two_lines("only"), ["only"]);
+        assert!(first_two_lines("\n  \n").is_empty());
+        let long = "x".repeat(700);
+        assert_eq!(first_two_lines(&long)[0].chars().count(), NOTE_LINE_MAX + 1);
+    }
+
+    #[test]
+    fn percentages_round_half_up_with_whole_numbers() {
+        assert_eq!(pct(1, 3), Some(33.3));
+        assert_eq!(pct(2, 3), Some(66.7));
+        assert_eq!(pct(41, 42), Some(97.6));
+        assert_eq!(pct(0, 0), None);
+    }
 }
