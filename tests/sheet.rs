@@ -636,3 +636,35 @@ fn view_check_sees_no_overlap_at_360_412_and_1440_and_reads_the_sheet() {
     let files = r["screenshots"]["open"]["files"].as_array().unwrap();
     assert!(!files.is_empty() && files.iter().all(|f| views.join("sheet-412").join(f.as_str().unwrap()).is_file()));
 }
+
+/// A round's score is on the pages once its last battle has played, the last round's too: the viewer opens round 5 and
+/// steps to the end of its last battle (`--end`); before that round 5 shows no score, and rounds 1 to 4 do.
+#[test]
+fn the_last_rounds_score_shows_once_its_last_battle_has_played() {
+    let have = |cmd: &str| Command::new(cmd).arg("--version").output().is_ok_and(|o| o.status.success());
+    let chromium = std::env::var("CHROMIUM").unwrap_or_else(|_| "chromium".into());
+    if !have("node") || !have(&chromium) {
+        eprintln!("view-check skipped: node or {chromium} is not here");
+        return;
+    }
+    let (dir, _, _) = played();
+    let (config, views) = settings("view-check-end");
+    run_ok(&["view", dir.to_str().unwrap()], &config);
+    let scores = |extra: &[&str], out: &str| -> Vec<String> {
+        let out = views.join(out);
+        let o = Command::new("node")
+            .arg(repo().join("tools/view-check.mjs"))
+            .args([views.join("standin-vs-house.html").to_str().unwrap(), "--size", "412x915", "--dpr", "1", "--play", "1", "--round", "5", "--out", out.to_str().unwrap()])
+            .args(extra)
+            .output()
+            .unwrap();
+        let report = json(&out.join("report.json"));
+        assert!(o.status.success(), "{report}\n{}", String::from_utf8_lossy(&o.stderr));
+        report["top"]["round_scores"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect()
+    };
+    let before = scores(&[], "before");
+    assert!((1..=4).all(|k| before.iter().any(|s| s.starts_with(&format!("{k}: ")))), "rounds 1 to 4 are seen: {before:?}");
+    assert!(!before.iter().any(|s| s.starts_with("5: ")), "round 5 is not played yet: {before:?}");
+    let after = scores(&["--end"], "after");
+    assert!(after.iter().any(|s| s.starts_with("5: ")), "round 5 after its last battle: {after:?}");
+}
