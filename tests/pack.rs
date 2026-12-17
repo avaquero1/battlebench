@@ -220,6 +220,7 @@ fn task_md_and_the_fixed_messages_say_the_deals_numbers() {
             panic!("{}: TASK.md has a long line once filled: {l}", f.display());
         }
         let task = filled.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(task.contains("The other agent cannot read it: each side has its own workspace."), "TASK.md doesn't say the notes are private ({})", f.display());
         let rounds = n("/rounds") as usize;
         for want in [
             format!("The match has {} rounds, and all of them are played", words[rounds]),
