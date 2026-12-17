@@ -2,7 +2,9 @@
 //! Anthropic upstream (lanes/lib/test/fake-anthropic.js, on a unix socket). No model is called, no network is used, and
 //! the login is a random test secret in a test folder. One match each (a build, round 1, a break, round 2, against
 //! `house:still`): plan/claude with its token from a file, plan/claude with it from the environment, and api-key/claude
-//! (whose build is cut at its time limit, so the lane's SIGINT to claude in the box runs too).
+//! (whose build is cut at its time limit, so the lane's SIGINT to claude in the box runs too; its match folder is deep
+//! in the file system, so the proxy's socket goes in a short temp folder). One more api-key match has no socket path
+//! that fits, and its lane fails at once with the reason.
 //!
 //! Each asserts: every request reached the upstream with the test login (authOk) and the lane's own scheme, at the
 //! effort asked, with exactly the lane's tools, and with no attribution reminder from the CLI (the side's settings turn
@@ -127,9 +129,16 @@ struct Case {
     plan_hook: Option<Value>,
     now_ms: Option<i64>,
     next_night: Option<i64>,
+    /// The match folder deep in the file system: the lane's folder (BB_STATE) is longer than a unix socket path.
+    deep: bool,
+    /// The system's temp folder (TMPDIR) too long for even the short socket folder.
+    long_tmp: bool,
 }
 
-const PLAIN: Case = Case { image: false, build_s: 120, rounds: 2, plan_hook: None, now_ms: None, next_night: None };
+const PLAIN: Case = Case { image: false, build_s: 120, rounds: 2, plan_hook: None, now_ms: None, next_night: None, deep: false, long_tmp: false };
+
+/// A folder name that puts the match folder deep in the file system.
+const DEEP: &str = "a-match-folder-deep-in-the-file-system-so-its-lane-socket-path-is-long";
 
 /// Plays one match: side A on the lane against the fake, side B `house:still`. `steps` are the fake's answers, one
 /// per main request in order (byCall).
@@ -205,8 +214,17 @@ fn play(name: &str, login: Login, steps: Value, case: Case) -> Option<(Run, Stri
     });
     std::fs::write(dir.join("deal.json"), deal.to_string()).unwrap();
 
-    let out = dir.join("match");
+    let out = if case.deep { dir.join(DEEP).join("match") } else { dir.join("match") };
+    if case.deep {
+        let state = out.join("sides/A/lane");
+        assert!(state.as_os_str().len() > 108, "BB_STATE is only {} bytes", state.as_os_str().len());
+    }
     let mut c = Command::new("nice");
+    if case.long_tmp {
+        let tmp = dir.join("t".repeat(110));
+        std::fs::create_dir_all(&tmp).unwrap();
+        c.env("TMPDIR", tmp);
+    }
     c.args(["-n", "19", env!("CARGO_BIN_EXE_battlebench"), "match", "--a", &format!("{lane}:claude-haiku-5-5:low"), "--b", "house:still", "--deal"])
         .arg(dir.join("deal.json"))
         .arg("--out")
@@ -465,8 +483,17 @@ fn api_key_lane_and_a_time_cut() {
     let sleep = json!({"tool": "Bash", "input": {"command": "sleep 100"}});
     let mut st = steps(Some(sleep)).as_array().unwrap().clone();
     st.remove(3); // the build's closing text is never asked for: the cut ends the turn during the sleep
-    let Some((r, secret)) = play("api-key", Login::ApiKey, Value::Array(st), Case { build_s: 25, ..PLAIN }) else { return };
+    // The match folder is deep: the lane's folder (BB_STATE) is longer than a unix socket path may be, so the proxy's
+    // socket goes in a short temp folder, removed when the turn ends.
+    let Some((r, secret)) = play("api-key", Login::ApiKey, Value::Array(st), Case { build_s: 25, deep: true, ..PLAIN }) else { return };
     common(&r, &secret, "x-api-key", "env");
+    for ph in ["build", "break-1"] {
+        let log = std::fs::read_to_string(r.out.join("sides/A/phases").join(ph).join("lane.log")).unwrap();
+        let line = log.lines().find(|l| l.contains("the proxy's socket is in ")).unwrap_or_else(|| panic!("{ph}: no short socket folder: {log}"));
+        let folder = line.split("the proxy's socket is in ").nth(1).unwrap().split(" (").next().unwrap();
+        assert!(folder.len() + "/proxy.sock".len() <= 107, "{folder}");
+        assert!(!Path::new(folder).exists(), "{ph}: {folder} is left after the turn");
+    }
     let build = &r.result["sides"]["A"]["phases"][0];
     assert_eq!(build["ended"], "time", "{build:#}");
     assert_eq!(build["check"]["ok"], true);
@@ -496,7 +523,7 @@ fn plan_lane_under_the_plan_hook_is_held_at_the_nights_cap_and_goes_on_the_next_
     // 2026-12-14 01:00 and 2026-12-15 01:00 in the defaults' time zone (America/New_York, EST: UTC-5)
     let now = 1_797_228_000_000i64; // 2026-12-14T06:00:00Z
     let next = now + 86_400_000;
-    let case = Case { image: false, build_s: 120, rounds: 1, plan_hook: Some(json!({"waitRetryS": 1})), now_ms: Some(now), next_night: Some(next) };
+    let case = Case { image: false, build_s: 120, rounds: 1, plan_hook: Some(json!({"waitRetryS": 1})), now_ms: Some(now), next_night: Some(next), deep: false, long_tmp: false };
     let Some((r, secret)) = play("plan-hook", Login::PlanFile, st, case) else { return };
     let side = r.out.join("sides/A");
     let build = &r.result["sides"]["A"]["phases"][0];
@@ -532,4 +559,22 @@ fn plan_lane_under_the_plan_hook_is_held_at_the_nights_cap_and_goes_on_the_next_
     assert_eq!(events.iter().map(|e| e["event"].as_str().unwrap()).collect::<Vec<_>>(), ["phase-end", "match-end"]);
     let needles = vec![secret.clone(), base64(secret.as_bytes())];
     assert_eq!(hits(&r.dir, &r.dir.join("secrets/token"), &needles), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn a_lane_whose_socket_cannot_listen_fails_at_once_with_the_reason() {
+    // The match folder is deep and the temp folder too long for the short socket folder: no socket path fits. The lane
+    // fails its turn at once as our side's (a void turn, no model request), and says why in the ledger and the flags.
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let t0 = std::time::Instant::now();
+    let Some((r, _)) = play("no-listen", Login::ApiKey, steps(None), Case { deep: true, long_tmp: true, ..PLAIN }) else { return };
+    assert!(t0.elapsed().as_secs() < 60, "took {:?}", t0.elapsed());
+    assert_eq!(r.result["label"], "void", "{:#}", r.result);
+    assert!(r.fake_log.is_empty(), "no request reached the upstream: {:#?}", r.fake_log);
+    let infra: Vec<Value> = jsonl(&r.out.join("sides/A/phases/build/ledger.jsonl")).into_iter().filter(|x| x["type"] == "infra").collect();
+    let what = infra.first().map(|x| x["what"].as_str().unwrap().to_string()).unwrap_or_default();
+    assert!(what.starts_with("the proxy can't listen: the socket path ") && what.contains("bytes, and a unix socket path must fit in 107"), "{infra:?}");
+    assert!(what.contains("set TMPDIR to a shorter one"), "{what}");
+    let flags = r.result["sides"]["A"]["flags"].to_string();
+    assert!(flags.contains("the proxy can't listen"), "{flags}");
 }

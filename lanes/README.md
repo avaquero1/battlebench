@@ -38,7 +38,9 @@ before it runs it: `{"type":"tool_use","name":"Bash","input":{"command":"…"}}`
 - **`test/`**: `standin`, a scripted stand-in for the runner's tests, and `metered`, the same stand-in as a lane the
   hook's meter watches (`"metered": true`). They play only on a test deal.
 - **`lib/`**: shared by the lanes: `proxy.js` (counts tokens, refuses provider-side tools and requests past the money
-  limit; the login is the lane's `auth.js`), `prices.js`, `claude-turn.js` (one Claude Code turn in the box), `box/`.
+  limit; the login is the lane's `auth.js`), `prices.js`, `claude-turn.js` (one Claude Code turn in the box), `sock.js`
+  (where a lane's unix socket goes: a socket path must fit in 107 bytes, so a deep match folder's socket goes in a short
+  temp folder for the turn; a proxy that can't listen ends the turn at once, as our side's, with the reason), `box/`.
 
 ## The hook
 

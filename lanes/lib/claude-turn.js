@@ -4,8 +4,9 @@
 // `claude -p` run. A lane's own lane.js calls run() with its login: lanes/api-key/claude (the user's API key) and
 // lanes/plan/claude (a subscription's token). This file knows no login scheme. It:
 //   1. checks the pinned CLI (lane.json cli: version and sha256) and writes lane-info.json in the lane's state folder;
-//   2. starts the proxy (proxy.js) for this turn: a unix socket in BB_STATE/sock/, the lane's auth module and secret,
-//      the phase's ledger and money limit;
+//   2. starts the proxy (proxy.js) for this turn: a unix socket in BB_STATE/sock/ (or, when that path is too long for
+//      a unix socket, in a short temp folder removed after the turn: sock.js), the lane's auth module and secret, the
+//      phase's ledger and money limit. A proxy that can't listen fails the turn at once, with its reason;
 //   3. starts `claude -p` in the model's box: its own CLAUDE_CONFIG_DIR in the side's home (/home/model/.claude), with
 //      SETTINGS in it (attribution off: otherwise the CLI adds a reminder naming the model to the first message, and
 //      models would not all get the same prompt), the lane's placeholder login (the real one never enters the box), ANTHROPIC_BASE_URL = the bridge to the proxy's
@@ -21,6 +22,8 @@ const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+
+const sockets = require('./sock');
 
 const LIB = __dirname;
 const E = process.env;
@@ -103,13 +106,15 @@ async function turn(login) {
     const box = JSON.parse(fs.readFileSync(path.join(E.BB_SIDE, 'box.json'), 'utf8'));
     const librt = box.system && !fs.existsSync(path.join(box.system, 'usr', 'lib', 'librt.so.1'));
 
-    // The proxy, outside the box. Its socket folder holds the socket only (the box sees that folder).
-    const sockDir = path.join(STATE, 'sock');
-    fs.mkdirSync(sockDir, { recursive: true });
+    // The proxy, outside the box. Its socket folder holds the socket only (the box sees that folder as /run/proxy).
+    let sk;
+    try { sk = sockets.make(path.join(STATE, 'sock'), 'proxy.sock'); } catch (e) { return fail(`the proxy can't listen: ${e.message}`); }
+    const sockDir = sk.dir, sock = sk.path;
+    process.on('exit', () => { try { sk.remove(); } catch (e) { /* gone */ } });
+    if (sk.moved) note(`the proxy's socket is in ${sockDir} (the lane's folder is too deep for a unix socket path)`);
     const control = path.join(STATE, 'control');
     fs.mkdirSync(control, { recursive: true });
     fs.rmSync(path.join(control, 'closed'), { force: true });
-    const sock = path.join(sockDir, 'proxy.sock');
     fs.rmSync(sock, { force: true });
     const plog = path.join(path.dirname(E.BB_LOG), 'proxy.log');
     const upstream = E.BB_CLAUDE_UPSTREAM || laneCfg.upstream || lane.upstream;
@@ -123,8 +128,10 @@ async function turn(login) {
     proxy.on('exit', (code) => { proxyExit = code === null ? 128 : code; });
     process.on('exit', () => { try { proxy.kill('SIGTERM'); } catch (e) { /* gone */ } });
     for (let i = 0; i < 100 && !fs.existsSync(sock) && proxyExit === null; i++) await sleep(100);
+    const plogLast = (ev) => { try { return fs.readFileSync(plog, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)).reverse().find((x) => x.event === ev); } catch (e) { return null; } };
+    if (proxyExit === 4) return fail(`the proxy ${(plogLast('no-listen') || {}).why || 'could not listen on its socket'}`);
     if (!fs.existsSync(sock)) return fail(proxyExit === 3 ? 'the login is missing or unsafe (the lane\'s README.md)' : 'the proxy did not start');
-    const up = fs.readFileSync(plog, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)).reverse().find((x) => x.event === 'up') || {};
+    const up = plogLast('up') || {};
 
     // The CLI's version, from inside a box like the model's.
     const roCli = ['--ro-at', cli.dir, '/opt/claude', ...(librt ? ['--ro-at', '/usr/lib/librt.so.1', '/opt/claude-lib/librt.so.1'] : [])];

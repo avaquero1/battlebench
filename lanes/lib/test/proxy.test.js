@@ -7,7 +7,9 @@ const test = require('node:test');
 const assert = require('node:assert');
 const fs = require('fs');
 const path = require('path');
+const os = require('os');
 const proxy = require('../proxy');
+const sockets = require('../sock');
 const prices = require('../prices');
 const { TMP, P, HAIKU, TOKEN, TOKEN_FILE, TOKEN_SHA, startFake, startProxy, readJsonl, call, tool, msg, tokenHits } = require('./helpers');
 
@@ -130,6 +132,42 @@ test('proxy: the login from an environment variable goes upstream, is removed fr
     assert.strictEqual(process.env.BB_TEST_ENV_TOKEN, undefined, 'read once, then gone from the environment');
     assert.throws(() => proxy.envToken('BB_TEST_ENV_TOKEN'), /must hold the token/);
     px.stop(); fake.stop();
+});
+
+test('sockets: a path that fits stays in its folder; a deeper one goes in a short temp folder; none fits: a clear error', () => {
+    const short = path.join(TMP, 's');
+    const a = sockets.make(short, 'proxy.sock');
+    assert.deepStrictEqual([a.dir, a.moved], [short, false]);
+    const deep = path.join(TMP, 'd'.repeat(120), 'sock');
+    assert.ok(Buffer.byteLength(path.join(deep, 'proxy.sock')) > 108);
+    const b = sockets.make(deep, 'proxy.sock');
+    assert.ok(b.moved && b.dir.startsWith(path.join(os.tmpdir(), 'bb-sock-')) && Buffer.byteLength(b.path) <= sockets.MAX, b.path);
+    assert.strictEqual(fs.statSync(b.dir).mode & 0o777, 0o700);
+    const p = sockets.plan(deep, 'proxy.sock');
+    assert.strictEqual(p.bytes, Buffer.byteLength(b.path), 'the plan has the length the lane uses');
+    b.remove();
+    assert.ok(!fs.existsSync(b.dir), 'removed after the turn');
+    const was = process.env.TMPDIR;
+    process.env.TMPDIR = path.join(TMP, 't'.repeat(110));
+    try {
+        assert.strictEqual(sockets.plan(deep, 'proxy.sock').fits, false);
+        assert.throws(() => sockets.make(deep, 'proxy.sock'), /bytes, and a unix socket path must fit in 107.*set TMPDIR to a shorter one/);
+    } finally { if (was === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = was; }
+});
+
+test('proxy: a socket it can\'t listen on ends it at once (exit 4) with the reason, not a wait', async () => {
+    const fake = await startFake('p-listen', { steps: [{ text: 'a' }] });
+    const dir = path.join(TMP, 'p-listen', 'l'.repeat(100));
+    fs.mkdirSync(dir, { recursive: true });
+    const listen = path.join(dir, 'proxy.sock');
+    const t0 = Date.now();
+    const r = await startProxy('p-listen', fake, { listen });
+    assert.strictEqual(r.exitCode, 4, r.err);
+    assert.ok(Date.now() - t0 < 5000, `took ${Date.now() - t0} ms`);
+    assert.match(r.err, /proxy: can't listen on .*proxy\.sock: \w+; the socket path .* is \d+ bytes, and a unix socket path must fit in 107/);
+    const log = readJsonl(path.join(TMP, 'p-listen', 'proxy', 'proxy.log'));
+    assert.match(log.find((x) => x.event === 'no-listen').why, /must fit in 107/);
+    fake.stop();
 });
 
 test('after the tests: the test login is in no file the proxies or the fake wrote', () => {

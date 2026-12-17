@@ -31,6 +31,7 @@ const https = require('https');
 const crypto = require('crypto');
 const path = require('path');
 const prices = require('./prices');
+const sock = require('./sock');
 
 function args(argv) {
     const o = {};
@@ -248,6 +249,16 @@ function main() {
         });
     });
     try { fs.unlinkSync(o.listen); } catch (e) { /* none */ }
+    // A socket that can't listen (its path too long, its folder gone or not writable) ends the proxy at once with the
+    // reason in its log, exit 4: the lane then fails the turn as our side's, instead of waiting for the socket.
+    server.on('error', (e) => {
+        if (server.listening) return;
+        const long = Buffer.byteLength(o.listen) > sock.MAX ? `; ${sock.tooLong(o.listen)}` : '';
+        const why = `can't listen on ${o.listen}: ${e.code || e.message}${long}`;
+        logLine({ event: 'no-listen', why });
+        console.error(`proxy: ${why}`);
+        process.exit(4);
+    });
     server.listen(o.listen, () => {
         fs.chmodSync(o.listen, 0o600);
         logLine({ event: 'up', upstream: up.socketPath ? 'unix socket (test)' : up.host, tokenSha256: tokenSha, limitUsd, tools: allowed });

@@ -9,5 +9,5 @@ fn the_lane_proxy_tests_pass() {
     };
     let out = String::from_utf8_lossy(&o.stdout);
     assert!(o.status.success(), "{out}{}", String::from_utf8_lossy(&o.stderr));
-    assert!(out.contains("pass 6") && out.contains("fail 0"), "{out}");
+    assert!(out.contains("pass 8") && out.contains("fail 0"), "{out}");
 }

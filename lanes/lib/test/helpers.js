@@ -67,7 +67,7 @@ function startProxy(name, fake, extra = {}) {
     fs.mkdirSync(path.join(dir, 'control'), { recursive: true });
     const ledger = path.join(dir, 'ledger.jsonl');
     fs.writeFileSync(ledger, extra.ledger || '');
-    const sock = sockPath(dir, 'proxy.sock');
+    const sock = extra.listen || sockPath(dir, 'proxy.sock');
     const login = extra.tokenEnv ? ['--token-env', 'BB_CLAUDE_OAUTH_TOKEN'] : ['--token-file', extra.tokenFile || TOKEN_FILE];
     const env = Object.assign({}, process.env, extra.tokenEnv ? { BB_CLAUDE_OAUTH_TOKEN: extra.tokenEnv } : {});
     const auth = extra.auth || path.join(ROOT, 'lanes', 'api-key', 'claude', 'auth.js');
