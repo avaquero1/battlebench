@@ -302,9 +302,11 @@ fn a_match_with_no_round_played_yet_still_has_a_page() {
 fn the_season_page_lists_the_matches_with_the_table_and_the_chart() {
     let (a, b) = matches();
     let (config, views, _) = settings("season");
+    // The page links a match's replay page once `view` has made it.
+    run(&["view", a.to_str().unwrap(), b.to_str().unwrap()], &config);
     run(&["season", a.to_str().unwrap(), b.to_str().unwrap(), "--ratings", repo().join("viewer/example-ratings.json").to_str().unwrap(), "--title", "bb1 · test"], &config);
     let page = std::fs::read_to_string(views.join("season.html")).unwrap();
-    for want in ["standin-vs-house.html", "refused.html", "Rating (95%)", "Points per $", "made-up numbers", "<svg", "class=\"pt on\"", "0 of 1 <span class=\"t3\">(refused)", "bb1 · test"] {
+    for want in ["standin-vs-house.html", "refused.html", "Rating (interval)", "Points per $", "made-up numbers", "<svg", "class=\"pt on\"", "0 of 1 <span class=\"t3\">(refused)", "bb1 · test"] {
         assert!(page.contains(want), "the season page has no {want:?}");
     }
     for bad in ["http://", "https://", "<script", "<link", "<img"] {

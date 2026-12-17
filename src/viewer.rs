@@ -133,17 +133,7 @@ pub fn side_names(spec: &Value) -> (String, Option<String>, String) {
     (name, effort, how)
 }
 
-/// The cell a side plays as (design 5.2): its lane, model and effort, or the house bot.
-pub fn cell_key(spec: &Value) -> String {
-    let s = |k: &str| spec.get(k).and_then(Value::as_str).unwrap_or("");
-    if s("kind") == "house" {
-        return format!("house:{}", s("bot"));
-    }
-    match spec.get("effort").and_then(Value::as_str) {
-        Some(e) => format!("{}:{}:{e}", s("lane"), s("model")),
-        None => format!("{}:{}", s("lane"), s("model")),
-    }
-}
+pub use crate::season::cell_key;
 
 /// Lines added and removed from `old` to `new` (the count `diag` makes for the report).
 pub fn lines_changed(old: &str, new: &str) -> (usize, usize) {
