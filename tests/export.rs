@@ -1,5 +1,6 @@
 //! The public export (release/export.sh) and its scan (release/public.py scan): an export of HEAD passes; the same
-//! tree with a private file, a private house bot or a personal line planted in it fails.
+//! tree with a private file, a private house bot or a personal line planted in it fails. The export is made with
+//! `git archive`, so a copy of the code that is not a git repository of its own (an exported tree) skips these tests.
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -18,6 +19,17 @@ fn run(cmd: &mut Command) -> (bool, String) {
     (o.status.success(), String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr))
 }
 
+/// True when the code is the top of its own git repository; otherwise says why the test is skipped.
+fn in_git(test: &str) -> bool {
+    let o = Command::new("git").arg("-C").arg(repo()).args(["rev-parse", "--show-toplevel"]).output();
+    let top = o.ok().filter(|o| o.status.success()).map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()));
+    let here = top.is_some_and(|t| t.canonicalize().ok() == repo().canonicalize().ok());
+    if !here {
+        eprintln!("{test}: skipped, this copy is not a git repository (release/export.sh exports a git revision)");
+    }
+    here
+}
+
 fn scan(tree: &Path) -> (bool, String) {
     run(Command::new("python3").arg("-I").arg(repo().join("release/public.py")).arg("scan").arg(tree))
 }
@@ -32,6 +44,9 @@ fn export(name: &str) -> PathBuf {
 
 #[test]
 fn an_export_of_head_passes_and_a_planted_private_file_fails() {
+    if !in_git("export") {
+        return;
+    }
     let tree = export("export-head");
     for f in ["Cargo.toml", "LICENSE", "LICENSE-docs", "THIRD-PARTY-NOTICES.md", "src/engine.rs", "sandbox/quickjs.wasm", "pack/RULES.md", "js/house/lib.js"] {
         assert!(tree.join(f).is_file(), "{f} is not in the export");
@@ -81,6 +96,9 @@ fn an_export_of_head_passes_and_a_planted_private_file_fails() {
 
 #[test]
 fn the_export_refuses_a_folder_inside_the_repository() {
+    if !in_git("export refuses") {
+        return;
+    }
     let (ok, out) = run(Command::new(repo().join("release/export.sh")).arg(repo().join("export-here")));
     assert!(!ok && out.contains("inside the repository"), "{out}");
     let _ = std::fs::remove_dir(repo().join("export-here"));
