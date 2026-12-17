@@ -62,10 +62,12 @@ fn an_export_of_head_passes_and_a_planted_private_file_fails() {
     let mail = format!("{}@{}", "a.person", "mail-provider.net");
     let task = format!("20{}-01-02-{}-{}", "27", "some-task-name", "ab12");
     let ip = format!("{}.{}.{}.{}", 192, 168, 1, 20);
+    // a public checkout has neither release/private.txt nor the private bots: there the scan only says "not in release/public.txt"
+    let private_path = if repo().join("release/private.txt").is_file() { "a private path" } else { "not in release/public.txt" };
     let mut plants: Vec<(String, String, &str)> = vec![
         (format!("{}-step1.md", "HANDOFF"), "notes\n".into(), "not in release/public.txt"),
-        (format!("{}/run.txt", "evidence"), "log\n".into(), "a private path"),
-        ("lanes/plan/claude/lane.json".into(), "{}\n".into(), "a private path"),
+        (format!("{}/run.txt", "evidence"), "log\n".into(), private_path),
+        ("lanes/plan/claude/lane.json".into(), "{}\n".into(), private_path),
         ("src/planted.rs".into(), format!("// see {home}\n"), "home folder"),
         ("pack/planted.md".into(), format!("write to {mail}\n"), "e-mail address"),
         ("tests/planted.rs".into(), format!("// {task}\n"), "task id"),
@@ -74,7 +76,9 @@ fn an_export_of_head_passes_and_a_planted_private_file_fails() {
         ("src/planted_step.rs".into(), format!("// {} 3: was 100\n", "step"), "build step"),
     ];
     if let Some(b) = private_bot {
-        plants.push((format!("js/house/{b}.js"), "function tick() { return {}; }\n".into(), "a private house bot"));
+        // the scan knows a private bot by its file in this repository; a public checkout has none, so the file is just not listed
+        let why = if repo().join(format!("js/house/{b}.js")).exists() { "a private house bot" } else { "not in release/public.txt" };
+        plants.push((format!("js/house/{b}.js"), "function tick() { return {}; }\n".into(), why));
     }
     if let Ok(terms) = std::fs::read_to_string(repo().join("release/private-terms.txt")) {
         let word = terms.lines().find(|l| !l.starts_with('#') && l.chars().all(|c| c.is_ascii_alphanumeric())).unwrap();
