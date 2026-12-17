@@ -57,6 +57,12 @@ fn a_whole_match_with_stand_ins_on_both_sides() {
     let (out, r) = play("test/standin:plan-a", "test/standin:plan-b", "whole");
     assert_eq!(r["label"], "rated", "{r:#}");
     assert_eq!(r["canary"], battlebench::record::CANARY, "result.json carries the canary");
+    // match.json says which engine, guest and house bots played, so a rerun can tell whether it has the same ones
+    let v = &json(&out.join("match.json"))["versions"];
+    for (k, now) in [("engine_sha256", battlebench::versions::engine_sha256().to_string()), ("guest_sha256", battlebench::sandbox::guest_sha256().to_string()), ("house_sha256", battlebench::versions::house_sha256())] {
+        assert_eq!(v[k], now.as_str(), "versions.{k}");
+        assert_eq!(now.len(), 64);
+    }
     assert_eq!(json(&out.join("rounds/1/summary.json"))["canary"], battlebench::record::CANARY);
     assert_eq!(r["rounds"].as_array().unwrap().len(), 5, "all five rounds are played");
     let west: Vec<&str> = r["rounds"].as_array().unwrap().iter().map(|x| x["west"].as_str().unwrap()).collect();

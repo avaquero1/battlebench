@@ -78,3 +78,36 @@ fn the_gauntlet_plays_every_house_bot_on_every_map_from_both_sides() {
     assert_eq!(v["score"]["battles"], 4 * n);
     assert!((v["score"]["share"].as_f64().unwrap() - a.share).abs() < 1e-4);
 }
+
+#[test]
+fn a_kept_result_is_used_only_for_the_same_engine_guest_and_house_bots() {
+    // One kept line per version set: the script's score is played again when the versions in the line differ from this
+    // build's, or when the line has none (written before they were recorded).
+    let dir = base("gauntlet-versions");
+    let set = set_file(&dir, &[8000]);
+    let script = repo().join("pack/example/tank.js");
+    let kept = dir.join("kept.jsonl");
+    let mut first = Cache::open(&kept, &set).unwrap();
+    first.score(&script, 3).unwrap();
+    assert_eq!(first.played, 1);
+    let line: Value = serde_json::from_str(std::fs::read_to_string(&kept).unwrap().lines().next().unwrap()).unwrap();
+    assert_eq!(line["versions"], battlebench::versions::json());
+    for k in ["engine_sha256", "guest_sha256", "house_sha256"] {
+        assert_eq!(line["versions"][k].as_str().unwrap().len(), 64, "{k}");
+    }
+    // the same line with one hash changed, and the same line without versions: neither is used
+    for other in [Some("engine_sha256"), Some("guest_sha256"), Some("house_sha256"), None] {
+        let mut l = line.clone();
+        match other {
+            Some(k) => l["versions"][k] = "0".repeat(64).into(),
+            None => {
+                l.as_object_mut().unwrap().remove("versions");
+            }
+        }
+        let f = dir.join("other.jsonl");
+        std::fs::write(&f, l.to_string() + "\n").unwrap();
+        let mut c = Cache::open(&f, &set).unwrap();
+        c.score(&script, 3).unwrap();
+        assert_eq!(c.played, 1, "a line with {other:?} changed was used");
+    }
+}

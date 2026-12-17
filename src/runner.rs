@@ -573,6 +573,8 @@ impl Runner {
                 "code": format!("{rev}{}", if dirty { "+dirty" } else { "" }),
                 "pack": pack_id(&pack),
                 "guest_sha256": crate::sandbox::guest_sha256(),
+                "engine_sha256": crate::versions::engine_sha256(),
+                "house_sha256": crate::versions::house_sha256(),
                 "prices": self.prices_file.file_name().map(|n| n.to_string_lossy().to_string()),
                 "workbench": match &wb { Some(w) => std::fs::read(w.join("../SHA256SUMS")).map(|b| sha_hex(&b)[..16].to_string()).unwrap_or("image".into()), None => "host /usr".into() },
             },

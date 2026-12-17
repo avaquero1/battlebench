@@ -31,5 +31,6 @@ pub mod series;
 pub mod show;
 mod sin_table;
 pub mod trig;
+pub mod versions;
 pub mod view;
 pub mod viewer;

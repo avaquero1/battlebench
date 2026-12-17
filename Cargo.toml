@@ -13,5 +13,8 @@ sha2 = "0.10"
 # The script sandbox. Pinned exactly; see sandbox.md. Cranelift only: no cache, no component model, no WASI crate.
 wasmtime = { version = "=51.0.1", default-features = false, features = ["cranelift", "runtime", "std"] }
 
+[build-dependencies]
+sha2 = "0.10"
+
 [profile.release]
 debug = false
