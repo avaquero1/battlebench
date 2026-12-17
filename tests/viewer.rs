@@ -8,6 +8,8 @@ use std::sync::OnceLock;
 use battlebench::viewer::{lines_changed, unpack};
 use serde_json::Value;
 
+mod common;
+
 fn repo() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
@@ -32,9 +34,9 @@ fn matches() -> &'static (PathBuf, PathBuf) {
         let base = repo().join("target/test-view");
         let _ = std::fs::remove_dir_all(&base);
         let config = repo().join("config.example.json");
-        let a = base.join("matches/standin-vs-hunter");
+        let a = base.join("matches/standin-vs-house");
         let b = base.join("matches/refused");
-        run(&["match", "--a", "test/standin:ok", "--b", "house:hunter", "--deal", "test", "--id", "standin-vs-hunter", "--out", a.to_str().unwrap()], &config);
+        run(&["match", "--a", "test/standin:ok", "--b", &format!("house:{}", common::top_bot()), "--deal", "test", "--id", "standin-vs-house", "--out", a.to_str().unwrap()], &config);
         run(&["match", "--a", "test/standin:refuse", "--b", "house:still", "--deal", "test", "--id", "refused", "--out", b.to_str().unwrap()], &config);
         (a, b)
     })
@@ -65,8 +67,8 @@ fn a_match_page_is_self_contained_small_and_where_the_settings_say() {
     let (a, b) = matches();
     let (config, views, links) = settings("pages");
     let out = run(&["view", a.to_str().unwrap(), b.to_str().unwrap()], &config);
-    assert!(out.contains("standin-vs-hunter.html"), "{out}");
-    let file = views.join("standin-vs-hunter.html");
+    assert!(out.contains("standin-vs-house.html"), "{out}");
+    let file = views.join("standin-vs-house.html");
     let page = std::fs::read_to_string(&file).unwrap();
     // Under 1 MB for a five-round match.
     assert!(page.len() < 1_000_000, "{} bytes", page.len());
@@ -86,7 +88,7 @@ fn a_match_page_is_self_contained_small_and_where_the_settings_say() {
     assert!(page.contains("font-family:Geist"));
     let ofl = std::fs::read_to_string(views.join("OFL.txt")).unwrap();
     assert!(ofl.contains("SIL OPEN FONT LICENSE") && ofl.contains("Geist"));
-    assert_eq!(std::fs::read_link(links.join("standin-vs-hunter.html")).unwrap(), std::path::absolute(&file).unwrap());
+    assert_eq!(std::fs::read_link(links.join("standin-vs-house.html")).unwrap(), std::path::absolute(&file).unwrap());
     // A match with no rounds still has a page.
     let refused = page_data(&std::fs::read_to_string(views.join("refused.html")).unwrap());
     assert_eq!(refused["rounds"].as_array().unwrap().len(), 0);
@@ -146,7 +148,7 @@ fn the_page_holds_the_record_exactly() {
     assert!(c2["plus"].is_u64() && c2["minus"].is_u64(), "{c2}");
     assert!(c2["note"].as_str().unwrap().contains("Round 1"), "{c2}");
     assert!(rounds[1]["changes"][1].is_null(), "a house bot never changes");
-    assert_eq!(d["sides"][1]["name"], "hunter");
+    assert_eq!(d["sides"][1]["name"], common::top_bot());
     assert_eq!(d["sides"][0]["how"], "stand-in lane (no model)");
 }
 
@@ -156,7 +158,7 @@ fn the_season_page_lists_the_matches_with_the_table_and_the_chart() {
     let (config, views, _) = settings("season");
     run(&["season", a.to_str().unwrap(), b.to_str().unwrap(), "--ratings", repo().join("viewer/example-ratings.json").to_str().unwrap(), "--title", "bb1 · test"], &config);
     let page = std::fs::read_to_string(views.join("season.html")).unwrap();
-    for want in ["standin-vs-hunter.html", "refused.html", "Rating (95%)", "Points per $", "made-up numbers", "<svg", "class=\"pt on\"", "0 of 1 <span class=\"t3\">(refused)", "bb1 · test"] {
+    for want in ["standin-vs-house.html", "refused.html", "Rating (95%)", "Points per $", "made-up numbers", "<svg", "class=\"pt on\"", "0 of 1 <span class=\"t3\">(refused)", "bb1 · test"] {
         assert!(page.contains(want), "the season page has no {want:?}");
     }
     for bad in ["http://", "https://", "<script", "<link", "<img"] {

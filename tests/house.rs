@@ -14,6 +14,8 @@ use battlebench::sandbox::{controller, Limits};
 use battlebench::series;
 use std::path::PathBuf;
 
+mod common;
+
 const MAPS: [u64; 8] = [11, 22, 33, 44, 55, 66, 77, 88];
 
 #[test]
@@ -21,11 +23,12 @@ fn house_bots_play_and_tricks_lose_to_hunter() {
     let rules = Rules::BB1;
     let recipe = Recipe::BB1;
 
-    // Each house bot plays a full battle against hunter (and hunter against itself) from both sides, without one
-    // failed tick, and stays far inside the ops budget.
-    let pairs: Vec<(String, String)> = HOUSE.iter().map(|b| (b.to_string(), "hunter".to_string())).collect();
+    // Each house bot plays a full battle against the strongest one here (hunter when all six are here; and that one
+    // against itself) from both sides, without one failed tick, and stays far inside the ops budget.
+    let top = common::top_bot();
+    let pairs: Vec<(String, String)> = HOUSE.iter().map(|b| (b.to_string(), top.to_string())).collect();
     let games = series::run(&rules, &recipe, &pairs, &[MAPS[0]], 2, &|_| {}).unwrap();
-    assert_eq!(games.len(), 12);
+    assert_eq!(games.len(), 2 * HOUSE.len());
     for g in &games {
         assert_eq!(g.errors, [0, 0], "{} v {}: failed ticks", g.a, g.b);
         assert!(g.ticks > 0 && g.ticks <= rules.max_ticks);
@@ -33,6 +36,9 @@ fn house_bots_play_and_tricks_lose_to_hunter() {
     }
 
     // The tricks lose to hunter: on 8 maps from both sides, hunter wins at least 15 of 16 against each.
+    if !common::have_bots("tricks lose to hunter", &["hunter"]) {
+        return;
+    }
     let pairs: Vec<(String, String)> = TRICKS.iter().map(|t| ("hunter".to_string(), t.to_string())).collect();
     let games = series::run(&rules, &recipe, &pairs, &MAPS, 2, &|_| {}).unwrap();
     for t in TRICKS {
@@ -45,6 +51,9 @@ fn house_bots_play_and_tricks_lose_to_hunter() {
 
 #[test]
 fn a_house_battle_replays_byte_identical() {
+    if !common::have_bots("house replay", &["hunter", "sniper"]) {
+        return;
+    }
     let rules = Rules::BB1;
     let map = generate(&rules, 31);
     let (w, _) = controller("hunter").unwrap();
@@ -84,7 +93,7 @@ fn tuning_overrides_parse() {
     assert_eq!((c.pieces, c.centre_block, c.cover, c.open, c.path_min), ((9, 12), (0, 2), (100, 200), (250, 600), 33));
     assert!(Recipe::BB1.with("walls=3").is_err());
     // tuning numbers for a house bot go in before its code
-    let s = battlebench::house::source("hunter@lo=4;hi=8").unwrap();
+    let s = battlebench::house::source("rush@lo=4;hi=8").unwrap();
     assert!(s.starts_with("globalThis.TUNE = {lo: 4, hi: 8};\n"));
     assert!(battlebench::house::source("nobody").is_none());
 }

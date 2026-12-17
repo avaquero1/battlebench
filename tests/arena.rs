@@ -134,6 +134,7 @@ fn standin_uses_every_command_in_the_bwrap_arena() {
         .env("BUDGET", &budget_link)
         .env("PACK", repo().join("pack"))
         .env("BB_ARENA_SOCKET", &socket)
+        .env("HOUSE_BOTS", battlebench::house::HOUSE.join(" "))
         .output()
         .unwrap();
     let text = format!("{}\n--- stderr ---\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
@@ -148,7 +149,7 @@ fn standin_uses_every_command_in_the_bwrap_arena() {
         "{\"tick\":300,\"me\":{",
         "east.js\nwest.js", // ls practice/self/scripts: the battle against its own file wrote both scripts
         "{\"tick\":100,\"me\":{",
-        "series: you against strafe on practice maps 40-41, both sides each (4 battles)",
+        "series: you against rush on practice maps 40-41, both sides each (4 battles)",
         "the map of round 1",
         "ghost: you (west) against the enemy's recorded path from round 1",
         "ghost: same as round 1",
@@ -156,7 +157,7 @@ fn standin_uses_every_command_in_the_bwrap_arena() {
         "check: FAILED",
         "unknown opponent \"spinner\"",
         "unknown opponent \"seeker\"",
-        "unknown opponent \"hunter@dodgeRange=1\"",
+        "unknown opponent \"rush@dodgeRange=1\"",
         "### done",
     ] {
         assert!(text.contains(want), "the transcript lacks {want:?}:\n{text}");
@@ -184,7 +185,7 @@ fn standin_uses_every_command_in_the_bwrap_arena() {
 
     // No house bot code in any answer, any file the arena wrote, or the thin client.
     let lines = house_lines();
-    assert!(leaks(&battlebench::house::source("hunter").unwrap(), &lines).len() > 20, "the leak check sees house code");
+    assert!(leaks(&battlebench::house::source("rush").unwrap(), &lines).len() > 20, "the leak check sees house code");
     assert!(leaks(&text, &lines).is_empty(), "house code in an arena answer: {:?}", leaks(&text, &lines));
     let mut files = vec![];
     all_files(&ws, &mut files);
@@ -223,6 +224,10 @@ fn arena_view_rebuilds_the_exact_view_every_tick() {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("arena-view");
     let _ = std::fs::remove_dir_all(&dir);
     for (map_seed, west, east) in [(3u64, "rough", "rush"), (8, "hunter", "rough"), (12, "example", "sniper")] {
+        if let Some(bot) = [west, east].into_iter().find(|n| !["rough", "example"].contains(n) && !battlebench::house::HOUSE.contains(n)) {
+            eprintln!("arena view on map {map_seed}: skipped, it needs the house bot {bot} (not in this copy of the code)");
+            continue;
+        }
         let views = [Arc::new(Mutex::new(vec![])), Arc::new(Mutex::new(vec![]))];
         let mk = |n: &str| -> Box<dyn Controller> {
             match n {

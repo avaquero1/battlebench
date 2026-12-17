@@ -7,6 +7,8 @@ use battlebench::gauntlet::{self, Cache};
 use battlebench::house::HOUSE;
 use serde_json::Value;
 
+mod common;
+
 fn repo() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
@@ -33,20 +35,23 @@ fn the_gauntlet_plays_every_house_bot_on_every_map_from_both_sides() {
     let (maps, sha) = gauntlet::read_set(&set).unwrap();
     assert_eq!((maps.len(), sha.len()), (2, 64));
 
-    // A house bot's own script: 6 bots x 2 maps x 2 sides = 24 battles, 4 against each bot.
-    let hunter = gauntlet::play("hunter", &maps, 3).unwrap();
+    // A house bot's own script: each bot here (6 with all of them) x 2 maps x 2 sides, 4 battles against each bot.
+    let n = HOUSE.len() as u32;
+    let top = gauntlet::play(common::top_bot(), &maps, 3).unwrap();
     let still = gauntlet::play("still", &maps, 3).unwrap();
-    for s in [&hunter, &still] {
-        assert_eq!(s.battles, 24);
-        assert_eq!(s.per_bot.len(), 6);
+    for s in [&top, &still] {
+        assert_eq!(s.battles, 4 * n);
+        assert_eq!(s.per_bot.len(), HOUSE.len());
         assert!(HOUSE.iter().all(|b| s.per_bot[*b].iter().sum::<u32>() == 4), "{:?}", s.per_bot);
         assert!((0.0..=1.0).contains(&s.share));
     }
     // The yardstick separates the top of the ladder from the bottom.
-    assert!(hunter.share > still.share + 0.3, "hunter {} still {}", hunter.share, still.share);
+    if common::have_bots("gauntlet: hunter above still", &["hunter"]) {
+        assert!(top.share > still.share + 0.3, "hunter {} still {}", top.share, still.share);
+    }
     // A draw counts half: the share is (wins + draws / 2) / battles.
-    let (w, d): (u32, u32) = hunter.per_bot.values().fold((0, 0), |a, v| (a.0 + v[0], a.1 + v[1]));
-    assert!((hunter.share - (w as f64 + d as f64 / 2.0) / 24.0).abs() < 1e-9);
+    let (w, d): (u32, u32) = top.per_bot.values().fold((0, 0), |a, v| (a.0 + v[0], a.1 + v[1]));
+    assert!((top.share - (w as f64 + d as f64 / 2.0) / (4 * n) as f64).abs() < 1e-9);
 
     // A script file is played once per map set: the second time comes from the kept results.
     let script = repo().join("pack/example/tank.js");
@@ -59,7 +64,7 @@ fn the_gauntlet_plays_every_house_bot_on_every_map_from_both_sides() {
     // Another map set is another yardstick: played again.
     let other = set_file(&base("gauntlet-other"), &[8002]);
     let mut c2 = Cache::open(&dir.join("kept.jsonl"), &other).unwrap();
-    assert_eq!(c2.score(&script, 3).unwrap().battles, 12);
+    assert_eq!(c2.score(&script, 3).unwrap().battles, 2 * n);
     assert_eq!(c2.played, 1);
 
     // The command prints the same score.
@@ -70,6 +75,6 @@ fn the_gauntlet_plays_every_house_bot_on_every_map_from_both_sides() {
         .unwrap();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let v: Value = serde_json::from_slice(&o.stdout).unwrap();
-    assert_eq!(v["score"]["battles"], 24);
+    assert_eq!(v["score"]["battles"], 4 * n);
     assert!((v["score"]["share"].as_f64().unwrap() - a.share).abs() < 1e-4);
 }

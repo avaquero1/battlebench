@@ -13,6 +13,8 @@ use battlebench::rules::Rules;
 use battlebench::series;
 use serde_json::Value;
 
+mod common;
+
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
 fn repo() -> PathBuf {
@@ -49,6 +51,9 @@ fn run(args: &[&str], config: &Path) -> String {
 
 #[test]
 fn the_fit_rates_the_six_house_bots_in_the_ladder_order() {
+    if !common::have_bots("ladder order", &["still", "wander", "rush", "strafe", "sniper", "hunter"]) {
+        return;
+    }
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let dir = base("house-fit");
     // Neighbour pairs of the ladder on ten maps tuning did not use, both sides: 100 battles.
