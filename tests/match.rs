@@ -358,3 +358,29 @@ fn replay_checks_every_file_of_a_round() {
     let (ok, said) = replay(&copy);
     assert!(!ok && said.contains("battle 1: different: west/extra.txt (not made by the runner)"), "{said}");
 }
+
+#[test]
+fn replay_of_a_round_prints_in_battle_order_even_when_a_battle_differs() {
+    let round = still_match().join("rounds/3");
+    let copy = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("replay-round-order");
+    let _ = std::fs::remove_dir_all(&copy);
+    assert!(Command::new("cp").arg("-a").arg(&round).arg(&copy).status().unwrap().success());
+    // battles 1 and 3 changed, battle 2 untouched: the failures used to be printed after the passes
+    for file in ["1/west/ticks.csv", "3/east/summary.md"] {
+        let mut b = std::fs::read(copy.join(file)).unwrap();
+        let i = b.len() / 2;
+        b[i] ^= 1;
+        std::fs::write(copy.join(file), b).unwrap();
+    }
+    let o = Command::new(env!("CARGO_BIN_EXE_battlebench")).arg("replay").arg(&copy).env("BB_QUIET", "1").output().unwrap();
+    assert!(!o.status.success());
+    let said = String::from_utf8_lossy(&o.stdout);
+    let pos: Vec<usize> = ["battle 1: different: west/ticks.csv", "battle 2: identical: 32 files", "battle 3: different: east/summary.md", "round: identical"]
+        .iter()
+        .map(|want| said.find(want).unwrap_or_else(|| panic!("no {want:?} in:\n{said}")))
+        .collect();
+    assert!(pos.windows(2).all(|w| w[0] < w[1]), "out of order: {pos:?}\n{said}");
+    // and the error line says which battles to look at
+    assert!(String::from_utf8_lossy(&o.stderr).contains("not identical: battle 1, battle 3"), "{}", String::from_utf8_lossy(&o.stderr));
+    let _ = std::fs::remove_dir_all(&copy);
+}
