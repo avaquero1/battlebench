@@ -117,7 +117,7 @@ fn the_hook_holds_the_start_and_pauses_and_resumes_a_metered_side() {
 
 #[test]
 fn a_cap_of_ours_holds_the_whole_match_until_the_hook_lets_it_go_on_and_cuts_no_side() {
-    // Design 5.6 (andre's rule 3): a plan's night window or nightly share is our limit, not the model's. Side A is
+    // The limits rule (design 5.6): a plan's night window or nightly share is our limit, not the model's. Side A is
     // metered, side B is not; both work in the build. The meter answers `hold` (the night is over): both turns stop,
     // both clocks stop. The hook says wait twice, then go: both resume together with the fixed message, finish their
     // work and end their turns. No side is cut or flagged with a limit; the result and both sides flag the hold. The

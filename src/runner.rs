@@ -1127,8 +1127,8 @@ impl Runner {
         Ok(())
     }
 
-    /// Holds the match: a cap of the host's fired (a plan's night window, its nightly share). Design 5.6 and andre's
-    /// rule 3: our limits are not the model's, so no side is cut. Every turn of the phase stops (a running one gets
+    /// Holds the match: a cap of the host's fired (a plan's night window, its nightly share). By the limits rule
+    /// (design 5.6), our limits are not the model's, so no side is cut. Every turn of the phase stops (a running one gets
     /// SIGINT, one not yet started waits), both clocks stop, and all go on together when the hold ends (`hold_check`).
     /// A hold is not a pause of the deal's `max_pauses`.
     fn hold(&mut self, turns: &mut [Turn], why: &str) {
