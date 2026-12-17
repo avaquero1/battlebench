@@ -145,7 +145,7 @@ fn a_claude_lanes_calls_become_its_story_with_times() {
     let b = &a[0];
     assert_eq!(
         b["story"],
-        "1 min 30 s: ran its own code once (1 file written), 20 practice battles, read files, edited tank.js once, 3 lines; thinking between calls 39 s"
+        "1 min 30 s: ran its own code once (sim.js), 20 practice battles, read files, edited tank.js once, 3 lines; thinking between calls 39 s"
     );
     assert_eq!(b["battles_from"], "arena log");
     assert_eq!(b["battles"], json!({"house": {"hunter": 10, "sniper": 10}, "ghost": {}, "files": {}, "total": 20}));
@@ -189,7 +189,7 @@ fn a_codex_lanes_plain_lines_are_sorted_without_times() {
     assert_eq!(p["times"], false);
     assert_eq!(p["thinking_s"], Value::Null);
     // no times: the kinds are ranked by calls, then by when they first came up
-    assert_eq!(p["story"], "9 s: 6 practice battles, edited tank.js once, 3 lines, ran its own code once, 1 test");
+    assert_eq!(p["story"], "9 s: 6 practice battles, edited tank.js once, 3 lines, ran its own code once (analyse.py), 1 test");
     // an older arena log: the battles come from the commands
     assert_eq!(p["battles_from"], "commands");
     assert_eq!(p["calls"], 3);
@@ -263,7 +263,44 @@ fn the_story_names_the_top_kinds_and_a_shared_calls_time_is_said_not_split() {
     assert_eq!(kinds.len(), 8);
     assert_eq!(
         story,
-        "1 min 30 s: 6 practice battles (50 s), 1 self-play battle, ran its own code once, 1 test, read files, 3 more kinds in What it did; thinking between calls 12 s"
+        "1 min 30 s: 6 practice battles (50 s), 1 self-play battle, ran its own code once (sim.js), 1 test, read files, 3 more kinds in What it did; thinking between calls 12 s"
     );
-    assert!(!story.contains("hunter") && !story.contains("v1.js") && !story.contains("sim.js"), "{story}");
+    // the file it ran is named, so a side's own simulator shows; the opponents and the other files are not
+    assert!(!story.contains("hunter") && !story.contains("v1.js"), "{story}");
+}
+
+#[test]
+fn the_story_names_the_file_of_its_own_code_that_it_ran_most() {
+    let d = repo().join("target/test-breaks/own-code");
+    let _ = std::fs::remove_dir_all(&d);
+    put(&d, "sides/A/phases/build/lane.log", "2026-12-17T10:00:00.000Z claude -p (box pid 1, build main)\n");
+    let mut calls = vec![
+        bash("w1", "cat > /tmp/harness.js <<'EOF'\nconst fs = require('fs');\nEOF"),
+        bash("w2", "cat > /tmp/other.js <<'EOF'\nconsole.log(1);\nEOF"),
+    ];
+    // harness.js five times, other.js twice (nothing in these calls is a battle)
+    for i in 0..5 {
+        calls.push(bash(&format!("h{i}"), "node /tmp/harness.js rounds/1"));
+    }
+    for i in 0..2 {
+        calls.push(bash(&format!("o{i}"), "node /tmp/other.js"));
+    }
+    let n = calls.len();
+    let stamps: Vec<String> = (0..=n).map(|i| format!("2026-12-17T10:00:{:02}.000Z", i * 2 + 1)).collect();
+    let stamp_refs: Vec<&str> = stamps.iter().map(String::as_str).collect();
+    put(&d, "sides/A/phases/build/ledger.jsonl", &ledger(&stamp_refs));
+    let mut out = vec![];
+    for (i, c) in calls.into_iter().enumerate() {
+        let id = c["id"].as_str().unwrap().to_string();
+        out.push(assistant(&format!("m{i}"), vec![c]));
+        out.push(result(&id, &format!("2026-12-17T10:00:{:02}.000Z", i * 2 + 2)));
+    }
+    put(&d, "sides/A/phases/build/lane.out", &lines(&out));
+    let res = json!({"sides": {"A": {"phases": [row("build", "A", 40.0, 0.5)]}}});
+    let b = &breaks::side(&d, "A", &res)[0];
+    let story = b["story"].as_str().unwrap();
+    assert!(story.contains("ran its own code 7 times (harness.js 5×)"), "{story}");
+    assert!(!story.contains("other.js") && !story.contains("/tmp"), "{story}");
+    // the table keeps every file with its runs
+    assert_eq!(b["own_code"]["ran"], json!([{"file": "/tmp/harness.js", "runs": 5}, {"file": "/tmp/other.js", "runs": 2}]));
 }

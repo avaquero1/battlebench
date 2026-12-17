@@ -939,10 +939,18 @@ pub fn phase(p: &PhaseIn) -> Value {
             "own_code" => {
                 let runs: u64 = ran.values().sum();
                 let files = plural(wrote.len() as u64, "file", "files");
-                let what = match (runs, wrote.len()) {
-                    (0, _) => format!("wrote {files} of its own code"),
-                    (r, 0) => format!("ran its own code {}", times_word(r)),
-                    (r, _) => format!("ran its own code {} ({files} written)", times_word(r)),
+                // the file it ran most (the first one it ran on a tie): a model's own simulator shows by its name
+                let top = ran_order.iter().fold(None::<(&String, u64)>, |best, n| match best {
+                    Some((_, c)) if c >= ran[n] => best,
+                    _ => Some((n, ran[n])),
+                });
+                let what = match (runs, top) {
+                    (0, _) | (_, None) => format!("wrote {files} of its own code"),
+                    (r, Some((file, c))) => {
+                        let name = file.rsplit('/').next().unwrap_or(file);
+                        let name = if c > 1 { format!("{name} {c}×") } else { name.to_string() };
+                        format!("ran its own code {} ({name})", times_word(r))
+                    }
                 };
                 format!("{what}{}", time_of(k))
             }
