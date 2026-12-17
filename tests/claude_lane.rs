@@ -5,7 +5,8 @@
 //! (whose build is cut at its time limit, so the lane's SIGINT to claude in the box runs too).
 //!
 //! Each asserts: every request reached the upstream with the test login (authOk) and the lane's own scheme, at the
-//! effort asked, with exactly the lane's tools; the ledger has one line per answered request; the transcript is in the
+//! effort asked, with exactly the lane's tools, and with no attribution reminder from the CLI (the side's settings turn
+//! it off, so every model gets the same prompt); the ledger has one line per answered request; the transcript is in the
 //! side's own CLAUDE_CONFIG_DIR, and the break resumed the build's session; the model's shell saw no host path; and the
 //! secret (or its base64) is in no file of the test folder (the match folder, its records and logs, the fake's log)
 //! and not in the runner's output.
@@ -246,6 +247,7 @@ fn common(r: &Run, secret: &str, scheme: &str, from: &str) {
     // the login: every request reached the fake with the test secret, in the lane's scheme
     let main: Vec<&Value> = r.fake_log.iter().filter(|x| x["main"] == true).collect();
     assert!(main.len() >= 4, "{:#?}", r.fake_log);
+    no_attribution(r);
     assert!(r.fake_log.iter().all(|x| x["authOk"] == true), "a request without the test login: {:#?}", r.fake_log);
     for x in &main {
         assert_eq!(x["answer"], 200);
@@ -321,6 +323,20 @@ fn common(r: &Run, secret: &str, scheme: &str, from: &str) {
     let ps = Command::new("ps").args(["-eo", "args"]).output().unwrap();
     let ps = String::from_utf8_lossy(&ps.stdout);
     assert!(!ps.lines().any(|l| l.contains(id) || l.contains(&r.dir.to_string_lossy().to_string())), "left running:\n{ps}");
+}
+
+/// The CLI's own reminders in the model's messages: there are some (the environment, the date), but none about
+/// attribution, which would name the model (the side's settings.json turns it off).
+fn no_attribution(r: &Run) {
+    let main: Vec<&Value> = r.fake_log.iter().filter(|x| x["main"] == true).collect();
+    let first: Vec<&str> = main[0]["reminders"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(first.iter().any(|x| x.starts_with("# Environment")), "the first request's reminders: {first:?}");
+    for x in &main {
+        let rs = x["reminders"].to_string();
+        assert!(!rs.contains("ttribution") && !rs.contains("Co-Authored"), "an attribution reminder: {rs}");
+    }
+    let settings: Value = serde_json::from_str(&std::fs::read_to_string(r.out.join("sides/A/home/.claude/settings.json")).unwrap()).unwrap();
+    assert_eq!(settings["attribution"], json!({"commit": "", "pr": ""}));
 }
 
 /// The build: copy the example, check it, ask the budget; then print the shell's environment and pid 1's command line.

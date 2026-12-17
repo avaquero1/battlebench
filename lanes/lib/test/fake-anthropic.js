@@ -10,6 +10,8 @@
 // where it stopped). Requests from the CLI that aren't the main loop (no tools: titles, quota checks) get a short text answer.
 // Every request is logged to the script's log (JSON lines) WITHOUT any header value: for the login it logs only
 // whether the bearer token's (or else the x-api-key's) sha256 equals the expected one (authOk), and the header names.
+// `reminders` lists the first line of what the CLI adds to the model's messages: each system-role message's text, and
+// each <system-reminder> inside a user message.
 //
 // Usage: node fake-anthropic.js SCRIPT.json SOCKET      (prints "ready" when it listens)
 const fs = require('fs');
@@ -76,12 +78,16 @@ const server = http.createServer((req, res) => {
         const tools = (j.tools || []).map((t) => t.type && t.type !== 'custom' ? `${t.type}:${t.name}` : t.name);
         const lastUser = [...(j.messages || [])].reverse().find((x) => x.role === 'user');
         const lastText = lastUser ? (typeof lastUser.content === 'string' ? lastUser.content : (lastUser.content || []).map((b) => b.text || (b.type === 'tool_result' ? '[tool_result]' : `[${b.type}]`)).join(' ')) : '';
+        const texts = (role) => (j.messages || []).filter((x) => x.role === role)
+            .flatMap((x) => (typeof x.content === 'string' ? [x.content] : (x.content || []).map((b) => (b.type === 'text' ? b.text : ''))));
+        const reminders = [...texts('system').map((t) => t.trim().split('\n')[0].slice(0, 100)),
+            ...texts('user').flatMap((t) => [...t.matchAll(/<system-reminder>\s*([^\n]*)/g)].map((r) => r[1].slice(0, 100)))];
         const entry = {
             method: req.method, path: req.url, model: j.model || null, stream: !!j.stream, messages: (j.messages || []).length, tools,
             effort: (j.output_config && j.output_config.effort) || null, thinking: (j.thinking && j.thinking.type) || null,
             authScheme: auth ? auth.split(' ')[0] : null, authOk: !!bearer && sha(bearer) === sc.tokenSha256,
             xApiKey: 'x-api-key' in req.headers, beta: (req.headers['anthropic-beta'] || '').split(',').map((s) => s.trim()).filter(Boolean),
-            headerNames: Object.keys(req.headers).sort(), lastUser: lastText.slice(0, 300),
+            headerNames: Object.keys(req.headers).sort(), lastUser: lastText.slice(0, 300), reminders,
         };
         if (!/^\/v1\/messages(\?|$)/.test(req.url)) {
             log(Object.assign(entry, { answer: 'count_tokens or other' }));

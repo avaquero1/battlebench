@@ -6,8 +6,9 @@
 //   1. checks the pinned CLI (lane.json cli: version and sha256) and writes lane-info.json in the lane's state folder;
 //   2. starts the proxy (proxy.js) for this turn: a unix socket in BB_STATE/sock/, the lane's auth module and secret,
 //      the phase's ledger and money limit;
-//   3. starts `claude -p` in the model's box: its own CLAUDE_CONFIG_DIR in the side's home (/home/model/.claude), the
-//      lane's placeholder login (the real one never enters the box), ANTHROPIC_BASE_URL = the bridge to the proxy's
+//   3. starts `claude -p` in the model's box: its own CLAUDE_CONFIG_DIR in the side's home (/home/model/.claude), with
+//      SETTINGS in it (attribution off: otherwise the CLI adds a reminder naming the model to the first message, and
+//      models would not all get the same prompt), the lane's placeholder login (the real one never enters the box), ANTHROPIC_BASE_URL = the bridge to the proxy's
 //      socket, design 4.2's flags; `--resume <session id>` when the runner says BB_RESUME=1. The prompt goes on
 //      stdin; the stream-json output to stdout (the runner's activity);
 //   4. on SIGINT (the runner's cut) sends SIGINT to the claude process inside the box, which ends the turn;
@@ -70,6 +71,10 @@ function cliCheck() {
     return { bin, dir: path.dirname(bin), sha };
 }
 
+// The CLI's settings in the side's CLAUDE_CONFIG_DIR, written before every turn. Empty attribution lines: Claude Code
+// then adds no attribution reminder (which names the model) to the first user message.
+const SETTINGS = { attribution: { commit: '', pr: '' }, includeCoAuthoredBy: false };
+
 const BOX_ENV = (librt, loginEnv) => [
     'CLAUDE_CONFIG_DIR=/home/model/.claude', `ANTHROPIC_BASE_URL=http://127.0.0.1:${lane.bridgePort}`, ...loginEnv,
     'CLAUDE_CODE_DISABLE_AUTO_MEMORY=1', 'CLAUDE_CODE_DISABLE_CLAUDE_MDS=1', 'DISABLE_AUTOUPDATER=1', 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1',
@@ -126,6 +131,10 @@ async function turn(login) {
     const ver = cp.spawnSync(E.BB_BOX_EXE, ['box', E.BB_SIDE, ...roCli, ...(librt ? ['--env', 'LD_LIBRARY_PATH=/opt/claude-lib'] : []), '--', '/opt/claude/claude', '--version'], { encoding: 'utf8' });
     const version = (ver.stdout || '').trim().split(' ')[0] || null;
     if (lane.cli.version && version !== lane.cli.version) return fail(`the CLI says ${version}, the lane pins ${lane.cli.version}`);
+
+    const configDir = path.join(E.BB_SIDE, 'home', '.claude');
+    fs.mkdirSync(configDir, { recursive: true });
+    fs.writeFileSync(path.join(configDir, 'settings.json'), JSON.stringify(SETTINGS, null, 1) + '\n');
 
     const sessionFile = path.join(STATE, 'session.json');
     let resumeId = null;
