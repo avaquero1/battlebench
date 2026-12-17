@@ -76,6 +76,6 @@ with it, every record's `summary.json` (and so `replay.json`) has it as `"canary
 | `bb1-env-*/SHA256SUMS` | Every file of that part |
 | `SHA256SUMS` | Both archives. Its SHA-256 is the environment id |
 
-The bytes repeat: names sorted, owner 0, every mtime the commit's time, `zstd -19` on one thread. The public part must
+The bytes repeat and depend only on the files: names sorted, owner 0, every mtime 0, `zstd -19` on one thread. The public part must
 pass the scan, and no file may be in both parts. `tests/archive.rs` builds it twice from the private sets and
 compares (it is skipped in a copy without them).

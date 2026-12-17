@@ -5,7 +5,7 @@
 #   bb1-env-private.tar.zst  the seed secret, the match sets and the gauntlet maps (from SETS), the house bots
 #                            release/public.txt leaves out
 # Each part holds its own SHA256SUMS; OUT/SHA256SUMS lists both archives, and its SHA-256 is the environment id.
-# The archives are byte-for-byte repeatable: sorted names, owner 0, every mtime the commit's time, zstd -19 on one
+# The archives are byte-for-byte repeatable: sorted names, owner 0, every mtime 0, zstd -19 on one
 # thread. The public part must pass the export scan, and no file may be in both parts.
 # Usage: release/archive.sh OUT [--sets DIR] [--rev REV]      (SETS default: private/, as `battlebench mapset` wrote it)
 set -euo pipefail
@@ -26,7 +26,6 @@ case "$out/" in
 esac
 [ -z "$(ls -A "$out")" ] || { echo "archive.sh: $out is not empty" >&2; exit 2; }
 [ -f "$sets/seed" ] && [ -d "$sets/maps" ] || { echo "archive.sh: $sets has no seed and maps/ (battlebench mapset)" >&2; exit 2; }
-when="$(git -C "$root" log -1 --format=%ct "$rev")"
 pub="$out/bb1-env-public"; priv="$out/bb1-env-private"
 mkdir -p "$pub" "$priv"
 
@@ -38,7 +37,7 @@ tail -n 1 "$out/scan.txt"
 mkdir -p "$priv/private" "$priv/js/house"
 cp "$sets/seed" "$priv/private/seed"
 (cd "$sets" && find maps -type f -name '*.json' -print0 | sort -z | xargs -0 cp --parents -t "$priv/private")
-python3 -I - "$root" "$rev" "$priv" <<'PY'
+python3 -I -B - "$root" "$rev" "$priv" <<'PY'
 import os, subprocess, sys
 root, rev, priv = sys.argv[1:]
 sys.path.insert(0, os.path.join(root, "release"))
@@ -59,7 +58,7 @@ both="$(comm -12 <(cd "$pub" && find . -type f | sort) <(cd "$priv" && find . -t
 for part in "$pub" "$priv"; do
   (cd "$part" && find . -type f ! -name SHA256SUMS -printf '%P\0' | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS)
   name="$(basename "$part")"
-  (cd "$out" && LC_ALL=C tar --sort=name --format=gnu --owner=0 --group=0 --numeric-owner --mtime="@$when" \
+  (cd "$out" && LC_ALL=C tar --sort=name --format=gnu --owner=0 --group=0 --numeric-owner --mtime=@0 \
      --mode='u+rwX,go+rX,go-w' -cf - "$name" | zstd -q -19 -T1 -o "$name.tar.zst")
   echo "$name: $(wc -l < "$part/SHA256SUMS") files, $(du -sh "$out/$name.tar.zst" | cut -f1)"
 done
