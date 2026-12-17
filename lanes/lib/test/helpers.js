@@ -47,13 +47,13 @@ function sockPath(dir, name) {
     return path.join(d, name);
 }
 
-function startFake(name, script) {
+function startFake(name, script, fakeFile = 'fake-anthropic.js') {
     const dir = path.join(TMP, name);
     fs.mkdirSync(dir, { recursive: true });
     const sc = Object.assign({ log: path.join(dir, 'fake.log'), tokenSha256: TOKEN_SHA, model: 'claude-haiku-5-5', meterFile: path.join(dir, 'meter.json') }, script);
     fs.writeFileSync(path.join(dir, 'script.json'), JSON.stringify(sc));
     const sock = sockPath(dir, 'fake.sock');
-    const child = cp.spawn(NODE, [path.join(__dirname, 'fake-anthropic.js'), path.join(dir, 'script.json'), sock], { stdio: ['ignore', 'pipe', 'inherit'] });
+    const child = cp.spawn(NODE, [path.join(__dirname, fakeFile), path.join(dir, 'script.json'), sock], { stdio: ['ignore', 'pipe', 'inherit'] });
     CHILDREN.push(child);
     return new Promise((resolve, reject) => {
         child.on('exit', (code) => reject(new Error(`the fake upstream exited (${code}) before it was ready`)));
@@ -73,7 +73,7 @@ function startProxy(name, fake, extra = {}) {
     const auth = extra.auth || path.join(ROOT, 'lanes', 'api-key', 'claude', 'auth.js');
     const child = cp.spawn(NODE, [path.join(__dirname, '..', 'proxy.js'), '--listen', sock, '--upstream', `unix:${fake.sock}`, '--auth', auth, ...login,
         '--ledger', ledger, '--limit-usd', String(extra.usd || 1), '--prices', path.join(ROOT, 'prices', extra.prices || '2026-12-13.json'), '--control', path.join(dir, 'control'),
-        '--log', path.join(dir, 'proxy.log'), '--tools', 'Bash,Read,Write,Edit,Glob,Grep', ...(extra.model ? ['--model', extra.model] : [])], { stdio: ['ignore', 'pipe', 'pipe'], env });
+        '--log', path.join(dir, 'proxy.log'), '--tools', extra.tools || 'Bash,Read,Write,Edit,Glob,Grep', ...(extra.model ? ['--model', extra.model] : []), ...(extra.protocol ? ['--protocol', extra.protocol] : [])], { stdio: ['ignore', 'pipe', 'pipe'], env });
     CHILDREN.push(child);
     let err = '';
     child.stderr.on('data', (d) => { err += d; });
