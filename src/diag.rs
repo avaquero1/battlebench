@@ -279,16 +279,16 @@ pub fn ground(phase: &str, round: Option<u32>, steps: &[Step]) -> PhaseGround {
     }
 }
 
-/// Lines added plus lines removed between two texts (a longest common subsequence of lines after the common start and
+/// Lines added and lines removed from `a` to `b` (a longest common subsequence of lines after the common start and
 /// end; past 25 M cells, the multiset difference, which can only count fewer).
-pub fn lines_changed(a: &str, b: &str) -> u32 {
+pub fn lines_diff(a: &str, b: &str) -> (usize, usize) {
     let a: Vec<&str> = a.lines().collect();
     let b: Vec<&str> = b.lines().collect();
     let pre = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
     let suf = a[pre..].iter().rev().zip(b[pre..].iter().rev()).take_while(|(x, y)| x == y).count();
     let (a, b) = (&a[pre..a.len() - suf], &b[pre..b.len() - suf]);
     if a.is_empty() || b.is_empty() {
-        return (a.len() + b.len()) as u32;
+        return (b.len(), a.len());
     }
     if a.len() * b.len() > 25_000_000 {
         let mut m: std::collections::HashMap<&str, i64> = std::collections::HashMap::new();
@@ -298,7 +298,9 @@ pub fn lines_changed(a: &str, b: &str) -> u32 {
         for y in b {
             *m.entry(y).or_default() -= 1;
         }
-        return m.values().map(|v| v.unsigned_abs()).sum::<u64>() as u32;
+        let removed: i64 = m.values().filter(|v| **v > 0).sum();
+        let added: i64 = -m.values().filter(|v| **v < 0).sum::<i64>();
+        return (added as usize, removed as usize);
     }
     let mut prev = vec![0u32; b.len() + 1];
     let mut cur = vec![0u32; b.len() + 1];
@@ -308,7 +310,14 @@ pub fn lines_changed(a: &str, b: &str) -> u32 {
         }
         std::mem::swap(&mut prev, &mut cur);
     }
-    (a.len() + b.len()) as u32 - 2 * prev[b.len()]
+    let common = prev[b.len()] as usize;
+    (b.len() - common, a.len() - common)
+}
+
+/// Lines added plus lines removed between two texts.
+pub fn lines_changed(a: &str, b: &str) -> u32 {
+    let (added, removed) = lines_diff(a, b);
+    (added + removed) as u32
 }
 
 /// One side's Running: from each round's orders.csv, its tank's rows.
@@ -592,6 +601,19 @@ mod tests {
         assert_eq!(lines_changed("a\nb\nc\n", "a\nx\nc\n"), 2);
         assert_eq!(lines_changed("", "a\nb\n"), 2);
         assert_eq!(lines_changed("a\nb\nc\nd\n", "b\nc\nd\na\n"), 2);
+    }
+
+    /// One diff serves the replay page and the report: added and removed are told apart, and two long texts that share
+    /// nothing are counted at once (the viewer used to run the full square on them).
+    #[test]
+    fn the_line_diff_tells_added_from_removed_and_has_a_size_guard() {
+        assert_eq!(lines_diff("a\nb\nc\nd\n", "a\nc\nd\ne\nf\n"), (2, 1));
+        assert_eq!(lines_diff("", "a\nb"), (2, 0));
+        assert_eq!(lines_diff("a\n", "a\n"), (0, 0));
+        let old: String = (0..5001).map(|i| format!("old {i}\n")).collect();
+        let new: String = (0..5002).map(|i| format!("new {i}\n")).collect();
+        assert_eq!(lines_diff(&old, &new), (5002, 5001));
+        assert_eq!(crate::viewer::lines_changed(&old, &new), (5002, 5001));
     }
 
     #[test]
