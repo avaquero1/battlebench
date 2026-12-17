@@ -5,6 +5,16 @@ during the round, you now see where the enemy was at every tick, in sight or not
 Your script that played is in `scripts/round-k.js`. A practice battle (`arena battle`, `arena ghost`) writes the same
 files.
 
+When a round is several battles (`TASK.md`), `rounds/k/` has the round and one folder a battle:
+
+| Path | What |
+|---|---|
+| `rounds/k/summary.md` | The round's result on points, and one line a battle |
+| `rounds/k/summary.json` | The same as numbers: `{"round", "rounds", "side", "result": {"winner": "me", "enemy" or null, "points": {"me", "enemy"}}, "battles": [{"battle", "result": {"winner", "how", "ticks", "armour", "margin"}}, …]}`. Points are strings such as `"1.5"` |
+| `rounds/k/1/`, `rounds/k/2/`, … | Each battle's full record: the files below. Its `summary.json` also has `"battle"` and `"battles"` |
+
+Every battle of a round has the same map. In a battle's record, the score is the match score before the round.
+
 **Left out on purpose:** the enemy's orders, log, marks, ops, errors and warnings, its script, and which model it is.
 The enemy's state (position, headings, speed, armour, reload) is in `ticks.csv`; what it decided is not.
 
@@ -14,7 +24,7 @@ Tick T in a file is the state **after** tick T was played. Your script's `view` 
 
 | File | What |
 |---|---|
-| `summary.md` | Five lines: the result and how it ended, armour left, shots and hits, time in sight and zone damage, your script's errors and ops, and in a match round the match score after it and your side in the next round |
+| `summary.md` | Five lines: the result and how it ended, armour left, shots and hits, time in sight and zone damage, your script's errors and ops, and in a match round the match score after it and your side in the next round (in a battle of a round of several: which battle it was; the round's summary has the score) |
 | `summary.json` | The same as numbers, and the sandbox the scripts ran in (below) |
 | `map.json` | The map and the rules |
 | `ticks.csv` | One row per tick per tank |

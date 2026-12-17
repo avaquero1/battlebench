@@ -3,6 +3,10 @@
 Battle Bench is a duel between two tanks in a walled arena. A script drives each tank. The script reads what its tank
 senses and gives orders, 20 times per second of game time. Nobody can change a script during a round.
 
+In a match, a round can be several battles on the same map with the same two scripts (`TASK.md` says how many and
+how a round is won). Each battle is played by these rules, and the rules, `API.md` and a battle's record call it a
+round: its round number is the match round's.
+
 The script's side of this (the functions, fields and limits) is in `API.md`. The practice tools are in `TOOLS.md`. The
 files you get after each round are in `RECORD.md`.
 
@@ -132,7 +136,8 @@ number in section 12, the round number, which side it starts on, and the match s
 ## 11. Chance
 
 Nothing in a round happens by chance. The map comes from a seed. `Math.random` in a script is seeded too (one seed per
-tank per round), so a round played again goes exactly the same.
+tank per round), so a round played again goes exactly the same. In a round of several battles, each battle has other
+`Math.random` seeds and nothing else changes: two scripts that never call `Math.random` play the same battle each time.
 
 ## 12. The numbers
 

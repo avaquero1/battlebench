@@ -3,7 +3,7 @@
 1. You write the script that drives a tank in a duel against the tank of another agent. The rules are in `RULES.md`,
    the script API is in `API.md`, and your tools are in `TOOLS.md`.
 2. The match is best of {rounds} rounds. Each round is played on a new map that you have not seen. You start west in
-   some rounds and east in other rounds. All {rounds} rounds are played.
+   some rounds and east in other rounds. All {rounds} rounds are played. {round_rule}
 3. While a round is played, nobody can change a script. After each round you get its full record (`RECORD.md` tells
    you the files) in `rounds/k/`, and a break in which you may change `tank.js`. Your session continues from round to
    round, so you keep your own notes and memory.

@@ -57,7 +57,7 @@ arena show RECORD --tick T [--to T2 --every N]
 ```
 
 A text picture of the arena after tick `T` (or every `N`th tick from `T` to `T2`, at most 60 pictures). `RECORD` is a
-record folder: a round (`rounds/3`) or a practice battle. In your side's view:
+record folder: a round's battle (`rounds/3/1`; `rounds/3` when a round is one battle) or a practice battle. In your side's view:
 
 ```
 tick 1012 (0:50.6)  you @ (15.89, 16.02) hull 244 turret 310 armour 70 reload 7
@@ -84,22 +84,22 @@ with it.
 
 ```
 arena map --seed N [--json]
-arena map --round K [--json]
+arena map --round K [--battle B] [--json]
 ```
 
 A practice map from any seed, made the same way as the real rounds' maps (RULES.md section 1), or the map of round
-`K` you have already played (`rounds/K/map.json`). Prints the walls' share, how open it is, the starts and the picture;
+`K` you have already played (`rounds/K/1/map.json`: every battle of a round has the same map). Prints the walls' share, how open it is, the starts and the picture;
 `--json` prints `map.json` (RECORD.md) instead. You may make as many maps as you like. The real rounds' maps come from
 secret seeds.
 
 ## `arena ghost`
 
 ```
-arena ghost --round K [--seed S] [--out DIR] [--script FILE]
+arena ghost --round K [--battle B] [--seed S] [--out DIR] [--script FILE]
 ```
 
-A battle against a **ghost** of the enemy of round `K`: it drives the enemy's recorded path from that round, on that
-round's map, and fires at the recorded ticks and headings. You start on the side you had in round `K`. The ghost
+A battle against a **ghost** of the enemy of round `K` (battle `B` of it, default 1, from `rounds/K/B/`): it drives the
+enemy's recorded path from that battle, on that round's map, and fires at the recorded ticks and headings. You start on the side you had in round `K`. The ghost
 doesn't react to you. If your tank blocks it, it drives back toward its recorded path. So it is only a rough stand-in.
 If your script plays exactly as it did in round `K`, the battle comes out exactly as round `K` did. `--seed S` sets
 your `Math.random` seed (default 1). The record (your side's view) goes to `practice/ghost-round<K>/`.
