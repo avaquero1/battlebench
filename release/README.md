@@ -60,9 +60,10 @@ with it, every record's `summary.json` (and so `replay.json`) has it as `"canary
   - a match folder whose `match.json` names a lane other than a test lane;
   - in any file's text, binaries included: e-mail addresses (not `@bench.invalid` or `example.com`), IP addresses
     (not `127.0.0.1` or `0.0.0.0`), home folders (not the box's `/home/model`), task ids, paths into the private
-    workspace, names of private files, and the private words (people's names, host names).
+    workspace, names of private files, "Step N" wording (code and docs say what the code does, not which build step
+    made it), and the private words (people's names, host names).
 
-  It lists lines that mention a build step as notes. The private list, the private words and the allowed
+  The private list, the private words and the allowed
   exceptions are kept out of the public tree; without them the scan still runs every other check, and says so.
 
 ## The v1 environment archive

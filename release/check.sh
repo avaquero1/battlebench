@@ -19,7 +19,7 @@ nice -n 19 sandbox/build.sh --check || fails+=("guest rebuild")
 step "public export of HEAD and its scan"
 [ -z "$(git status --porcelain --untracked-files=no)" ] || echo "note: the working tree has changes; the export is of HEAD"
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/bb-export.XXXXXX")"
-release/export.sh "$tmp/tree" HEAD | grep -v "^note (step N)" || fails+=("export scan")
+release/export.sh "$tmp/tree" HEAD || fails+=("export scan")
 rm -rf "${tmp:?}"
 step "cargo test"
 nice -n 19 cargo test -j 2 --release 2>&1 | grep -E "^test result|FAILED|panicked|^error" || true

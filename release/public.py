@@ -6,9 +6,10 @@
 
 The scan fails on: a file release/public.txt doesn't list; a file release/private.txt names, or a house bot
 public.txt leaves out; a match folder from a model's lane; and, in any file's text, e-mail addresses, IP addresses,
-home folders, task ids, private paths of this repository, and the words of release/private-terms.txt (names, host
-names). release/private.txt, private-terms.txt and scan-allow.txt stay in the private repository: without them the
-scan still runs every other check, and says so. "Step N" lines are listed as notes, not failures.
+home folders, task ids, private paths of this repository, "Step N" wording (a comment or doc should say what the code
+does, not which build step made it), and the words of release/private-terms.txt (names, host names).
+release/private.txt, private-terms.txt and scan-allow.txt stay in the private repository: without them the scan still
+runs every other check, and says so.
 """
 import fnmatch
 import json
@@ -28,8 +29,8 @@ CONTENT = [
     ("private workspace path", re.compile(r"~/sire[n]\b|\bsire[n]/(?:bench|apps|tasks|domains|memory|agents|reports)\b")),
     ("task id", re.compile(r"\b20\d\d-[01]\d-[0-3]\d-(?:[a-z0-9]+-){2,}[0-9a-f]{4}\b|\bas[k]-20\d{6}-\d{6}-[0-9a-f]{6}\b")),
     ("private file named", re.compile(r"HANDOF[F]-|\bevidenc[e]/")),
+    ("build step", re.compile(r"\b[Ss]te[p] \d+[a-z]?\b")),
 ]
-NOTE = ("step N", re.compile(r"\b[Ss]te[p] \d+[a-z]?\b"))
 
 
 def patterns(name):
@@ -94,7 +95,7 @@ def scan(tree):
         allow.append((f, re.compile(rx)))
     words = [re.compile(rf"(?<![A-Za-z0-9]){t}(?![A-Za-z0-9])", re.I) for t in terms or []]
     bots = private_bots(public)
-    fails, notes, files = [], [], []
+    fails, files = [], []
     for dp, dns, fns in os.walk(tree):
         dns.sort()
         if ".git" in dns:
@@ -135,15 +136,10 @@ def scan(tree):
                 m = rx.search(line)
                 if m:
                     fails.append(f"{f}:{n}: private word {m.group(0)!r}: {show}")
-            m = NOTE[1].search(line)
-            if m:
-                notes.append(f"{f}:{n}: {show}")
-    for n in notes:
-        print(f"note (step N): {n}")
     for x in fails:
         print(f"FAIL {x}")
     lists = "with the private lists" if terms is not None and private is not None else "WITHOUT the private lists (release/private.txt, private-terms.txt): generic checks only"
-    print(f"scan: {len(files)} files, {len(fails)} findings, {len(notes)} step notes ({lists})")
+    print(f"scan: {len(files)} files, {len(fails)} findings ({lists})")
     return not fails
 
 

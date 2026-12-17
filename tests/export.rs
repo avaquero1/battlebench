@@ -26,7 +26,7 @@ fn export(name: &str) -> PathBuf {
     let tree = tmp(name);
     let (ok, out) = run(Command::new(repo().join("release/export.sh")).arg(&tree));
     assert!(ok, "the export of HEAD fails its scan:\n{out}");
-    assert!(out.contains(", 0 findings,"), "{out}");
+    assert!(out.contains(", 0 findings ("), "{out}");
     tree
 }
 
@@ -56,6 +56,7 @@ fn an_export_of_head_passes_and_a_planted_private_file_fails() {
         ("tests/planted.rs".into(), format!("// {task}\n"), "task id"),
         ("tools/planted.sh".into(), format!("ssh {ip}\n"), "IP address"),
         ("prompts/planted.txt".into(), format!("see {}/x\n", "~/s".to_string() + "iren"), "private workspace path"),
+        ("src/planted_step.rs".into(), format!("// {} 3: was 100\n", "step"), "build step"),
     ];
     if let Some(b) = private_bot {
         plants.push((format!("js/house/{b}.js"), "function tick() { return {}; }\n".into(), "a private house bot"));
