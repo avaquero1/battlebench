@@ -1,7 +1,8 @@
-# The script sandbox (step 2): versions, budgets, speed
+# The script sandbox: versions, budgets, speed
 
-Step 2 of the build (design 8.1), 2026-12-16. Design sections 2.3–2.6 and Appendix B. The code is `src/sandbox.rs`
-(host), `sandbox/guest.c` (the C side inside the VM) and `sandbox/build.sh`. The tests are `tests/sandbox.rs`.
+How each tank's JS script runs: QuickJS-ng compiled to WebAssembly, inside Wasmtime, with its CPU counted in fuel.
+Built and measured in December 2026. The code is `src/sandbox.rs` (host), `sandbox/guest.c` (the C side inside the VM)
+and `sandbox/build.sh`. The tests are `tests/sandbox.rs`.
 
 ## Pinned versions and where they came from
 
@@ -15,11 +16,11 @@ Step 2 of the build (design 8.1), 2026-12-16. Design sections 2.3–2.6 and Appe
 | Rust | rustc 1.99.0 (the machine's toolchain) | rustup, already installed | `rust-version = "1.98"` in Cargo.toml (wasmtime 51 needs it) |
 | The guest | `sandbox/quickjs.wasm`, 1.1 MB | built by `sandbox/build.sh`, committed, embedded with `include_bytes!` | SHA-256 below; `sandbox/build.sh --check` rebuilds and compares byte for byte |
 
-`sandbox/quickjs.wasm` SHA-256: `f5bd801731e45909dec9d9678861503dc6032584f2138612a40eda42794f8ecd`. Since step 4 every
+`sandbox/quickjs.wasm` SHA-256: `f5bd801731e45909dec9d9678861503dc6032584f2138612a40eda42794f8ecd`. Every
 record's `summary.json` carries it (`sandbox.guest_sha256`) with the limits below (`sandbox.tick_ops`, …). The build is
 reproducible: `sandbox/build.sh --check` gave the same bytes (local paths are mapped out with `-ffile-prefix-map`).
 
-I picked wasi-sdk 34 over 35 (released 5 days ago) and wasmtime 51.0.1 over 52.0.0-rc.1 to stay on settled releases.
+wasi-sdk 34 was picked over 35 (then five days old) and wasmtime 51.0.1 over 52.0.0-rc.1, to stay on settled releases.
 Nothing is installed system-wide; downloads and the rebuilt libc live in `.toolchain/` (git-ignored, about 0.9 GB).
 Only `sandbox/build.sh` needs them; `cargo build` needs nothing but crates.io.
 
@@ -63,15 +64,15 @@ op (for example `bigTypedArray.copyWithin` in a loop) and run for minutes inside
   `Date.now()`, `new Date()` and `performance.now()` all agree; `setup` sees 0); `random_get` gives zeros; file calls
   fail; `proc_exit` breaks the VM. QuickJS seeds its own hash tables from the clock at start-up, which is now always 0,
   so hash order and the ops count are the same every run.
-- **`Math.random`**: QuickJS-ng has no host-supplied random seed (the design's guess `JS_NewRuntime3` doesn't exist;
-  it seeds from the time of day). So `Math.random` is replaced at start-up by a C function: xoshiro256** seeded by
+- **`Math.random`**: QuickJS-ng has no host-supplied random seed (there is no `JS_NewRuntime3` or the like; it
+  seeds from the time of day). So `Math.random` is replaced at start-up by a C function: xoshiro256** seeded by
   splitmix64 from `game.seed`, 53 random bits in [0, 1). `game.seed` is the tank's 64-bit seed (`derive(round seed,
   side)`) shifted right by 11, so a JS number holds it exactly and a script can rebuild the stream. A restarted VM
   starts the stream again from the same seed.
 - **`console.log`** (also `info`, `warn`, `error`): strings as they are, objects as JSON, the rest with `String()`;
   one line at most 4 KiB; 64 KiB a round, later lines counted in `log_dropped`.
 
-## The API as built (for step 4's API.md)
+## The API as built (`pack/API.md` is the scripts' own copy)
 
 `setup(game)` is optional; `tick(view)` is called every tick and returns the orders. All numbers are in tiles, tiles
 per tick and degrees, as decimals made from the engine's integers.
@@ -107,33 +108,30 @@ errors with their stacks; later errors keep their first line.
 
 ## The ops budgets: calibrated
 
-`battlebench calibrate` measures it (`evidence/step2/calibrate-100M.txt`). This PC: AMD Ryzen 7 PRO 5750GE, one core
-per battle.
+`battlebench calibrate` measures it. The machine: AMD Ryzen 7 PRO 5750GE, one core per battle.
 
 | Measure | Result |
 |---|---|
 | One full-arena path search (`js/pathfinder.js`: BFS from the goal to every open tile, 8 neighbours, no corner cutting, typed arrays) | **47.9 M ops** (47.4–48.2 M over 5 maps) |
-| Time per op on this PC | 0.088 ns: 1 M ops ≈ 0.09 ms; 100 M ops ≈ 8.8 ms |
+| Time per op on this machine | 0.088 ns: 1 M ops ≈ 0.09 ms; 100 M ops ≈ 8.8 ms |
 | A plain loop step (`s += i`, global `s`) | about 860 ops; an empty `tick` about 9,000 ops |
-| The design's example script | 15–30 thousand ops a tick |
+| The example script (`js/example.js`) | 15–30 thousand ops a tick |
 | A new VM (instantiate, top level, `setup` of the example) | about 1 ms |
 | Compiling the guest | 1.2 s, once per process |
 
 Ops are cheap in time (Wasmtime counts `local.get`, constants and the like, which cost nothing once compiled), so the
-design's draft budget of 10 M ops is only about 0.9 ms and **does not buy one path search**. The design's two intents
-(about 5 ms, and a whole-arena path search every tick) both point to about 50 M. **Set in `Limits::BB1`:**
+first draft's budget of 10 M ops (written down before any measurement) is only about 0.9 ms and **does not buy one
+path search**. The draft's two aims (about 5 ms, and a whole-arena path search every tick) both point to about 50 M. **Set in `Limits::BB1`:**
 
-| Limit | Design draft | Calibrated (step 2) | Why |
+| Limit | First draft | Calibrated | Why |
 |---|---|---|---|
 | Ops per tick | 10 M | **100 M** (hard stop 150 M) | two full path searches with room for the rest of a tick; about 9 ms here |
 | Ops for the top level + `setup` | 500 M | **2,000 M** (hard stop 3,000 M) | about 40 path searches (precomputing tables); about 0.18 s; keeps a restart storm bounded |
 | Memory, stack, log, marks, restarts, file size | 64 MiB, 1 MiB, 64 KiB, 4, 100, 256 KiB | unchanged | |
 
-Design 1.12's "Script limits" row should say 100 M and 2,000 M when step 3/10 freezes the numbers.
-
 ## Battle speed (measured)
 
-One core, tick budget 100 M (`evidence/step2/calibrate-100M.txt`):
+One core, tick budget 100 M (`battlebench calibrate`):
 
 | Battle | Ticks | Time | Per tick |
 |---|---|---|---|
@@ -145,10 +143,10 @@ One core, tick budget 100 M (`evidence/step2/calibrate-100M.txt`):
 | `crash.js` vs `crash.js` (hard stop every tick, dead after 100) | 1,124 | 2.9 s | 2.6 ms |
 
 So a full 1,800-tick round costs about 0.05 s for light scripts, about 16 s when both search the whole arena every
-tick, and at most about 23 s when both use their whole budget every tick (the design guessed 0.5–3 s typical and
+tick, and at most about 23 s when both use their whole budget every tick (the first draft guessed 0.5–3 s typical and
 30–60 s worst). The worst case of all is a script whose `setup` uses its 2,000 M ops and whose `tick` hard-stops: 100
 restarts × (3,000 M + 150 M) ≈ 28 s per side, once. The 240-battle gauntlet on 16 threads: a few minutes with typical
-scripts. (With the draft 10 M budget the worst case was 1.5 ms a tick: `evidence/step2/calibrate-10M-design-draft.txt`.)
+scripts. (With the draft 10 M budget the worst case was 1.5 ms a tick.)
 
 ## Determinism
 
@@ -157,6 +155,6 @@ scripts. (With the draft 10 M budget the worst case was 1.5 ms a tick: `evidence
 - Tests: a battle with a JS side replays byte-identical (both sides, two seeds), and runs twice in one process with
   the same files for every point of view. `battlebench replay` refuses a record whose `scripts/<side>.js` doesn't
   match the hash in the bot's name.
-- Not yet tested: the same record on a second machine (step 10's archive check). The one machine-dependent thing
+- Not yet tested: the same record on a second machine. The one machine-dependent thing
   left is the native stack depth, which only matters if the 8 MiB native stack is reached before QuickJS's 1 MiB
   limit; measured margin is about 4×.

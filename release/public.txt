@@ -38,6 +38,10 @@ lanes/api-key/
 lanes/lib/
 lanes/test/
 
+# How the sandbox's budgets and the game's numbers were measured
+sandbox.md
+tuning.md
+
 # The viewer, the tests, the tools, the model's system image recipe
 viewer/
 tests/
