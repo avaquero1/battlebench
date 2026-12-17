@@ -15,7 +15,13 @@
 //!
 //! The kinds are counted per part of a shell command (split at `;`, `&&`, `||`, `|` and new lines, outside quotes).
 //! A part after `|` only filters the output before it and is not counted, unless it runs code (python, node). A call's
-//! time goes to its first kind in the order of `KINDS`.
+//! time goes to its first kind in the order of `KINDS`; it is never split. Each other kind of that call records that
+//! its time is counted there (`timed_under`), and the sheet says so on its row.
+//!
+//! **The story** is one short line: the top `STORY_KINDS` kinds, ranked by the time of the calls they are part of (a
+//! call of several kinds counts for each; with no times, by calls), with their counts. Bookkeeping (saving copies,
+//! notes, budget checks) is left out of the line. Lists of files and opponents are
+//! in the JSON and the sheet's folded table, not in the line.
 
 use serde_json::{json, Map as JMap, Value};
 use std::collections::BTreeMap;
@@ -35,6 +41,8 @@ const READ_MAX: u64 = 256 << 20;
 /// tells the sheet that there were none).
 pub const LOG_SAYS_KIND: &str = "counts practice battles, with their time and kind";
 const OTHER_MAX: usize = 30;
+/// How many kinds the story line names.
+pub const STORY_KINDS: usize = 5;
 const CMD_SHOWN: usize = 160;
 
 /// The kinds of activity, in the order a call's time is given to them: (key, what the sheet calls it).
@@ -681,7 +689,12 @@ pub fn sort_call(c: &Call) -> Vec<Act> {
 struct KindSum {
     calls: u64,
     parts: u64,
+    /// the time of the calls whose time this kind got
     secs: f64,
+    /// the time of every call this kind is part of (a call of several kinds counts for each)
+    in_calls: f64,
+    /// calls of this kind whose time went to another kind, by that kind
+    under: BTreeMap<usize, u64>,
     first: usize,
 }
 
@@ -749,15 +762,6 @@ fn dur(s: f64) -> String {
     }
 }
 
-/// A list for the story: the first four, then how many more (the JSON keeps them all).
-fn few(v: &[String]) -> String {
-    if v.len() <= 4 {
-        v.join(", ")
-    } else {
-        format!("{} and {} more", v[..4].join(", "), v.len() - 4)
-    }
-}
-
 fn times_word(n: u64) -> String {
     if n == 1 {
         "once".into()
@@ -808,6 +812,12 @@ pub fn phase(p: &PhaseIn) -> Value {
             if !seen_kinds.contains(&k) {
                 seen_kinds.push(k);
                 sums[k].calls += 1;
+                if let Some(t) = tm[ci].1 {
+                    sums[k].in_calls += t;
+                    if k != main {
+                        *sums[k].under.entry(main).or_default() += 1;
+                    }
+                }
             }
             let name = a.name.clone().unwrap_or_default();
             match a.kind {
@@ -889,55 +899,52 @@ pub fn phase(p: &PhaseIn) -> Value {
         _ => false,
     };
 
-    // the story: each kind once, in the order it first came up
+    // the story: the top kinds by the time of the calls they are part of (by calls without times), with their counts
     let mut order: Vec<usize> = (0..KINDS.len()).filter(|&k| sums[k].parts > 0).collect();
-    order.sort_by_key(|&k| (sums[k].first, k));
+    order.sort_by(|&a, &b| {
+        let by = |k: usize| if timed { sums[k].in_calls } else { sums[k].calls as f64 };
+        by(b).total_cmp(&by(a)).then((sums[a].first, a).cmp(&(sums[b].first, b)))
+    });
     let time_of = |k: usize| if timed && sums[k].secs >= 30.0 { format!(" ({})", dur(sums[k].secs)) } else { String::new() };
-    let named = |kind: &str| -> Vec<(String, u64)> {
-        let mut v: Vec<(String, u64)> = battles[match kind {
+    let total_of = |kind: &str| -> u64 {
+        battles[match kind {
             "practice" => "house",
             "selfplay" => "files",
             _ => "ghost",
         }]
         .as_object()
-        .map(|o| o.iter().map(|(k, v)| (k.clone(), v.as_u64().unwrap_or(0))).collect())
-        .unwrap_or_default();
-        v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-        v
+        .map(|o| o.values().filter_map(Value::as_u64).sum())
+        .unwrap_or(0)
     };
+    let plural = |n: u64, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let in_calls = |n: u64| if n == 1 { String::new() } else { format!(" in {n} calls") };
     let mut clauses: Vec<String> = vec![];
     for &k in &order {
         let key = KINDS[k].0;
         let s = match key {
-            "record" => format!("read the record{}", time_of(k)),
-            "files" => format!("read files{}", time_of(k)),
+            "record" => format!("read the record{}{}", in_calls(sums[k].calls), time_of(k)),
+            "files" => format!("read files{}{}", in_calls(sums[k].calls), time_of(k)),
             "practice" | "selfplay" | "ghost" => {
-                let v = named(key);
-                let total: u64 = v.iter().map(|x| x.1).sum();
+                let total = total_of(key);
                 if total == 0 {
                     continue;
                 }
-                let list = few(&v.iter().map(|(n, c)| format!("{c} vs {n}")).collect::<Vec<_>>());
-                match key {
-                    "practice" => format!("{total} practice {} ({list}){}", if total == 1 { "battle" } else { "battles" }, time_of(k)),
-                    "selfplay" => format!("{total} self-play {} ({list}){}", if total == 1 { "battle" } else { "battles" }, time_of(k)),
-                    _ => format!("{total} ghost {}{}", if total == 1 { "battle" } else { "battles" }, time_of(k)),
-                }
+                let what = match key {
+                    "practice" => plural(total, "practice battle", "practice battles"),
+                    "selfplay" => plural(total, "self-play battle", "self-play battles"),
+                    _ => plural(total, "ghost battle", "ghost battles"),
+                };
+                format!("{what}{}", time_of(k))
             }
             "own_code" => {
-                let mut bits = vec![];
-                if !wrote.is_empty() {
-                    bits.push(format!("wrote {}", few(&wrote)));
-                }
-                let files: Vec<String> = ran_order.iter().filter(|n| !n.starts_with("inline ")).map(|n| format!("{n} {}", times_word(ran[n]))).collect();
-                if !files.is_empty() {
-                    bits.push(format!("ran {}", few(&files)));
-                }
-                let inline: Vec<String> = ran_order.iter().filter(|n| n.starts_with("inline ")).map(|n| format!("{} inline {} {}", ran[n], n.trim_start_matches("inline "), if ran[n] == 1 { "script" } else { "scripts" })).collect();
-                if !inline.is_empty() {
-                    bits.push(format!("ran {}", inline.join(", ")));
-                }
-                format!("{}{}", bits.join("; "), time_of(k))
+                let runs: u64 = ran.values().sum();
+                let files = plural(wrote.len() as u64, "file", "files");
+                let what = match (runs, wrote.len()) {
+                    (0, _) => format!("wrote {files} of its own code"),
+                    (r, 0) => format!("ran its own code {}", times_word(r)),
+                    (r, _) => format!("ran its own code {} ({files} written)", times_word(r)),
+                };
+                format!("{what}{}", time_of(k))
             }
             "edit" => {
                 if edits == 0 {
@@ -946,24 +953,23 @@ pub fn phase(p: &PhaseIn) -> Value {
                 let lines = if p.before.is_none() { script_lines.map(|n| format!(", {n} lines")).unwrap_or_default() } else if changed { format!(" (+{plus} −{minus} lines)") } else { ", ended with the same script".into() };
                 format!("edited tank.js {}{lines}{}", times_word(edits), time_of(k))
             }
-            "test" => {
-                let n: u64 = tests.values().sum();
-                format!("{} {}{}", n, if n == 1 { "test" } else { "tests" }, time_of(k))
-            }
-            "save" => format!("saved copies ({})", few(&saved)),
-            "notes" => "wrote its notes".into(),
-            "budget" => continue,
+            "test" => format!("{}{}", plural(tests.values().sum(), "test", "tests"), time_of(k)),
+            // bookkeeping: only in What it did (it rides along in long calls and would push real work out of the line)
+            "save" | "notes" | "budget" => continue,
             "wait" => format!("waited for background runs{}", time_of(k)),
-            _ => format!("{} other {}", sums[k].parts, if sums[k].parts == 1 { "command" } else { "commands" }),
+            _ => format!("{}{}", plural(sums[k].parts, "other command", "other commands"), time_of(k)),
         };
-        clauses.push(s);
+        if clauses.len() < STORY_KINDS {
+            clauses.push(s);
+        }
     }
+    // every kind of the table that the line leaves out
+    let more = order.len() - clauses.len();
     // battles the arena logged that no command named (a run in the background, a loop the rules can't expand)
     if source == "arena log" {
         for key in ["practice", "selfplay", "ghost"] {
             if sums[kind_at(key)].parts == 0 {
-                let v = named(key);
-                let total: u64 = v.iter().map(|x| x.1).sum();
+                let total = total_of(key);
                 if total > 0 {
                     clauses.push(format!("{total} {} battles (arena log)", if key == "practice" { "practice" } else if key == "selfplay" { "self-play" } else { "ghost" }));
                 }
@@ -976,6 +982,9 @@ pub fn phase(p: &PhaseIn) -> Value {
     if p.before.is_some() && !changed && edits == 0 && !cs.is_empty() {
         clauses.push("kept the script".into());
     }
+    if more > 0 {
+        clauses.push(format!("{} in What it did", plural(more as u64, "more kind", "more kinds")));
+    }
     let secs = p.row["time_s"].as_f64().unwrap_or(0.0);
     let mut story = if cs.is_empty() { "no tool calls".to_string() } else { clauses.join(", ") };
     if timed && thinking >= 1.0 {
@@ -985,7 +994,15 @@ pub fn phase(p: &PhaseIn) -> Value {
 
     let kinds: Vec<Value> = (0..KINDS.len())
         .filter(|&k| sums[k].parts > 0)
-        .map(|k| json!({"kind": KINDS[k].0, "name": KINDS[k].1, "calls": sums[k].calls, "parts": sums[k].parts, "time_s": if timed { json!(round1(sums[k].secs)) } else { Value::Null }}))
+        .map(|k| {
+            let under: JMap<String, Value> = sums[k].under.iter().map(|(m, n)| (KINDS[*m].0.to_string(), json!(n))).collect();
+            json!({
+                "kind": KINDS[k].0, "name": KINDS[k].1, "calls": sums[k].calls, "parts": sums[k].parts,
+                "time_s": if timed { json!(round1(sums[k].secs)) } else { Value::Null },
+                "time_in_calls_s": if timed { json!(round1(sums[k].in_calls)) } else { Value::Null },
+                "timed_under": under,
+            })
+        })
         .collect();
     let l = &p.row["ledger"];
     json!({

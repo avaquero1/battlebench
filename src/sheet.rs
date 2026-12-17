@@ -90,9 +90,9 @@ pub const GLOSSARY: &[(&str, &str, &str)] = &[
     ("note", "Break note",
      "The side's notes/round-k.md, k the round just played: the task asks for a decision summary of at most 80 words (what it changed or kept, and why). The Breaks card shows the whole note up to 1,200 characters with its word count, and marks a note over 80 words. The JSON's breaks_before note holds its first two lines that have anything in them (a line cut at 600 characters)."),
     ("story", "Break story",
-     "What the side did in the build and in each break, in one line, from its own tool calls (phases/<phase>/lane.out) by fixed rules, with no model (src/breaks.rs). Each kind of activity is named once, in the order it first came up, with its time when that is 30 s or more. The first time is the phase's working time (time_s). Battles count from the side's arena log when its lines carry their time and kind (they are tied to the phase that had started last), else from the commands: battle and ghost 1, series 2 per map (20 maps unless --maps says), with simple for loops over listed words expanded. A part of a command that no rule fits is listed under Other with the command."),
+     "What the side did in the build and in each break, in one short line, from its own tool calls (phases/<phase>/lane.out) by fixed rules, with no model (src/breaks.rs). The line names the top five kinds of activity, ranked by the time of the calls they are part of (a call with parts of several kinds counts for each kind; a lane with no timestamps is ranked by calls), with their counts. Saving copies, writing its notes and checking its budget are not in the line. The rest are in What it did, with the lists of files and opponents. A kind's own time (see What it did) is shown beside it when it is 30 s or more. The first time is the phase's working time (time_s). Battles count from the side's arena log when its lines carry their time and kind (they are tied to the phase that had started last), else from the commands: battle and ghost 1, series 2 per map (20 maps unless --maps says), with simple for loops over listed words expanded. A part of a command that no rule fits is listed under Other with the command."),
     ("activity", "What it did",
-     "The kinds of activity in a phase, with the tool calls of each kind and their time. A call's time runs from the end of the request that asked for it (the ledger's t) to its result's timestamp; a call with parts of several kinds counts its time once, for its first kind in this list's order. Self-play is a battle against a .js file of the side's own (an older version, or its own copy of how it thinks the enemy plays). Ghost battles drive the enemy's recorded path of a round (arena ghost). Its own code: files it wrote (.js, .py, .sh, .ts) and the code it ran with node or python, a file or inline. Tests: arena check, tsc, node --check, or tank.js run with node. Times are not shown for a lane whose log has no timestamps."),
+     "The kinds of activity in a phase, with the tool calls of each kind and their time. A call's time runs from the end of the request that asked for it (the ledger's t) to its result's timestamp. A call with parts of several kinds (write a file, run it, play battles) is counted once for each kind, but its time is never split: it all goes to the call's first kind in this list's order, and the other kinds' rows say how many of their calls are timed under which kind. So a kind can show many calls and almost no time. Self-play is a battle against a .js file of the side's own (an older version, or its own copy of how it thinks the enemy plays). Ghost battles drive the enemy's recorded path of a round (arena ghost). Its own code: files it wrote (.js, .py, .sh, .ts) and the code it ran with node or python, a file or inline. Tests: arena check, tsc, node --check, or tank.js run with node. Times are not shown for a lane whose log has no timestamps."),
     ("thinking", "Thinking between calls",
      "The model's own time in a phase: from each tool result (or the phase's start) to the end of the next request, plus the last answer. It includes writing, not only thinking."),
     ("score", "Score",
@@ -1005,6 +1005,25 @@ fn dur_words(s: f64) -> String {
     }
 }
 
+/// A kind of activity (breaks::KINDS) in a few words, for the note on a row of What it did.
+fn kind_short(key: &str) -> &'static str {
+    match key {
+        "selfplay" => "self-play",
+        "practice" => "practice battles",
+        "ghost" => "ghost battles",
+        "own_code" => "its own code",
+        "test" => "tests",
+        "edit" => "edits",
+        "record" => "the record",
+        "files" => "reading files",
+        "save" => "saving copies",
+        "notes" => "notes",
+        "budget" => "budget",
+        "wait" => "waiting",
+        _ => "other",
+    }
+}
+
 /// One side's entry of one phase in the Breaks card.
 fn story_html(d: &Value, slot: &str, n: usize, ph: &Value, change: Option<&Value>) -> String {
     let mut o = String::new();
@@ -1043,7 +1062,16 @@ fn story_html(d: &Value, slot: &str, n: usize, ph: &Value, change: Option<&Value
         o.push_str("<tr><th>Kind</th><th>calls</th><th>time</th></tr>");
         for k in &kinds {
             let t = k["time_s"].as_f64().map_or("—".to_string(), dur_words);
-            o.push_str(&format!("<tr><td>{}</td><td>{}</td><td>{t}</td></tr>", html_escape(k["name"].as_str().unwrap_or("")), i(&k["calls"])));
+            // calls of this kind whose time is on another kind's row (a call's time is never split)
+            let under: Vec<(String, i64)> = k["timed_under"].as_object().map(|m| m.iter().map(|(key, n)| (kind_short(key).to_string(), n.as_i64().unwrap_or(0))).collect()).unwrap_or_default();
+            let note = if under.is_empty() {
+                String::new()
+            } else {
+                let n: i64 = under.iter().map(|x| x.1).sum();
+                let list = under.iter().map(|(name, c)| format!("{name} ({c})")).collect::<Vec<_>>().join(", ");
+                format!("<small>{n} {} timed under {list}</small>", if n == 1 { "call" } else { "calls" })
+            };
+            o.push_str(&format!("<tr><td>{}{note}</td><td>{}</td><td>{t}</td></tr>", html_escape(k["name"].as_str().unwrap_or("")), i(&k["calls"])));
         }
         if let Some(t) = ph["thinking_s"].as_f64() {
             o.push_str(&format!("<tr><td>{}</td><td></td><td>{}</td></tr>", html_escape(gloss("thinking")), dur_words(t)));

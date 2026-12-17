@@ -74,5 +74,6 @@ dd { font: 400 13px/19px var(--ui); color: var(--t2); }
 .act th { font: 500 11px/14px var(--ui); letter-spacing: .5px; text-transform: uppercase; color: var(--t3); text-align: left; padding: 4px 0; }
 .act td { padding: 4px 0; border-top: 1px solid var(--hair); color: var(--t2); }
 .act th + th, .act td + td { text-align: right; padding-left: 10px; white-space: nowrap; }
+.act td small { display: block; font: 400 12px/17px var(--ui); color: var(--t3); }
 .act ul { margin: 4px 0 0 18px; }
 .act li { color: var(--t2); overflow-wrap: anywhere; }

@@ -145,7 +145,7 @@ fn a_claude_lanes_calls_become_its_story_with_times() {
     let b = &a[0];
     assert_eq!(
         b["story"],
-        "1 min 30 s: read files, edited tank.js once, 3 lines, wrote sim.js; ran sim.js once, 20 practice battles (10 vs hunter, 10 vs sniper); thinking between calls 39 s"
+        "1 min 30 s: ran its own code once (1 file written), 20 practice battles, read files, edited tank.js once, 3 lines; thinking between calls 39 s"
     );
     assert_eq!(b["battles_from"], "arena log");
     assert_eq!(b["battles"], json!({"house": {"hunter": 10, "sniper": 10}, "ghost": {}, "files": {}, "total": 20}));
@@ -165,9 +165,13 @@ fn a_claude_lanes_calls_become_its_story_with_times() {
     assert_eq!(k["round_before"], 1);
     assert_eq!(
         k["story"],
-        "40 s: read the record, 1 ghost battle, 1 self-play battle (1 vs versions/v1.js), 1 test, 1 other command, kept the script; thinking between calls 33 s"
+        "40 s: read the record, 1 ghost battle, 1 self-play battle, 1 test, 1 other command, kept the script; thinking between calls 33 s"
     );
     assert_eq!(k["other"], json!(["make it-so"]));
+    let kk = |key: &str| k["kinds"].as_array().unwrap().iter().find(|x| x["kind"] == key).unwrap().clone();
+    assert_eq!(kk("record")["timed_under"], json!({"selfplay": 1}));
+    assert_eq!(kk("record")["time_in_calls_s"], kk("selfplay")["time_s"]);
+    assert_eq!(kk("other")["timed_under"], json!({"test": 1}));
     assert_eq!(k["battles"]["ghost"], json!({"round 1": 1}));
     let words = breaks::note_words(NOTE_LONG);
     assert!(words > breaks::NOTE_WORDS_MAX);
@@ -184,7 +188,8 @@ fn a_codex_lanes_plain_lines_are_sorted_without_times() {
     let p = &b[0];
     assert_eq!(p["times"], false);
     assert_eq!(p["thinking_s"], Value::Null);
-    assert_eq!(p["story"], "9 s: 6 practice battles (6 vs rush), edited tank.js once, 3 lines, ran analyse.py once, 1 test");
+    // no times: the kinds are ranked by calls, then by when they first came up
+    assert_eq!(p["story"], "9 s: 6 practice battles, edited tank.js once, 3 lines, ran its own code once, 1 test");
     // an older arena log: the battles come from the commands
     assert_eq!(p["battles_from"], "commands");
     assert_eq!(p["calls"], 3);
@@ -208,4 +213,57 @@ fn the_same_folder_gives_the_same_bytes_and_is_only_read() {
     let two = serde_json::to_string(&json!([breaks::side(&d, "A", &res), breaks::side(&d, "B", &res)])).unwrap();
     assert_eq!(one, two);
     assert_eq!(before, shas(&d), "the folder changed");
+}
+
+#[test]
+fn the_story_names_the_top_kinds_and_a_shared_calls_time_is_said_not_split() {
+    let d = repo().join("target/test-breaks/many");
+    let _ = std::fs::remove_dir_all(&d);
+    put(&d, "sides/A/phases/build/lane.log", "2026-12-17T10:00:00.000Z claude -p (box pid 1, build main)\n");
+    put(&d, "sides/A/phases/build/ledger.jsonl", &ledger(&[
+        "2026-12-17T10:00:01.000Z", "2026-12-17T10:00:04.000Z", "2026-12-17T10:00:45.000Z", "2026-12-17T10:00:47.000Z",
+        "2026-12-17T10:01:08.000Z", "2026-12-17T10:01:19.000Z", "2026-12-17T10:01:23.000Z", "2026-12-17T10:01:25.000Z",
+        "2026-12-17T10:01:30.000Z",
+    ]));
+    put(&d, "sides/A/phases/build/lane.out", &lines(&[
+        assistant("m1", vec![bash("t1", "cat TASK.md")]),
+        result("t1", "2026-12-17T10:00:03.000Z"),
+        assistant("m2", vec![bash("t2", "arena series --vs hunter --maps 2")]),
+        result("t2", "2026-12-17T10:00:44.000Z"),
+        assistant("m3", vec![bash("t3", "mkdir -p versions && cp tank.js versions/v1.js")]),
+        result("t3", "2026-12-17T10:00:46.000Z"),
+        assistant("m4", vec![bash("t4", "arena battle --vs versions/v1.js --map 1")]),
+        result("t4", "2026-12-17T10:01:07.000Z"),
+        // one call: its own simulator, then practice battles; the 10 s go to practice (first in KINDS), not split
+        assistant("m5", vec![bash("t5", "node sim.js && arena series --vs sniper --maps 1")]),
+        result("t5", "2026-12-17T10:01:18.000Z"),
+        assistant("m6", vec![bash("t6", "arena check")]),
+        result("t6", "2026-12-17T10:01:22.000Z"),
+        assistant("m7", vec![json!({"type": "tool_use", "id": "t7", "name": "Write", "input": {"file_path": "/work/tank.js", "content": "x"}})]),
+        result("t7", "2026-12-17T10:01:24.000Z"),
+        assistant("m8", vec![json!({"type": "tool_use", "id": "t8", "name": "Write", "input": {"file_path": "/work/notes/build.md", "content": "x"}})]),
+        result("t8", "2026-12-17T10:01:26.000Z"),
+        assistant("m9", vec![json!({"type": "text", "text": "Done."})]),
+    ]));
+    put(&d, "sides/A/handed-in/build.js", "function tick(v) {\n  return {};\n}\n");
+    let res = json!({"sides": {"A": {"phases": [row("build", "A", 90.0, 0.5)]}}});
+    let b = &breaks::side(&d, "A", &res)[0];
+    let story = b["story"].as_str().unwrap();
+    let kinds: Vec<&Value> = b["kinds"].as_array().unwrap().iter().collect();
+    let kind = |k: &str| kinds.iter().find(|x| x["kind"] == k).unwrap_or_else(|| panic!("no kind {k}: {kinds:?}"));
+    // the shared call: its own code has the call, none of its time, and says where the time is
+    assert_eq!(kind("own_code")["calls"], 1);
+    assert_eq!(kind("own_code")["time_s"], 0.0);
+    assert_eq!(kind("own_code")["time_in_calls_s"], 10.0);
+    assert_eq!(kind("own_code")["timed_under"], json!({"practice": 1}));
+    assert_eq!(kind("practice")["time_s"], 50.0);
+    assert_eq!(kind("practice")["timed_under"], json!({}));
+    // the line: five kinds by the time of their calls, counts and no lists, bookkeeping left to the table
+    // (thinking: 1 s before each of the 8 calls' requests, and 4 s for the last answer)
+    assert_eq!(kinds.len(), 8);
+    assert_eq!(
+        story,
+        "1 min 30 s: 6 practice battles (50 s), 1 self-play battle, ran its own code once, 1 test, read files, 3 more kinds in What it did; thinking between calls 12 s"
+    );
+    assert!(!story.contains("hunter") && !story.contains("v1.js") && !story.contains("sim.js"), "{story}");
 }
