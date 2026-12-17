@@ -98,6 +98,8 @@ fn one_command_makes_the_season_report_from_a_folder_of_matches() {
     let out = dir.join("views");
     let said = run(&["report", "--matches", matches.to_str().unwrap(), "--out", out.to_str().unwrap(), "--gauntlet", set.to_str().unwrap(), "--resamples", "200", "--title", "bb1 · test"], &config);
     assert!(said.contains("4 matches (3 rated, 15 rounds)"), "{said}");
+    // The stand-in played five script versions (the example, then a comment more in each break): each plays once.
+    assert!(said.contains("gauntlet: 1 maps; 5 script versions, 5 played now"), "{said}");
 
     // The ratings file: bb1-ratings/1, real (not made up), cells keyed as the season page reads them.
     let r: Value = serde_json::from_str(&std::fs::read_to_string(out.join("season-ratings.json")).unwrap()).unwrap();
@@ -113,6 +115,7 @@ fn one_command_makes_the_season_report_from_a_folder_of_matches() {
     assert!(cells.get("test/standin:refuse").is_none_or(|c| c.get("rating").is_none()));
     let ok = &cells["test/standin:ok"];
     assert!((0.0..=1.0).contains(&ok["build"].as_f64().unwrap()) && ok["general"].is_number(), "{ok}");
+    assert_eq!(ok["gauntlet_versions"][0].as_array().map(Vec::len), Some(5), "{ok}");
     assert_eq!(r["gauntlet"]["maps"], 1);
 
     // The season page reads it: real numbers, never "made up"; the table, both rankings, the chart, cost and flags.
@@ -130,7 +133,7 @@ fn one_command_makes_the_season_report_from_a_folder_of_matches() {
     }
     // The gauntlet's results are kept: a second report plays nothing.
     let again = run(&["report", "--matches", matches.to_str().unwrap(), "--out", out.to_str().unwrap(), "--gauntlet", set.to_str().unwrap(), "--resamples", "200"], &config);
-    assert!(again.contains("gauntlet: 1 maps; 0 scripts played now"), "{again}");
+    assert!(again.contains("gauntlet: 1 maps; 5 script versions, 0 played now"), "{again}");
     // `battlebench season` alone finds the ratings file beside its page.
     run(&["season", "--matches", matches.to_str().unwrap(), "--out", out.to_str().unwrap()], &config);
     let page = std::fs::read_to_string(out.join("season.html")).unwrap();

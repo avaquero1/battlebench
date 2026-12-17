@@ -51,8 +51,9 @@ pub struct Cell {
     pub ops_max: u64,
     pub errors: u64,
     pub rounds_played: u32,
-    /// The first and the last script each side handed in (for the gauntlet's Build and General).
-    pub scripts: Vec<(PathBuf, PathBuf)>,
+    /// Every script version each model side played, in order (a version that played rounds in a row is one), for the
+    /// gauntlet: Build is the first's score, General the last's minus the first's.
+    pub scripts: Vec<Vec<PathBuf>>,
 }
 
 impl Cell {
@@ -238,9 +239,16 @@ pub fn count(dirs: &[PathBuf]) -> Result<(BTreeMap<String, Cell>, Vec<Played>), 
                 let (n, floor) = practice(&dir.join("sides").join(slot));
                 c.practice += n;
                 c.practice_floor |= floor;
-                let scripts: Vec<PathBuf> = s["scripts"].as_array().into_iter().flatten().filter_map(|x| x["script"].as_str()).filter(|p| !p.starts_with("house:")).map(|p| dir.join(p)).collect();
-                if let (Some(first), Some(last)) = (scripts.first(), scripts.last()) {
-                    c.scripts.push((first.clone(), last.clone()));
+                let mut versions: Vec<(String, PathBuf)> = vec![];
+                for x in s["scripts"].as_array().into_iter().flatten() {
+                    let (Some(p), sha) = (x["script"].as_str(), x["sha256"].as_str().unwrap_or("")) else { continue };
+                    if p.starts_with("house:") || versions.last().is_some_and(|v| !sha.is_empty() && v.0 == sha) {
+                        continue;
+                    }
+                    versions.push((sha.to_string(), dir.join(p)));
+                }
+                if !versions.is_empty() {
+                    c.scripts.push(versions.into_iter().map(|v| v.1).collect());
                 }
             }
             for (r, sum) in rounds.iter().zip(&summaries) {

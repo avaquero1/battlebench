@@ -110,12 +110,13 @@ pub fn ratings_file(players: &[String], games: &[Game], fixed: &[Option<f64>], r
 const USAGE: &str = "battlebench report [MATCH_DIR...] [--matches DIR] [--out DIR] [--name NAME] [--title T] [--house FILE]
                   [--gauntlet FILE|none] [--resamples 1000] [--threads 3]
     The season report from the match folders given, else from every match folder under DIR (default: the settings'
-    \"matches\"): the ratings (design 5.2) with bootstrap intervals, the gauntlet's Build and General (5.7) for every
-    model side's first and last script, cost per side (5.3), the failure and limit flags (5.5, 5.6), the table (5.8)
-    and the chart (5.4). Writes NAME-ratings.json (bb1-ratings/1), NAME.md and NAME.html (default NAME: season) to
-    --out (default: the settings' \"views\"); gauntlet results are kept in NAME-gauntlet.jsonl there. --house fixes the
-    house bots' ratings from a ratings file (`battlebench ladder --series`); without it `still` is 0. The gauntlet set
-    is FILE (default: the settings' \"gauntlet\"); none, or no set, leaves Build and General empty.";
+    \"matches\"): the ratings (design 5.2) with bootstrap intervals, the gauntlet (5.7) for every script version a model
+    side played (Build, General, each version's score; a script plays once), cost per side (5.3), the failure and limit
+    flags (5.5, 5.6), the table (5.8) and the chart (5.4). Writes NAME-ratings.json (bb1-ratings/1), NAME.md and
+    NAME.html (default NAME: season) to --out (default: the settings' \"views\"); gauntlet results are kept in
+    NAME-gauntlet.jsonl there. --house fixes the house bots' ratings from a ratings file (`battlebench ladder
+    --series`); without it `still` is 0. The gauntlet set is FILE (default: the settings' \"gauntlet\"); none, or no
+    set, leaves Build and General empty.";
 
 pub fn main(args: &[String]) -> Result<(), String> {
     let mut dirs: Vec<PathBuf> = vec![];
@@ -167,29 +168,34 @@ pub fn main(args: &[String]) -> Result<(), String> {
     let (fixed, zero) = fixed(&players, house.as_ref());
     let r = bootstrap(players.len(), &games, &fixed, resamples, SEED);
 
-    // The gauntlet: Build (the first script's score) and General (the last's minus the first's), means over sides.
+    // The gauntlet: every script version each side played (a script is played once: results are kept by its SHA-256).
+    // Build = the first version's score, General = the last's minus the first's, means over sides.
     let mut extra: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
     let mut gauntlet_note = None;
+    let r4 = |v: f64| (v * 10000.0).round() / 10000.0;
     if let Some(set) = &set {
         let mut cache = Cache::open(&out.join(format!("{name}-gauntlet.jsonl")), set)?;
         let t0 = std::time::Instant::now();
+        let mut versions = 0;
         for (key, c) in &cells {
             if c.house || c.scripts.is_empty() {
                 continue;
             }
-            let (mut first, mut diff) = (vec![], vec![]);
-            for (a, b) in &c.scripts {
-                let sa = cache.score(a, threads)?;
-                let sb = cache.score(b, threads)?;
-                first.push(sa.share);
-                diff.push(sb.share - sa.share);
+            let (mut first, mut diff, mut all) = (vec![], vec![], vec![]);
+            for side in &c.scripts {
+                let shares: Vec<f64> = side.iter().map(|f| cache.score(f, threads).map(|s| s.share)).collect::<Result<_, _>>()?;
+                versions += shares.len();
+                first.push(shares[0]);
+                diff.push(shares[shares.len() - 1] - shares[0]);
+                all.push(shares.into_iter().map(r4).collect::<Vec<f64>>());
             }
             let e = extra.entry(key.clone()).or_default();
-            e.insert("build".into(), json!((Cell::mean(&first).unwrap_or(0.0) * 10000.0).round() / 10000.0));
-            e.insert("general".into(), json!((Cell::mean(&diff).unwrap_or(0.0) * 10000.0).round() / 10000.0));
+            e.insert("build".into(), json!(r4(Cell::mean(&first).unwrap_or(0.0))));
+            e.insert("general".into(), json!(r4(Cell::mean(&diff).unwrap_or(0.0))));
             e.insert("gauntlet_sides".into(), json!(first.len()));
+            e.insert("gauntlet_versions".into(), json!(all));
         }
-        gauntlet_note = Some(format!("{} maps; {} scripts played now, the rest kept ({:.0} s)", cache.maps(), cache.played, t0.elapsed().as_secs_f64()));
+        gauntlet_note = Some(format!("{} maps; {versions} script versions, {} played now, the rest kept ({:.0} s)", cache.maps(), cache.played, t0.elapsed().as_secs_f64()));
     }
     let mut ratings = ratings_file(&players, &games, &fixed, &r, zero, rated, &extra);
     if let Some(set) = &set {
