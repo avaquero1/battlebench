@@ -57,6 +57,12 @@ fn a_whole_match_with_stand_ins_on_both_sides() {
     let (out, r) = play("test/standin:plan-a", "test/standin:plan-b", "whole");
     assert_eq!(r["label"], "rated", "{r:#}");
     assert_eq!(r["canary"], battlebench::record::CANARY, "result.json carries the canary");
+    // match.json says which engine, guest and house bots played, so a rerun can tell whether it has the same ones
+    let v = &json(&out.join("match.json"))["versions"];
+    for (k, now) in [("engine_sha256", battlebench::versions::engine_sha256().to_string()), ("guest_sha256", battlebench::sandbox::guest_sha256().to_string()), ("house_sha256", battlebench::versions::house_sha256())] {
+        assert_eq!(v[k], now.as_str(), "versions.{k}");
+        assert_eq!(now.len(), 64);
+    }
     assert_eq!(json(&out.join("rounds/1/summary.json"))["canary"], battlebench::record::CANARY);
     assert_eq!(r["rounds"].as_array().unwrap().len(), 5, "all five rounds are played");
     let west: Vec<&str> = r["rounds"].as_array().unwrap().iter().map(|x| x["west"].as_str().unwrap()).collect();
@@ -78,6 +84,14 @@ fn a_whole_match_with_stand_ins_on_both_sides() {
     assert!(round5.ends_with("break-3.js"), "round 5 played the previous script: {round5}");
     // B: the time limit, a refusal in a break (its old script plays). Pauses: a_pause_stops_both_sides_clocks.
     assert_eq!(row("B", "break-1", "main")["ended"], "time");
+    // a limit is a threshold, and a phase says how far past it ended: A's money limit and B's time limit were passed,
+    // a turn that ended on its own was not
+    let (m, t) = (row("A", "break-3", "main"), row("B", "break-1", "main"));
+    let (spent, limit) = (m["ledger"]["usd"].as_f64().unwrap(), m["money_limit_usd"].as_f64().unwrap());
+    assert!(spent >= limit && (m["over"]["usd"].as_f64().unwrap() - (spent - limit)).abs() < 1e-3, "{m:#}");
+    let (used, limit) = (t["time_s"].as_f64().unwrap(), t["time_limit_s"].as_f64().unwrap());
+    assert!(used >= limit && (t["over"]["time_s"].as_f64().unwrap() - (used - limit)).abs() < 0.11, "{t:#}");
+    assert_eq!(row("A", "break-2", "main")["over"], serde_json::json!({"time_s": 0.0, "usd": 0.0}));
     // the break message is the fixed text with the facts filled in
     let prompt = std::fs::read_to_string(out.join("sides/A/phases/break-1/prompt-1.txt")).unwrap();
     assert!(prompt.starts_with("Round 1 is over: ") && prompt.contains("Round 2 is on a new map, and you start east."), "{prompt}");
@@ -148,6 +162,27 @@ fn a_side_without_a_playable_script_is_labelled_and_the_match_unrated() {
         assert_eq!(r["sides"]["A"]["label"], label, "{r:#}");
         assert_eq!(r["label"], "unrated");
         assert!(r["rounds"].as_array().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn a_side_that_built_a_script_is_not_voided_by_the_other_side_failing() {
+    // Both sides are models (not a house bot, which already has a label): A has no playable script, B built a good one.
+    // B did its part, so B is `completed` and the match is `unrated` because of A. It is not `void`, which would hide
+    // A's failure as an infrastructure fault. Each failure once, and one with the failing side in slot B
+    for (plan, label, a_fails) in [("no-script", "no-script", true), ("refuse", "refused", true), ("stall", "stalled", false)] {
+        let (a, b) = (format!("test/standin:{plan}"), "test/standin:ok".to_string());
+        let (a, b) = if a_fails { (a, b) } else { (b, a) };
+        let (_, r) = play(&a, &b, &format!("one-fails-{plan}-{a_fails}"));
+        let (failed, kept) = if a_fails { ("A", "B") } else { ("B", "A") };
+        assert_eq!(r["sides"][failed]["label"], label, "{r:#}");
+        assert_eq!(r["sides"][failed]["failed"], true, "{r:#}");
+        assert_eq!(r["sides"][kept]["label"], "completed", "{r:#}");
+        assert_eq!(r["sides"][kept]["failed"], false, "{r:#}");
+        assert_eq!(r["label"], "unrated", "{r:#}");
+        assert!(r["rounds"].as_array().unwrap().is_empty());
+        let flags = r["sides"][kept]["flags"].to_string();
+        assert!(flags.contains("not played"), "{flags}");
     }
 }
 

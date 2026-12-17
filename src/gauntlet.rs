@@ -1,6 +1,7 @@
 //! The gauntlet (design 5.7): the frozen yardstick. A script plays all six house bots on every gauntlet map, from both
 //! sides (20 maps: 240 battles). Its score is the share of battles won, draws counting half. No money, a minute or two
-//! of machine time; results are kept by the script's SHA-256 and the map set's, so a script is played once.
+//! of machine time; results are kept by the script's SHA-256, the map set's and the engine, guest and house bots'
+//! hashes (`versions`), so a script is played once for one yardstick.
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -100,8 +101,9 @@ pub fn play(script: &str, maps: &[u64], threads: usize) -> Result<Score, String>
     Ok(Score::from_games(&games))
 }
 
-/// Gauntlet results kept in a JSON-lines file, one line per (script, map set): `{"script_sha256", "set_sha256",
-/// "score"}`. A script already in the file for this set is not played again.
+/// Gauntlet results kept in a JSON-lines file, one line per (script, map set, versions): `{"script_sha256",
+/// "set_sha256", "versions", "score"}`. A script already in the file for this set and these versions is not played
+/// again. A line without `versions` (kept before they were recorded) is not used: its engine is not known.
 pub struct Cache {
     file: std::path::PathBuf,
     set_sha: String,
@@ -117,7 +119,7 @@ impl Cache {
         if let Ok(text) = std::fs::read_to_string(file) {
             for line in text.lines() {
                 let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
-                if v["set_sha256"].as_str() == Some(&set_sha) {
+                if v["set_sha256"].as_str() == Some(&set_sha) && v["versions"] == crate::versions::json() {
                     if let (Some(s), Some(sc)) = (v["script_sha256"].as_str(), Score::from_json(&v["score"])) {
                         kept.insert(s.to_string(), sc);
                     }
@@ -143,7 +145,7 @@ impl Cache {
         if let Some(d) = self.file.parent() {
             std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
         }
-        let line = json!({"script_sha256": sha, "set_sha256": self.set_sha, "score": s.json()}).to_string();
+        let line = json!({"script_sha256": sha, "set_sha256": self.set_sha, "versions": crate::versions::json(), "score": s.json()}).to_string();
         use std::io::Write as _;
         let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&self.file).map_err(|e| format!("{}: {e}", self.file.display()))?;
         writeln!(f, "{line}").map_err(|e| e.to_string())?;

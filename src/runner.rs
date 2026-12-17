@@ -566,6 +566,8 @@ impl Runner {
                 "code": format!("{rev}{}", if dirty { "+dirty" } else { "" }),
                 "pack": pack_id(&pack),
                 "guest_sha256": crate::sandbox::guest_sha256(),
+                "engine_sha256": crate::versions::engine_sha256(),
+                "house_sha256": crate::versions::house_sha256(),
                 "prices": self.prices_file.file_name().map(|n| n.to_string_lossy().to_string()),
                 "workbench": match &wb { Some(w) => workbench_id(w), None => "host /usr".into() },
             },
@@ -1056,6 +1058,13 @@ impl Runner {
             "money_limit_usd": t.limit_usd,
             "ledger": t.sum.json(),
             "limits_hit": t.limits_hit,
+            // A limit is a threshold the runner checks while the turn runs, not a ceiling: the lane gets `grace_s` after
+            // the cut, and a request that was already running is charged when it ends. This is how far past each limit
+            // the turn ended (0 when it stayed under).
+            "over": {
+                "time_s": ((t.used_s - t.limit_s).max(0.0) * 10.0).round() / 10.0,
+                "usd": ((t.sum.usd - t.limit_usd).max(0.0) * 1e4).round() / 1e4,
+            },
             "launches": t.launches,
             "voids": t.voids,
             "refused": t.refused,
@@ -1374,6 +1383,15 @@ impl Runner {
         let mut rounds = vec![];
         let mut score = [0u32; 2];
         if self.sides.iter().any(|s| s.script.is_none()) {
+            // A side that handed in a playable script did its part: it completed, and the match is unrated because
+            // of the other side. Without a label it would read as `void`, an infrastructure fault that voids the match.
+            let other_failed = self.sides.iter().any(|s| s.script.is_none() && s.label.as_deref() != Some("void"));
+            for s in self.sides.iter_mut().filter(|s| s.script.is_some() && s.label.is_none()) {
+                s.label = Some("completed".into());
+                if other_failed {
+                    s.flags.push("not played: the other side had no playable script".into());
+                }
+            }
             let v = self.result(&rounds, score, None);
             return self.write_result(v);
         }
