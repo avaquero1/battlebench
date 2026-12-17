@@ -5,7 +5,13 @@
 //   { "text": "..." }                                      a final answer (end_turn)
 //   { "status": 429, "headers": {...}, "body": {...} }     an error answer (a plan window that ran out...)
 //   any step may add "setMeter": {...} (written to the script's meterFile as JSON: a fake usage meter),
-//   "delayMs": N (wait before answering), "usage": {...} (this step's token counts).
+//   "delayMs": N (wait before answering), "usage": {...} (this step's token counts),
+//   "window": true (a plan's 5-hour window, MiniMax's way: the first time, the fake meter's window empties and the answer
+//   is a 429 with error 2056; while the meter has nothing left it stays so, and the step isn't used up; once the test
+//   refills the meter (meterFile "left"), the step is answered).
+// script.perModel (with byCall): one count of main requests per model, so two sides on two models each play the steps.
+// GET /v1/api/openplatform/coding_plan/remains answers MiniMax's plan meter from meterFile ("left": percent left of the
+// 5-hour window, 100 when unset).
 // The step is chosen by the number of the fake's own tool calls already in the request (so a resumed session goes on
 // where it stopped). Requests from the CLI that aren't the main loop (no tools: titles, quota checks) get a short text answer.
 // Every request is logged to the script's log (JSON lines) WITHOUT any header value: for the login it logs only
@@ -23,6 +29,9 @@ const sha = (s) => crypto.createHash('sha256').update(s).digest('hex');
 const script = () => JSON.parse(fs.readFileSync(scriptFile, 'utf8')); // re-read: a test may change it between legs
 const log = (x) => fs.appendFileSync(script().log, JSON.stringify(Object.assign({ t: new Date().toISOString() }, x)) + '\n');
 let served = 0, mainCalls = 0; // script.byCall: the step is the number of main requests so far instead
+const perModel = {};
+const WINDOW = Date.now() - 3600000; // the fake meter's 5-hour window began an hour ago, and stays the same window
+const readMeter = (sc) => { try { return JSON.parse(fs.readFileSync(sc.meterFile, 'utf8')); } catch (e) { return {}; } };
 
 const DEFAULT_USAGE = { input: 1000, cacheRead: 20000, cacheWrite_5m: 500, cacheWrite_1h: 0, output: 300 };
 
@@ -36,12 +45,15 @@ function usageBlock(u) {
     };
 }
 
+// usage.thinking: the thinking tokens, counted apart as MiniMax does (output_tokens_details)
+const thinkingBlock = (u) => (u.thinking ? { output_tokens_details: { thinking_tokens: u.thinking } } : {});
+
 function message(model, step, u) {
     const id = `msg_fake_${++served}`;
     const content = step.tool
         ? [{ type: 'tool_use', id: `toolu_fake_${served}`, name: step.tool, input: step.input || {} }]
         : [{ type: 'text', text: step.text || 'ok' }];
-    return { id, type: 'message', role: 'assistant', model, content, stop_reason: step.tool ? 'tool_use' : 'end_turn', stop_sequence: null, usage: Object.assign(usageBlock(u), { output_tokens: u.output || 0 }) };
+    return { id, type: 'message', role: 'assistant', model, content, stop_reason: step.tool ? 'tool_use' : 'end_turn', stop_sequence: null, usage: Object.assign(usageBlock(u), { output_tokens: u.output || 0 }, thinkingBlock(u)) };
 }
 
 function sse(res, m, u) {
@@ -61,7 +73,7 @@ function sse(res, m, u) {
         ev('content_block_delta', { index: 0, delta: { type: 'text_delta', text: c.text } });
     }
     ev('content_block_stop', { index: 0 });
-    ev('message_delta', { delta: { stop_reason: m.stop_reason, stop_sequence: null }, usage: { output_tokens: u.output || 0 } });
+    ev('message_delta', { delta: { stop_reason: m.stop_reason, stop_sequence: null }, usage: Object.assign({ output_tokens: u.output || 0 }, thinkingBlock(u)) });
     ev('message_stop', {});
     res.end();
 }
@@ -89,6 +101,13 @@ const server = http.createServer((req, res) => {
             xApiKey: 'x-api-key' in req.headers, beta: (req.headers['anthropic-beta'] || '').split(',').map((s) => s.trim()).filter(Boolean),
             headerNames: Object.keys(req.headers).sort(), lastUser: lastText.slice(0, 300), reminders,
         };
+        if (req.method === 'GET' && req.url.startsWith('/v1/api/openplatform/coding_plan/remains')) {
+            const m = readMeter(sc), left = m.left === undefined ? 100 : m.left;
+            log(Object.assign(entry, { answer: 'meter', left }));
+            res.writeHead(200, { 'content-type': 'application/json' });
+            return res.end(JSON.stringify({ model_remains: [{ model_name: 'general', start_time: WINDOW, end_time: WINDOW + 5 * 3600000, current_interval_remaining_percent: left,
+                current_interval_status: left > 0 ? 1 : 2, current_weekly_remaining_percent: 100, current_weekly_status: 3 }], base_resp: { status_code: 0, status_msg: 'success' } }));
+        }
         if (!/^\/v1\/messages(\?|$)/.test(req.url)) {
             log(Object.assign(entry, { answer: 'count_tokens or other' }));
             if (/count_tokens/.test(req.url)) { res.writeHead(200, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ input_tokens: 1234 })); }
@@ -103,9 +122,19 @@ const server = http.createServer((req, res) => {
         let step, n = null;
         if (main) {
             // Its own tool calls so far (an interrupt adds assistant messages of the CLI's own, which don't count).
-            n = sc.byCall ? mainCalls : (j.messages || []).filter((x) => x.role === 'assistant' && Array.isArray(x.content) && x.content.some((b) => b.type === 'tool_use' && /^toolu_fake_/.test(b.id || ''))).length;
-            mainCalls++;
+            n = sc.byCall ? (sc.perModel ? perModel[j.model] || 0 : mainCalls) : (j.messages || []).filter((x) => x.role === 'assistant' && Array.isArray(x.content) && x.content.some((b) => b.type === 'tool_use' && /^toolu_fake_/.test(b.id || ''))).length;
             step = (sc.steps || [])[n] || { text: 'Done.' };
+            if (step.window) {
+                const m = readMeter(sc);
+                if (!m.spent) { m.spent = true; m.left = 0; fs.writeFileSync(sc.meterFile, JSON.stringify(m)); }
+                if ((m.left || 0) < 1) {
+                    log(Object.assign(entry, { main, step: n, answer: 429, window: 'empty' }));
+                    res.writeHead(429, { 'content-type': 'application/json' });
+                    return res.end(JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', message: 'usage limit exceeded (2056)' } }));
+                }
+            }
+            mainCalls++;
+            perModel[j.model] = (perModel[j.model] || 0) + 1;
         } else step = { text: 'ok', usage: { input: 50, output: 5 } };
         if (step.delayMs) await new Promise((r) => setTimeout(r, step.delayMs));
         if (step.setMeter && sc.meterFile) { // merged into the fake meter; fiveHourResetsInS is made absolute

@@ -93,8 +93,24 @@ function claudeArgs(resumeId) {
 }
 
 /**
+ * A plan's meter, read once by the proxy's code (proxy.js --meter: the secret goes on the request and nowhere else) and
+ * written to the ledger as a `meter` line with `at` (start, end). Returns the reading, or null (the reason is logged).
+ */
+function readMeter(login, upstream, lg, at) {
+    const r = cp.spawnSync(process.execPath, [path.join(LIB, 'proxy.js'), '--meter', '--upstream', upstream, '--auth', login.auth, ...lg.args], { encoding: 'utf8', timeout: 45000 });
+    let m = null;
+    try { m = JSON.parse((r.stdout || '').trim().split('\n').pop()); } catch (e) { /* below */ }
+    if (!m || m.error) { note(`the plan's meter wasn't read (${at}): ${m ? m.error : `exit ${r.status}`}`); ledger({ type: 'meter-error', at, why: m ? m.error : `exit ${r.status}` }); return null; }
+    ledger(Object.assign({ type: 'meter', at }, m, { t: m.t || iso() }));
+    return m;
+}
+
+/**
  * One turn. `login` is the lane's: { auth: its auth module's path, secret: {env: NAME} or {file: PATH} or {error},
- * boxEnv: ['K=placeholder', ...] (what the CLI in the box sees in place of a login) }.
+ * boxEnv: ['K=placeholder', ...] (what the CLI in the box sees in place of a login), and optionally oneModel (the
+ * proxy forwards requests for BB_MODEL only), meter: {holdBelowLeftPct} (the plan's meter is read before and after the
+ * turn; below that much left of the window, the turn doesn't start: a `plan-limit` hold, and the runner holds the
+ * match) }.
  */
 async function turn(login) {
     const fail = (what) => { ledger({ type: 'infra', what }); note(`our side failed: ${what}`); return 75; };
@@ -102,6 +118,18 @@ async function turn(login) {
     if (cli.error) return fail(cli.error);
     if (login.secret.error) return fail(login.secret.error);
     const lg = login.secret.env ? { args: ['--token-env', login.secret.env], from: 'env' } : { args: ['--token-file', expand(login.secret.file)], from: 'file' };
+    const upstream = E.BB_CLAUDE_UPSTREAM || laneCfg.upstream || lane.upstream;
+    if (login.meter && login.secret.file) {
+        // before the turn: the window's reading goes to the ledger; a window nearly empty holds the match before any request
+        const m = readMeter(login, upstream, lg, 'start');
+        if (m && m.left_pct < login.meter.holdBelowLeftPct) {
+            ledger({ type: 'plan-limit', hold: true, code: null, why: `the window has ${m.left_pct}% left (the lane holds below ${login.meter.holdBelowLeftPct}%)`, reset_unix: null, reset: null, claim: 'five-hour window' });
+            note(`the plan's window has ${m.left_pct}% left: not starting; waiting for the runner's hold`);
+            await new Promise((r) => process.on('SIGINT', r));
+            return 0;
+        }
+        process.on('exit', () => readMeter(login, upstream, lg, 'end'));
+    }
     // The workbench image may lack librt, which the CLI needs: then the box gets the host's (same glibc required).
     const box = JSON.parse(fs.readFileSync(path.join(E.BB_SIDE, 'box.json'), 'utf8'));
     const librt = box.system && !fs.existsSync(path.join(box.system, 'usr', 'lib', 'librt.so.1'));
@@ -117,10 +145,9 @@ async function turn(login) {
     fs.rmSync(path.join(control, 'closed'), { force: true });
     fs.rmSync(sock, { force: true });
     const plog = path.join(path.dirname(E.BB_LOG), 'proxy.log');
-    const upstream = E.BB_CLAUDE_UPSTREAM || laneCfg.upstream || lane.upstream;
     const out = fs.openSync(path.join(path.dirname(E.BB_LOG), 'proxy.out'), 'a');
     const proxy = cp.spawn(process.execPath, [path.join(LIB, 'proxy.js'), '--listen', sock, '--upstream', upstream, '--auth', login.auth, ...lg.args,
-        '--ledger', E.BB_LEDGER, '--limit-usd', E.BB_LIMIT_USD, '--prices', E.BB_PRICES, '--control', control, '--log', plog, '--tools', lane.tools.join(',')],
+        '--ledger', E.BB_LEDGER, '--limit-usd', E.BB_LIMIT_USD, '--prices', E.BB_PRICES, '--control', control, '--log', plog, '--tools', lane.tools.join(','), ...(login.oneModel ? ['--model', E.BB_MODEL] : [])],
     { stdio: ['ignore', out, out] });
     // The secret (when it came as a variable) went to the proxy alone: nothing started after this line gets it.
     if (login.secret.env) delete process.env[login.secret.env];

@@ -72,8 +72,8 @@ function startProxy(name, fake, extra = {}) {
     const env = Object.assign({}, process.env, extra.tokenEnv ? { BB_CLAUDE_OAUTH_TOKEN: extra.tokenEnv } : {});
     const auth = extra.auth || path.join(ROOT, 'lanes', 'api-key', 'claude', 'auth.js');
     const child = cp.spawn(NODE, [path.join(__dirname, '..', 'proxy.js'), '--listen', sock, '--upstream', `unix:${fake.sock}`, '--auth', auth, ...login,
-        '--ledger', ledger, '--limit-usd', String(extra.usd || 1), '--prices', path.join(ROOT, 'prices', '2026-12-13.json'), '--control', path.join(dir, 'control'),
-        '--log', path.join(dir, 'proxy.log'), '--tools', 'Bash,Read,Write,Edit,Glob,Grep'], { stdio: ['ignore', 'pipe', 'pipe'], env });
+        '--ledger', ledger, '--limit-usd', String(extra.usd || 1), '--prices', path.join(ROOT, 'prices', extra.prices || '2026-12-13.json'), '--control', path.join(dir, 'control'),
+        '--log', path.join(dir, 'proxy.log'), '--tools', 'Bash,Read,Write,Edit,Glob,Grep', ...(extra.model ? ['--model', extra.model] : [])], { stdio: ['ignore', 'pipe', 'pipe'], env });
     CHILDREN.push(child);
     let err = '';
     child.stderr.on('data', (d) => { err += d; });

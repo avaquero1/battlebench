@@ -7,7 +7,10 @@
 //     variable (--token-env NAME, then removed from this process's environment). It is never logged; only the first
 //     12 hex of its sha256 are recorded. The auth module puts it on every forwarded request; whatever login the box's
 //     CLI sent is dropped first. The secret never enters the box.
-//   - Forwards only POST /v1/messages and /v1/messages/count_tokens. Everything else gets 404 (logged).
+//   - Forwards only POST /v1/messages and /v1/messages/count_tokens, under the upstream's own path (an upstream of
+//     https://host/anthropic gets /anthropic/v1/messages). Everything else gets 404 (logged).
+//   - With --model, forwards requests for that model only: a side uses its own model alone, and a request for any other
+//     (a CLI's background "small model" request) is refused and written to the ledger as `off-model`.
 //   - Refuses provider-side tools (any tool with a `type` other than "custom": web search, web fetch, code execution…),
 //     MCP servers and containers, and any client tool that isn't on the lane's list. That is our configuration failing,
 //     so it also writes an `infra` line (the turn is void).
@@ -18,13 +21,23 @@
 //     appends a `request` line to the lane's ledger: the runner prices it (src/prices.rs; prices.js here is the same).
 //   - A 429/5xx/529 or a failed connection writes an `upstream-error` line; the time until the next request is a
 //     `retry` line. When the auth module says an error is the plan's usage window (planLimit), it is a `plan-limit`
-//     line instead: the runner pauses the turn.
+//     line instead: the runner pauses the turn. When it says `hold` (the plan's window is empty), the line has
+//     `hold: true` and the runner holds the whole match until the window has room (both clocks stopped). An error
+//     inside a 200 stream (an SSE `error` event) is checked the same way.
+//   - Each request line has the model, the effort and thinking the CLI sent, its max_tokens, the model the response
+//     reports (modelReported), and the thinking tokens
+//     when the provider counts them apart (usage.output_tokens_details.thinking_tokens; they are in `output` too).
 //
 // The auth module exports `apply(headers, secret)` (sets the login headers on a request whose login headers were
-// removed) and optionally `planLimit(status, headers)` (null, or {reset_unix, claim}).
+// removed), optionally `planLimit(status, headers, error)` (null, or {reset_unix, claim, hold, why}; `error` is the
+// error body's JSON when there is one) and optionally `meter` ({path, parse(json)}: a plan's usage meter, read with
+// --meter).
 //
 // Usage: node proxy.js --listen SOCK --upstream https://…|unix:/path --auth AUTH.js (--token-file F | --token-env NAME)
-//          --ledger F --limit-usd N --prices prices.json --control DIR --log F [--tools Bash,Read,...]
+//          --ledger F --limit-usd N --prices prices.json --control DIR --log F [--tools Bash,Read,...] [--model ID]
+//        node proxy.js --meter --upstream URL --auth AUTH.js --token-file F
+//          reads the plan's meter once (GET the auth module's meter.path on the upstream's host, with the login) and
+//          prints one JSON line: the reading, or {"error": why} with exit 1. The login is never printed.
 const fs = require('fs');
 const http = require('http');
 const https = require('https');
@@ -35,8 +48,14 @@ const sock = require('./sock');
 
 function args(argv) {
     const o = {};
-    while (argv.length) { const k = argv.shift(); if (!k.startsWith('--')) throw new Error(`proxy: unknown argument ${k}`); o[k.slice(2).replace(/-([a-z])/g, (_, c) => c.toUpperCase())] = argv.shift(); }
-    for (const k of ['listen', 'upstream', 'auth', 'ledger', 'limitUsd', 'prices', 'control', 'log']) if (!o[k]) throw new Error(`proxy: need --${k.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`);
+    while (argv.length) {
+        const k = argv.shift();
+        if (!k.startsWith('--')) throw new Error(`proxy: unknown argument ${k}`);
+        if (k === '--meter') { o.meter = true; continue; }
+        o[k.slice(2).replace(/-([a-z])/g, (_, c) => c.toUpperCase())] = argv.shift();
+    }
+    const need = o.meter ? ['upstream', 'auth'] : ['listen', 'upstream', 'auth', 'ledger', 'limitUsd', 'prices', 'control', 'log'];
+    for (const k of need) if (!o[k]) throw new Error(`proxy: need --${k.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`);
     if (!o.tokenFile === !o.tokenEnv) throw new Error('proxy: need --token-file or --token-env (one of them)');
     return o;
 }
@@ -95,9 +114,15 @@ function tokensOf(u, prev = {}) {
     return t;
 }
 
-/** Reads an SSE stream chunk by chunk and keeps the usage it carries. */
+/** Thinking tokens, when a usage block counts them apart (they are part of output_tokens), else `prev`. */
+function thinkingOf(u, prev = null) {
+    const n = u && u.output_tokens_details && u.output_tokens_details.thinking_tokens;
+    return typeof n === 'number' ? n : prev;
+}
+
+/** Reads an SSE stream chunk by chunk and keeps the usage it carries (and an `error` event, if one comes). */
 function sseUsage() {
-    let buf = '', tokens = {}, stop = null, model = null;
+    let buf = '', tokens = {}, stop = null, model = null, error = null, thinking = null;
     return {
         push(chunk) {
             buf += chunk;
@@ -106,16 +131,51 @@ function sseUsage() {
                 const line = buf.slice(0, i).replace(/\r$/, ''); buf = buf.slice(i + 1);
                 if (!line.startsWith('data:')) continue;
                 let e; try { e = JSON.parse(line.slice(5).trim()); } catch (err) { continue; }
-                if (e.type === 'message_start' && e.message) { tokens = tokensOf(e.message.usage, tokens); model = e.message.model || model; }
-                else if (e.type === 'message_delta') { tokens = tokensOf(e.usage, tokens); if (e.delta && e.delta.stop_reason) stop = e.delta.stop_reason; }
+                if (e.type === 'message_start' && e.message) { tokens = tokensOf(e.message.usage, tokens); model = e.message.model || model; thinking = thinkingOf(e.message.usage, thinking); }
+                else if (e.type === 'message_delta') { tokens = tokensOf(e.usage, tokens); thinking = thinkingOf(e.usage, thinking); if (e.delta && e.delta.stop_reason) stop = e.delta.stop_reason; }
+                else if (e.type === 'error') error = e;
             }
         },
-        get: () => ({ tokens, stop, model }),
+        get: () => ({ tokens, stop, model, error, thinking }),
     };
+}
+
+/** Where the upstream is: {mod, host, port, socketPath, base (its path, without a trailing /)}. */
+function upstreamOf(u) {
+    if (u.startsWith('unix:')) return { socketPath: u.slice(5), mod: http, host: 'localhost', base: '' };
+    const x = new URL(u);
+    return { mod: x.protocol === 'https:' ? https : http, host: x.hostname, port: x.port || undefined, base: x.pathname.replace(/\/+$/, '') };
+}
+
+/** --meter: one reading of the plan's meter, printed as one JSON line. The login goes only on the request. */
+function meterMain(o) {
+    const done = (x, code) => { process.stdout.write(JSON.stringify(x) + '\n'); process.exit(code); };
+    let token;
+    try { token = o.tokenEnv ? envToken(o.tokenEnv) : readToken(o.tokenFile); } catch (e) { return done({ error: `the login can't be used: ${e.message}` }, 1); }
+    const auth = require(path.resolve(o.auth));
+    if (!auth.meter) return done({ error: 'this lane has no meter' }, 1);
+    const up = upstreamOf(o.upstream);
+    const h = { accept: 'application/json' };
+    auth.apply(h, token);
+    if (!up.socketPath) h.host = up.host;
+    const req = up.mod.request({ socketPath: up.socketPath, host: up.host, port: up.port, method: 'GET', path: auth.meter.path, headers: h, timeout: 30000 }, (res) => {
+        const b = [];
+        res.on('data', (d) => b.push(d));
+        res.on('end', () => {
+            let j;
+            try { j = JSON.parse(Buffer.concat(b).toString('utf8')); } catch (e) { return done({ error: `the meter answered ${res.statusCode}, not JSON` }, 1); }
+            if (res.statusCode !== 200) return done({ error: `the meter answered ${res.statusCode}` }, 1);
+            try { return done(Object.assign({ t: new Date().toISOString() }, auth.meter.parse(j)), 0); } catch (e) { return done({ error: `the meter's answer is not readable: ${e.message}` }, 1); }
+        });
+    });
+    req.on('timeout', () => req.destroy(new Error('timeout')));
+    req.on('error', (e) => done({ error: `the meter is unreachable (${e.code || e.message})` }, 1));
+    req.end();
 }
 
 function main() {
     const o = args(process.argv.slice(2));
+    if (o.meter) return meterMain(o);
     const iso = () => new Date().toISOString();
     const logLine = (x) => fs.appendFileSync(o.log, JSON.stringify(Object.assign({ t: iso() }, x)) + '\n');
     const ledger = (x) => fs.appendFileSync(o.ledger, JSON.stringify(Object.assign({ t: iso() }, x)) + '\n');
@@ -131,9 +191,7 @@ function main() {
     const limitUsd = +o.limitUsd;
     if (!(limitUsd >= 0)) throw new Error(`proxy: --limit-usd ${o.limitUsd} is not a number`);
     const allowed = o.tools ? o.tools.split(',') : null;
-    const up = o.upstream.startsWith('unix:') ? { socketPath: o.upstream.slice(5), mod: http, host: 'localhost' } : (() => {
-        const u = new URL(o.upstream); return { mod: u.protocol === 'https:' ? https : http, host: u.hostname, port: u.port || undefined };
-    })();
+    const up = upstreamOf(o.upstream);
     const closedFile = path.join(o.control, 'closed');
     const spent = () => prices.sumLedger(fs.readFileSync(o.ledger, 'utf8'), (m) => prices.row(P, m)).usd;
     let failedAt = null, limitWritten = false, n = 0;
@@ -159,7 +217,7 @@ function main() {
             try { j = JSON.parse(raw.toString('utf8')); } catch (e) { logLine({ id, path: p, status: 400, why: 'body is not JSON' }); return refuse(res, 400, 'invalid_request_error', 'the body is not JSON'); }
             const count = p.endsWith('count_tokens');
             const effort = (j.output_config && j.output_config.effort) || null;
-            const base = { id, path: p, model: j.model || null, effort, thinking: (j.thinking && j.thinking.type) || null };
+            const base = { id, path: p, model: j.model || null, effort, thinking: (j.thinking && j.thinking.type) || null, maxTokens: j.max_tokens || null };
             if (fs.existsSync(closedFile)) {
                 const why = fs.readFileSync(closedFile, 'utf8').trim() || 'closed';
                 logLine(Object.assign(base, { status: 400, why: `closed: ${why}` }));
@@ -171,6 +229,11 @@ function main() {
                 ledger({ type: 'blocked', why: bad });
                 ledger({ type: 'infra', what: `the proxy refused ${bad}: the lane's tool settings let it through` });
                 return refuse(res, 400, 'invalid_request_error', `refused ${bad}: provider-side tools, MCP servers and tools off the list are off in this benchmark`);
+            }
+            if (o.model && j.model !== o.model) {
+                logLine(Object.assign(base, { status: 400, why: `off-model: this side runs ${o.model}` }));
+                ledger({ type: 'off-model', model: j.model || null, count });
+                return refuse(res, 400, 'invalid_request_error', `this side runs ${o.model} only (asked: ${j.model})`);
             }
             const model = priceId(P, j.model);
             if (!model) {
@@ -197,7 +260,7 @@ function main() {
             h['accept-encoding'] = 'identity';
             h['content-length'] = raw.length;
             if (!up.socketPath) h.host = up.host;
-            const ureq = up.mod.request({ socketPath: up.socketPath, host: up.host, port: up.port, method: 'POST', path: req.url, headers: h }, (ures) => {
+            const ureq = up.mod.request({ socketPath: up.socketPath, host: up.host, port: up.port, method: 'POST', path: up.base + req.url, headers: h }, (ures) => {
                 const st = ures.statusCode;
                 const rh = Object.assign({}, ures.headers);
                 delete rh.connection; delete rh['transfer-encoding'];
@@ -210,28 +273,41 @@ function main() {
                     if (done) return; done = true;
                     const ms = Date.now() - t0;
                     if (count) { logLine(Object.assign(base, { status: st, ms, count: true })); return; }
+                    let errBody = null;
+                    if (st !== 200) { try { errBody = JSON.parse(Buffer.concat(body).toString('utf8')); } catch (e) { /* not json */ } }
+                    const sseErr = isSse ? sse.get().error : null;
+                    const planLimit = (status, err) => {
+                        const pl = auth.planLimit ? auth.planLimit(status, ures.headers, err) : null;
+                        if (!pl) return false;
+                        const reset = pl.reset_unix || null;
+                        const pline = { type: 'plan-limit', status, reset: reset ? new Date(reset * 1000).toISOString() : null, reset_unix: reset, claim: pl.claim || null };
+                        if (pl.hold) Object.assign(pline, { hold: true, code: pl.code || null, why: pl.why || null });
+                        ledger(pline);
+                        logLine(Object.assign(base, { status, ms, why: `plan window${pl.code ? ` (${pl.code})` : ''}` }));
+                        return true;
+                    };
                     if (st === 200) {
-                        let tokens = {};
-                        if (isSse) tokens = sse.get().tokens;
-                        else { try { tokens = tokensOf(JSON.parse(Buffer.concat(body).toString('utf8')).usage); } catch (e) { /* no usage */ } }
+                        let tokens = {}, thinking = null, reported = null;
+                        if (isSse) ({ tokens, thinking, model: reported } = sse.get());
+                        else { try { const r = JSON.parse(Buffer.concat(body).toString('utf8')); tokens = tokensOf(r.usage); thinking = thinkingOf(r.usage); reported = r.model || null; } catch (e) { /* no usage */ } }
+                        if (sseErr && !Object.keys(tokens).some((k) => tokens[k]) && planLimit(st, sseErr)) return;
                         const line = { type: 'request', model, effort: effort || 'none', tokens };
+                        if (base.thinking) line.thinkingSent = base.thinking;
+                        if (thinking !== null) line.thinking = thinking;
+                        if (j.max_tokens) line.maxTokens = j.max_tokens;
                         if (model !== j.model) line.modelSent = j.model;
+                        if (reported) line.modelReported = reported; // the model id the response itself gives
                         if (partial) line.partial = true;
+                        if (sseErr) line.streamError = ((sseErr.error && sseErr.error.message) || '').slice(0, 200);
                         ledger(line);
+                        if (isSse && sse.get().stop === 'max_tokens') ledger({ type: 'max-tokens', maxTokens: j.max_tokens || null, thinking });
                         if (isSse && sse.get().stop === 'refusal') ledger({ type: 'refused', why: 'the provider stopped a reply with stop_reason "refusal"' });
                         logLine(Object.assign(base, { status: st, ms, tokens, partial: !!partial }));
                         return;
                     }
-                    const pl = auth.planLimit ? auth.planLimit(st, ures.headers) : null;
-                    if (pl) {
-                        const reset = pl.reset_unix || null;
-                        ledger({ type: 'plan-limit', status: st, reset: reset ? new Date(reset * 1000).toISOString() : null, reset_unix: reset, claim: pl.claim || null });
-                        logLine(Object.assign(base, { status: st, ms, why: 'plan window' }));
-                        return;
-                    }
+                    if (planLimit(st, errBody)) return;
                     if (st === 429 || st === 529 || st >= 500) { failedAt = failedAt === null ? t0 : failedAt; ledger({ type: 'upstream-error', status: st }); }
-                    let msg = '';
-                    try { const e = JSON.parse(Buffer.concat(body).toString('utf8')); msg = (e.error && e.error.message) || ''; } catch (e) { /* not json */ }
+                    const msg = (errBody && ((errBody.error && errBody.error.message) || (errBody.base_resp && errBody.base_resp.status_msg))) || '';
                     logLine(Object.assign(base, { status: st, ms, error: msg.slice(0, 300) }));
                 };
                 ures.on('data', (d) => { if (isSse) sse.push(d.toString('utf8')); else body.push(d); res.write(d); });
@@ -268,4 +344,4 @@ function main() {
 }
 
 if (require.main === module) main();
-module.exports = { refuseBody, tokensOf, sseUsage, priceId, readToken, envToken };
+module.exports = { refuseBody, tokensOf, thinkingOf, sseUsage, priceId, readToken, envToken, upstreamOf };

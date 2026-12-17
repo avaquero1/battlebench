@@ -18,7 +18,13 @@ variables, and reads only the ledger and the lane's output.
 The contract: the lane ends the model's turn on SIGINT (the runner kills its process group 60 s later); it exits when
 the model's turn ends, with 75 when our side failed. Ledger lines: `request` (model, effort, tokens), `retry`,
 `upstream-error`, `limit`, `infra` (our side failed: the turn is void and resumed), `refused`, `plan-limit` (a plan's
-usage window: the runner pauses the turn and resumes it). A lane's `secret_env` names the variables only it gets.
+usage window: the runner pauses the turn and resumes it; with `"hold": true` the window is empty, and the runner holds
+the whole match instead, both clocks stopped, until the hook says the window has room), `meter` (a plan's meter read
+before and after a turn: `used_pct`, `left_pct`, `window_end`), `off-model` (the proxy refused a request for a model
+other than the side's). Each `request` line also has the model the response reports (`modelReported`), the
+`max_tokens` sent and, when the provider counts them apart, the `thinking` tokens. A lane's `secret_env` names the
+variables only it gets. A plan lane's `window_weight` (per model) splits a window two of its sides share: each side's
+real charge is its share of the window (`result.json` sides' `window`).
 
 ## The tool log
 
@@ -33,12 +39,14 @@ before it runs it: `{"type":"tool_use","name":"Bash","input":{"command":"…"}}`
 - **`api-key/`** (public): the CLI unmodified, on the user's own key from the environment (`ANTHROPIC_API_KEY`). The
   key goes to the lane's proxy alone; the box gets a placeholder.
 - **`plan/`** (private): a subscription. The token proxy's login scheme (`plan/claude/auth.js`), the token's making
-  (`claude setup-token`) and the plan's usage window live here. Its hook (`plan/hook/`, set as the runner's `hook`)
+  (`claude setup-token`) and the plan's usage window live here. `plan/minimax` runs MiniMax's models through Claude
+  Code against MiniMax's Anthropic-compatible API on a plan's key, with its own hook (`plan/minimax/hook/`). Its hook (`plan/hook/`, set as the runner's `hook`)
   keeps the night window, the nightly cap and a quiet machine.
 - **`test/`**: `standin`, a scripted stand-in for the runner's tests, and `metered`, the same stand-in as a lane the
   hook's meter watches (`"metered": true`). They play only on a test deal.
 - **`lib/`**: shared by the lanes: `proxy.js` (counts tokens, refuses provider-side tools and requests past the money
-  limit; the login is the lane's `auth.js`), `prices.js`, `claude-turn.js` (one Claude Code turn in the box), `sock.js`
+  limit, and with `--model` any model but the side's; forwards under the upstream's own path; the login is the lane's
+  `auth.js`, which may also say which errors are a plan's window and how to read its meter, `proxy.js --meter`), `prices.js`, `claude-turn.js` (one Claude Code turn in the box), `sock.js`
   (where a lane's unix socket goes: a socket path must fit in 107 bytes, so a deep match folder's socket goes in a short
   temp folder for the turn; a proxy that can't listen ends the turn at once, as our side's, with the reason), `box/`.
 
@@ -53,7 +61,7 @@ stdin, and reads one JSON object from stdout. Its environment is the runner's wi
 |---|---|---|---|
 | `precheck` | Before anything starts, and again every `retry_s` while it says wait (with `--wait`) | `match`, `sides` (each with `metered`), `deal` | `{"refuse": why}`: no match. `{"wait": why, "retry_s": n}`: not now (without `--wait` the runner stops). Anything else: go |
 | `meter` | When a phase with a metered side (a `plan/` lane, or a test lane with `"metered": true`) starts, then every `meter_every_s` of the deal while that side has a turn | `match`, `paused`, `paused_since_unix`, `reset_unix` (a plan 429's reset time, when its proxy saw one) | `{"hold": why}`: hold the whole match (below; `cap` is an old name for it). `{"pause": why}`: pause the metered turns. `{"ok": true}`: go on, or resume a pause. Every answer goes to the match folder's `meter.jsonl` |
-| `hold` | While the match is held, once every lane has stopped, then every `retry_s` it answers | `match`, `phase`, `why`, `held_since_unix`, `left_s` (the longest the match can still run) | `{"wait": why, "retry_s": n}`: stay held. Anything else: go on |
+| `hold` | While the match is held, once every lane has stopped, then every `retry_s` it answers | `match`, `phase`, `why`, `held_since_unix`, `left_s` (the longest the match can still run), `lane` (true: a lane's proxy saw the plan's window empty), `until_unix` (then: with no hook answer, the hold lasts until this time, the provider's reset or 5 minutes) | `{"wait": why, "retry_s": n}`: stay held. Anything else: go on |
 | `event` | A turn ended (`phase-end`, with its row), the match ended (`match-end`, with `result.json`) | `event`, `match`, and the row or the result | ignored |
 
 A pause stops both sides' clocks (design 4.2): every running turn of the phase is paused, and all resume together
