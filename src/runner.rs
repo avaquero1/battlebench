@@ -1,4 +1,4 @@
-//! The match runner (design 4.1–4.9, 5.5, 5.6; step 5 of 8.1). `battlebench match` plays one match between two sides
+//! The match runner. `battlebench match` plays one match between two sides
 //! and writes its folder. A side is a model through a lane (`lanes/<name>/`) or a house bot (`house:still`).
 //!
 //! The phases: the build, then five rounds with a break after each of the first four (design decision 1: all five
@@ -636,7 +636,7 @@ impl Runner {
         }
     }
 
-    /// The budget file `budget` reads (step 4), replaced by rename.
+    /// The budget file `budget` reads, replaced by rename.
     fn write_budget(&self, i: usize, v: &Value) {
         let d = self.sides[i].dir.join("budget");
         let tmp = d.join(".budget.json.new");

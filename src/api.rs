@@ -1,4 +1,4 @@
-//! What a controller (a Rust test bot now, a JS script from step 2) gets and returns: design 1.4 and 1.10 in integers.
+//! What a controller (a Rust test bot or a JS script in the sandbox) gets each tick and returns, in integers.
 //! Positions in milli (thousandths of a tile), headings in tenths of a degree, drive in thousandths (-1000..=1000).
 
 use crate::map::Map;
@@ -128,7 +128,7 @@ impl Reply {
     }
 }
 
-/// One tank's driver. Step 2 implements it for a JS script in the sandbox.
+/// One tank's driver: a Rust test bot, or a JS script in the sandbox (`sandbox::Script`).
 pub trait Controller {
     fn name(&self) -> String;
     fn setup(&mut self, game: &Game) -> Reply;

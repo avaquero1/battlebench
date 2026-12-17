@@ -1,4 +1,4 @@
-//! The house bots of design 4.6 (step 3), written in JS: `js/house/lib.js` (shared helpers) followed by the bot's own
+//! The house bots, written in JS: `js/house/lib.js` (shared helpers) followed by the bot's own
 //! file. Also the trick bots the tests play against `hunter` (`js/tricks/`). They run in the sandbox like any script.
 
 const LIB: &str = include_str!("../js/house/lib.js");

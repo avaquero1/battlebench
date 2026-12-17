@@ -26,6 +26,6 @@
  "rules": [
   "Reasoning (thinking) tokens are output tokens.",
   "A token kind the row has no price for (say a cache write on MiniMax) is charged at the row's input price, and the row's 'warnings' say so.",
-  "OpenAI's 272K threshold is read here as the whole prompt (input + cached input), like Anthropic's; check against a real usage report in step 7."
+  "OpenAI's 272K threshold is read here as the whole prompt (input + cached input), like Anthropic's; to be checked against a real usage report."
  ]
 }

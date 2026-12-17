@@ -1,4 +1,4 @@
-//! The `battlebench` command. Step 1 of the build: battles between Rust test bots, maps, records and the text view.
+//! The `battlebench` command: battles, maps, records, the arena, matches, series and the tools around them.
 
 use sha2::{Digest, Sha256};
 use std::io::Write as _;
@@ -205,7 +205,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
             let count = arg(rest, "--maps").map(|s| num(&s)).transpose()?.unwrap_or(50);
             let threads = arg(rest, "--threads").map(|s| num(&s)).transpose()?.unwrap_or(3) as usize;
             if threads > 3 {
-                return Err("at most 3 battles at once (step 3's machine rule)".into());
+                return Err("at most 3 battles at once".into());
             }
             let maps: Vec<u64> = match arg(rest, "--set") {
                 // map sets (mapset): their seeds, in order

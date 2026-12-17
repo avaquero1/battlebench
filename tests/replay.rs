@@ -1,4 +1,4 @@
-//! Done-when: replaying a record gives byte-identical output.
+//! Replaying a record gives byte-identical output.
 use battlebench::engine::play;
 use battlebench::map::generate;
 use battlebench::record::{files, write, Pov};

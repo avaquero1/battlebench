@@ -1,5 +1,5 @@
 //! `battlebench series`: many battles between bots in one process (the guest is compiled once), on many maps and from
-//! both sides, for tuning (step 3) and the house-bot ladder. Records are not written; each battle is one line of
+//! both sides, for tuning and the house-bot ladder. Records are not written; each battle is one line of
 //! results. At most `threads` battles run at once.
 
 use std::fmt::Write as _;

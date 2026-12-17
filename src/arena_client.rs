@@ -17,7 +17,7 @@ pub type Msg = Vec<(String, Vec<u8>)>;
 const MAGIC: &[u8; 4] = b"BBA1";
 /// The most a message may carry (a record is about 1 MB).
 pub const MAX_MSG: usize = 48 << 20;
-/// The socket the client uses when neither `--socket` nor BB_ARENA_SOCKET says otherwise (step 5's box binds it there).
+/// The socket the client uses when neither `--socket` nor BB_ARENA_SOCKET says otherwise (the match runner's box binds it there).
 pub const DEFAULT_SOCKET: &str = "/run/arena/arena.sock";
 
 pub fn write_msg(w: &mut impl Write, m: &Msg) -> std::io::Result<()> {

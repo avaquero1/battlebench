@@ -1,5 +1,5 @@
-//! Two test bots written in Rust (design 8.1, step 1), plus `chaos` for fuzzing. They exist to exercise the engine, not
-//! to be good; the house bots of step 3 are JS. Every bot here runs inside `Canonical`, so it acts only on positions
+//! Two test bots written in Rust, plus `chaos` for fuzzing. They exist to exercise the engine, not
+//! to be good; the house bots are JS (`src/house.rs`). Every bot here runs inside `Canonical`, so it acts only on positions
 //! relative to its own start.
 //!
 //! - `sentry`: stays at its start, aims straight at the enemy when it sees it and fires; walks to the middle when the

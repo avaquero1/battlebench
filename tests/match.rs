@@ -1,4 +1,4 @@
-//! Step 5's done-when for the match runner, with the scripted stand-in lane (lanes/test/standin) on both sides: one
+//! The match runner, with the scripted stand-in lane (lanes/test/standin) on both sides: one
 //! command plays a whole match (build, five rounds, four breaks), with a load-check retry, a stall, a void that is
 //! resumed, a money and a time limit, a pause and resume, and a script that fails the check twice (the previous one
 //! plays). Each side's records hold only what design 4.4 gives it. Each arena runs capped. No model is called.

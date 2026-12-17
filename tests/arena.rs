@@ -1,4 +1,4 @@
-//! Step 4's done-when for the practice arena: the scripted stand-in (tests/standin.sh) uses every command of
+//! The practice arena: the scripted stand-in (tests/standin.sh) uses every command of
 //! pack/TOOLS.md against the arena service running in its own bwrap with no network; no house bot code reaches an
 //! arena answer, a record it writes or the thin client; and `arena view` rebuilds, tick by tick, the exact view the
 //! engine gave each script.

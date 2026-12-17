@@ -1,4 +1,4 @@
-//! Done-when tests of step 2: JS scripts in the sandbox (design 2.4-2.6).
+//! JS scripts in the sandbox: budgets, soft and hard stops, memory, stack, restarts, the clock, Math.random, orders.
 use battlebench::api::*;
 use battlebench::engine::{Battle, Record};
 use battlebench::map::generate;

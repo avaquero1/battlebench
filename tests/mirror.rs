@@ -1,4 +1,4 @@
-//! Done-when: the mirror test. Swapping sides on the 180°-turned map gives the mirrored battle, tick by tick, on
+//! The mirror test: swapping sides on the 180°-turned map gives the mirrored battle, tick by tick, on
 //! generated maps and on lopsided random maps; and a frame-relative bot against itself on a fair map is an exact mirror
 //! and a draw (design 2.2).
 mod common;

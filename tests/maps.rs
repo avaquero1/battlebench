@@ -1,4 +1,4 @@
-//! Done-when: the map generator's checks pass on at least 1,000 seeds (a fuzz test), and the checks catch broken maps.
+//! The map generator's checks pass on at least 1,000 seeds (a fuzz test), and the checks catch broken maps.
 use battlebench::map::{check, generate, path_len, Map};
 use battlebench::rng::Rng;
 use battlebench::rules::Rules;

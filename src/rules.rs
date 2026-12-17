@@ -1,5 +1,5 @@
 //! The numbers of design 1.12, in the engine's integer units: positions in thousandths of a tile ("milli"), headings in
-//! tenths of a degree, speeds in milli per tick. Step 3 tuned them against the house bots (tuning.md).
+//! tenths of a degree, speeds in milli per tick. Tuned against the house bots (tuning.md).
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rules {
@@ -52,21 +52,21 @@ impl Rules {
         height: 24,
         max_ticks: 1800,
         tank_radius: 450,
-        armour: 140, // step 3: was 100 (tuning.md)
+        armour: 140, // the first draft had 100 (tuning.md)
         speed_ahead: 100,
         speed_reverse: 50,
         accel: 10,
         decel: 20,
         hull_turn: 30,
         turret_turn: 60,
-        reload: 40, // step 3: was 20 (tuning.md)
+        reload: 40, // the first draft had 20 (tuning.md)
         shell_speed: 400,
         shell_substeps: 4,
         shell_radius: 100,
         muzzle: 600,
         damage: 10,
-        zone_start: 850, // step 3: was 900
-        zone_end: 1450,  // step 3: was 1500
+        zone_start: 850, // the first draft had 900
+        zone_end: 1450,  // the first draft had 1500
         zone_final: [17_000, 9_000, 23_000, 15_000],
         zone_damage: 1,
     };

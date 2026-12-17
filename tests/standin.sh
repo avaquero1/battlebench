@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The scripted stand-in of step 4: it plays the part of a model in its box, with no model. It starts from the pack,
+# The scripted stand-in: it plays the part of a model in its box, with no model. It starts from the pack,
 # uses every command of pack/TOOLS.md, in the order a model might, and prints what it sees. tests/arena.rs runs it
 # in a fresh workspace against the arena service in its bwrap, and checks the transcript and the files.
 #

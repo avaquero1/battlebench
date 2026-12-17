@@ -1,4 +1,4 @@
-//! Step 4's done-when for the pack (design 4.3): RULES.md, API.md and TOOLS.md carry the numbers of Rules::BB1 and
+//! The pack: RULES.md, API.md and TOOLS.md carry the numbers of Rules::BB1 and
 //! Limits::BB1 (a test fails when one differs), the example script as shipped plays full battles against `still` and
 //! `wander`, no house bot code is in the pack, and summary.json carries the sandbox limits and the guest's hash.
 use std::path::PathBuf;
@@ -57,7 +57,7 @@ fn rules_md_has_the_numbers_of_bb1() {
     ] {
         assert!(rules.contains(&phrase), "RULES.md lacks {phrase:?} (Rules::BB1)");
     }
-    // the draft numbers that step 3 changed must be gone
+    // the first draft's numbers, changed by the tuning, must be gone
     for stale in ["100 armour", "**20 ticks**", "tick 900", "1,500", "10 million", "500 million", "path between"] {
         assert!(!rules.contains(stale), "RULES.md still says {stale:?}");
     }

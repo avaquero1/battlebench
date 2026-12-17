@@ -27,7 +27,7 @@ pub struct MapStats {
     pub centre_block: bool,
 }
 
-/// The numbers of the map recipe (design 3.1) and its checks (3.2). Step 3 tunes them; `Recipe::BB1` is what `generate`
+/// The numbers of the map recipe and its checks, tuned against the house bots (tuning.md); `Recipe::BB1` is what `generate`
 /// and `check` use.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Recipe {
@@ -39,7 +39,7 @@ pub struct Recipe {
 }
 
 impl Recipe {
-    // step 3: the cover band was 11-19%; the recipe never makes more than about 15% (tuning.md)
+    // cover 11-16%: the first band was 11-19%, but the recipe never makes more than about 15% (tuning.md)
     pub const BB1: Recipe = Recipe { pieces: (7, 10), centre_block: (1, 2), cover: (110, 160), open: (300, 600), path_min: 30 };
 
     /// This recipe with some numbers changed, for tuning: `"pieces=9-12,centre=1/2,cover=110-190,open=300-600,path=30"`.
@@ -285,7 +285,7 @@ fn draw(rules: &Rules, recipe: &Recipe, rng: &mut Rng) -> Map {
     m
 }
 
-/// The map of a seed: the first draw of the seed's stream that passes every check (design 3.1, step 6).
+/// The map of a seed: the first draw of the seed's stream that passes every check.
 pub fn generate(rules: &Rules, seed: u64) -> Map {
     generate_with(rules, &Recipe::BB1, seed)
 }

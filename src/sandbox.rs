@@ -36,7 +36,7 @@ pub struct Limits {
 
 impl Limits {
     pub const BB1: Limits = Limits {
-        // Calibrated in step 2 (sandbox.md): one full-arena path search costs about 47 M ops (about 4 ms here), so
+        // Calibrated (sandbox.md): one full-arena path search costs about 47 M ops (about 4 ms here), so
         // the design's draft of 10 M didn't buy one. 100 M buys two, with room for the rest of a tick.
         tick_ops: 100_000_000,
         setup_ops: 2_000_000_000,

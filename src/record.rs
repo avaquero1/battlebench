@@ -153,7 +153,7 @@ pub fn summary_json(rec: &Record, pov: Pov) -> String {
         s.push('}');
     }
     s.push('}');
-    // the sandbox the scripts ran in (step 4): a record made under other limits or another guest won't replay the same
+    // the sandbox the scripts ran in: a record made under other limits or another guest won't replay the same
     write!(s, ",\"sandbox\":{},\"canary\":{}}}", crate::sandbox::Limits::BB1.to_json(), json_str(CANARY)).unwrap();
     s
 }

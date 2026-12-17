@@ -622,7 +622,7 @@ fn mins(s: f64) -> String {
     format!("{} min {:02} s", s / 60, s % 60)
 }
 
-/// The budget file is written by the match runner (step 5): `{"phase", "time_limit_s", "time_used_s" or
+/// The budget file is written by the match runner: `{"phase", "time_limit_s", "time_used_s" or
 /// "started_unix", "money_used_usd", "money_limit_usd"}`.
 pub fn budget_text(v: &Value, now_unix: f64) -> String {
     let phase = v["phase"].as_str().unwrap_or("?");
