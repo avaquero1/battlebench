@@ -337,3 +337,25 @@ fn lines_changed_counts_like_a_diff() {
     assert_eq!(lines_changed("a\nb\nc\nd\n", "a\nc\nd\ne\nf\n"), (2, 1));
     assert_eq!(lines_changed("x\n", "y\n"), (1, 1));
 }
+
+#[test]
+fn a_live_page_counts_a_retrys_money_once_and_says_the_check_failed_twice() {
+    let dir = in_progress("live-retry", 2);
+    let phases = dir.join("sides/A/phases");
+    let main_path = phases.join("break-1/phase.json");
+    let mut main: Value = serde_json::from_str(&std::fs::read_to_string(&main_path).unwrap()).unwrap();
+    main["check"]["ok"] = false.into();
+    std::fs::write(&main_path, main.to_string()).unwrap();
+    // the retry's row holds the phase's money so far, the main turn's included
+    let mut retry = main.clone();
+    retry["turn"] = "retry".into();
+    retry["ledger"]["usd"] = (main["ledger"]["usd"].as_f64().unwrap() + 0.05).into();
+    std::fs::create_dir_all(phases.join("break-1-retry")).unwrap();
+    std::fs::write(phases.join("break-1-retry/phase.json"), retry.to_string()).unwrap();
+    let (_, d) = battlebench::viewer::match_page(&dir).unwrap();
+    let build: Value = serde_json::from_str(&std::fs::read_to_string(phases.join("build/phase.json")).unwrap()).unwrap();
+    let paid = build["ledger"]["usd"].as_f64().unwrap() + retry["ledger"]["usd"].as_f64().unwrap();
+    assert!((d["sides"][0]["usd"].as_f64().unwrap() - paid).abs() < 1e-3, "{} against {paid}", d["sides"][0]["usd"]);
+    let flags = d["sides"][0]["flags"].to_string();
+    assert!(flags.contains("break-1: kept the previous script (the hand-in failed the check twice)"), "{flags}");
+}

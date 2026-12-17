@@ -494,7 +494,7 @@ pub fn side_running(dir: &Path, res: &Value, slot: &str) -> Running {
         let k = round["round"].as_i64().unwrap_or(0);
         let tank = if round["west"].as_str() == Some(slot) { "west" } else { "east" };
         // every battle of the round
-        for rec in crate::viewer::battle_dirs(dir, k) {
+        for rec in crate::viewer::battle_dirs(dir, k).unwrap_or_default() {
             let Ok(csv) = std::fs::read_to_string(dir.join(format!("{rec}/orders.csv"))) else { continue };
             r.add(&running(&csv, tank));
         }
