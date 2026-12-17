@@ -598,7 +598,8 @@ impl Runner {
         let threads = caps["threads"].as_u64().unwrap_or(4).to_string();
         let mut c;
         if caps["how"] == "systemd" {
-            let unit = format!("bb-arena-{}-{}", self.id, SIDE_NAMES[i]);
+            // a part of its own per run: two runs of the same match id (two checkouts' tests) must not share a scope name
+            let unit = format!("bb-arena-{}-{}-{:08x}", self.id, SIDE_NAMES[i], random_u64() as u32);
             c = Command::new("systemd-run");
             c.args(["--user", "--scope", "--quiet", "--collect", &format!("--unit={unit}")]);
             c.arg("-p").arg(format!("CPUQuota={}%", caps["cpu_quota_pct"]));
@@ -615,13 +616,10 @@ impl Runner {
         self.clean_env(&mut c, &[]);
         let child = c.spawn().map_err(|e| format!("the arena of side {}: {e}", SIDE_NAMES[i]))?;
         self.sides[i].arena = Some(child);
-        let t0 = Instant::now();
-        while !sock.exists() {
-            if t0.elapsed() > Duration::from_secs(20) || self.sides[i].arena.as_mut().is_some_and(|c| c.try_wait().ok().flatten().is_some()) {
-                return Err(format!("the arena of side {} didn't start (logs/arena.log)", SIDE_NAMES[i]));
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        let limit = self.cfg.v.pointer("/arena/start_s").and_then(Value::as_f64).unwrap_or(ARENA_START_S);
+        let child = self.sides[i].arena.as_mut().expect("the arena child was just stored");
+        wait_for_socket(&sock, child, &d.join("logs/arena.log"), Duration::from_secs_f64(limit))
+            .map_err(|e| format!("the arena of side {} didn't start: {e}", SIDE_NAMES[i]))?;
         let pid = self.sides[i].arena.as_ref().map(|c| c.id()).unwrap_or(0);
         let seen = cgroup_limits(pid);
         self.log(&format!("side {}: arena up (pid {pid}, caps {}: {seen})", SIDE_NAMES[i], caps["how"]));
@@ -1593,6 +1591,33 @@ pub fn cgroup_limits(pid: u32) -> Value {
     let d = Path::new("/sys/fs/cgroup").join(path.trim_start_matches('/'));
     let r = |f: &str| std::fs::read_to_string(d.join(f)).ok().map(|s| s.trim().to_string());
     json!({"cgroup": path.rsplit('/').next(), "cpu.max": r("cpu.max"), "memory.max": r("memory.max"), "memory.swap.max": r("memory.swap.max")})
+}
+
+/// How long the runner waits for an arena's socket by default (config `arena.start_s`). The arena loads its VM and starts
+/// in a scope first; on a loaded machine (load 11 on 12 threads) that took longer than the 20 s this used to be.
+const ARENA_START_S: f64 = 120.0;
+
+/// Waits until `sock` exists, for at most `limit`. A process that has exited is reported at once, with its status and the
+/// end of its log; one that is still running when the time is up is reported with the time and the machine's load, so a
+/// slow machine and a broken arena read differently.
+pub fn wait_for_socket(sock: &Path, child: &mut Child, log: &Path, limit: Duration) -> Result<(), String> {
+    let t0 = Instant::now();
+    let tail = || {
+        let text = std::fs::read_to_string(log).unwrap_or_default();
+        let lines: Vec<&str> = text.lines().rev().take(5).collect();
+        if lines.is_empty() { "its log is empty".to_string() } else { format!("the end of its log: {}", lines.into_iter().rev().collect::<Vec<_>>().join(" | ")) }
+    };
+    while !sock.exists() {
+        if let Ok(Some(st)) = child.try_wait() {
+            return Err(format!("it exited with {st} before it made its socket; {}", tail()));
+        }
+        if t0.elapsed() > limit {
+            let load = std::fs::read_to_string("/proc/loadavg").ok().and_then(|l| l.split_whitespace().next().map(String::from)).unwrap_or("?".into());
+            return Err(format!("no socket after {:.0} s, and it is still running (machine load {load}); {}", limit.as_secs_f64(), tail()));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(())
 }
 
 /// How long a hold from a lane waits for the plan's window when neither the provider nor a hook says when it has room.
