@@ -56,7 +56,7 @@ pub const GLOSSARY: &[(&str, &str, &str)] = &[
     ("dealt", "Damage dealt",
      "The sum of the damage of the tank's hits on the enemy, in armour points (a hit takes 10 armour, pack/RULES.md)."),
     ("taken", "Damage taken",
-     "The sum of the damage of the enemy's hits on the tank, and apart from it the zone damage. Armour at the start of a round minus armour left equals shell damage taken plus zone damage."),
+     "The sum of the damage of the enemy's hits on the tank, and apart from it the zone damage. Each hit counts its full 10 and each zone tick its 1, also when the tank had less armour left (the last hit on a tank with 3 left, the zone in the tick a hit destroyed it), so armour at the start minus armour left can be a few points less than shell damage taken plus zone damage."),
     ("armour", "Armour left",
      "Armour in the last tick's row of ticks.csv. Over the match: the sum over the rounds, with the start armour of each round beside it."),
     ("enemy_accuracy", "Enemy accuracy against it",

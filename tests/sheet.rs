@@ -62,6 +62,22 @@ fn played() -> &'static (PathBuf, PathBuf, PathBuf) {
     })
 }
 
+/// The damage to `tank` in one battle's record that took no armour. Each hit and zone event says its damage and the
+/// armour after it (never below 0), so what it took is the armour before minus the armour after.
+fn past_zero(battle: &Path, tank: &str) -> i64 {
+    let mut armour = json(&battle.join("map.json"))["rules"]["armour"].as_i64().unwrap();
+    let text = std::fs::read_to_string(battle.join("events.jsonl")).unwrap();
+    let mut sum = 0;
+    for e in text.lines().map(|l| serde_json::from_str::<Value>(l).unwrap()) {
+        if matches!(e["type"].as_str(), Some("hit" | "zone")) && e["tank"] == tank {
+            let after = e["armour"].as_i64().unwrap();
+            sum += e["damage"].as_i64().unwrap() - (armour - after);
+            armour = after;
+        }
+    }
+    sum
+}
+
 fn f64_of(v: &Value) -> f64 {
     v.as_f64().unwrap()
 }
@@ -137,9 +153,11 @@ fn the_numbers_agree_with_the_records_own_summaries() {
             let band = |b: &str, f: &str| sh["by_range"][b][f].as_i64().unwrap();
             assert_eq!(["close", "mid", "far"].iter().map(|b| band(b, "shots")).sum::<i64>(), sh["shots"].as_i64().unwrap());
             assert_eq!(["close", "mid", "far"].iter().map(|b| band(b, "hits")).sum::<i64>(), sh["hits"].as_i64().unwrap());
-            // armour at the start minus armour left is the damage taken, shells and zone
+            // armour at the start minus armour left is the damage taken, shells and zone, less the damage that met no
+            // armour (a shell on a tank with less than 10 left, the zone in the tick a shell destroyed it)
             let dm = &s["damage"];
-            assert_eq!(dm["armour_start"].as_i64().unwrap() - dm["armour_left"].as_i64().unwrap(), dm["taken"].as_i64().unwrap() + dm["zone"].as_i64().unwrap(), "round {} {tank}", k + 1);
+            let past_zero: i64 = (1..=3).map(|b| past_zero(&dir.join(format!("rounds/{}/{b}", k + 1)), tank)).sum();
+            assert_eq!(dm["armour_start"].as_i64().unwrap() - dm["armour_left"].as_i64().unwrap(), dm["taken"].as_i64().unwrap() + dm["zone"].as_i64().unwrap() - past_zero, "round {} {tank}", k + 1);
             // what one side dealt the other took, and defence is the other side's shooting
             let o = &r[["B", "A"][if slot == "A" { 0 } else { 1 }]];
             assert_eq!(dm["dealt"], o["damage"]["taken"]);
@@ -228,8 +246,8 @@ fn nothing_is_fetched_and_the_page_is_small() {
 /// The sheet of a fixed match, as it was made when this test was written: the stand-in against `still` (seed 7), with a
 /// fixed start and end time, one clock for each side and one machine description. A change to the sheet (src/sheet.rs,
 /// viewer/sheet.*) changes this on purpose; then take the new hashes from the failure message.
-const FIXTURE_JSON_SHA256: &str = "d19067e09421a42c94055ac3981099a24998021d62f9b73aade809b2e029f995";
-const FIXTURE_PAGE_SHA256: &str = "f07116823271e59847f60a336d5328583897c748b27e98b968670a138a77b64c";
+const FIXTURE_JSON_SHA256: &str = "86d281168a496344fadfb4150f62167b487af3cdd14f487efdcba3c9f0028903";
+const FIXTURE_PAGE_SHA256: &str = "896dd3cfcf3024397607b5d3ac9c8b1c0fe33ba1cb3c4941d0ca87f522948867";
 
 #[test]
 fn the_sheet_of_a_fixed_match_is_as_it_was() {

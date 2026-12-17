@@ -1,6 +1,7 @@
 //! Fuzzing the engine: random orders (out of range, failing replies, floods of log and marks) on random maps never
 //! crash it, and its invariants hold every tick.
 mod common;
+use battlebench::engine::Ev;
 use battlebench::geom::{circle_hits_wall, dist2};
 use battlebench::map::{generate, scramble};
 use battlebench::rules::Rules;
@@ -46,4 +47,30 @@ fn random_orders_never_break_the_rules() {
         }
     }
     assert_eq!(battles, 900);
+}
+
+/// A hit and a zone tick are recorded at their full damage, with the armour after them (never below 0). Damage can meet
+/// no armour: a shell on a tank with 3 left, then the zone in the same tick. So armour lost is the sum of each event's
+/// armour before minus after, not of its damage; the stat sheet's numbers and tests/sheet.rs count it this way. Seed 155
+/// is pinned because it has both.
+#[test]
+fn damage_past_zero_is_recorded_but_takes_no_armour() {
+    let rec = battlebench::engine::play(&R, &generate(&R, 155 * 13 + 5), ["seeker", "chaos"], 155, 1).unwrap();
+    let (mut armour, mut damage, mut past) = (R.armour, 0, vec![]);
+    for e in &rec.events {
+        let (kind, d, after) = match e.ev {
+            Ev::Hit { tank: 1, damage, armour, .. } => ("hit", damage, armour),
+            Ev::Zone { tank: 1, damage, armour } => ("zone", damage, armour),
+            _ => continue,
+        };
+        assert!(after >= 0 && after <= armour, "{kind} at tick {}", e.tick);
+        if d != armour - after {
+            past.push((kind, e.tick, armour, after));
+        }
+        damage += d;
+        armour = after;
+    }
+    assert_eq!(past, [("hit", 1045, 3, 0), ("zone", 1045, 0, 0)]);
+    assert_eq!((damage, armour, rec.ticks.last().unwrap().tanks[1].armour), (R.armour + 8, 0, 0));
+    assert_eq!(rec.result.as_ref().map(|r| (r.winner, r.how)), Some((Some(0), "destroyed")));
 }
