@@ -48,6 +48,34 @@ fn a_changed_record_is_caught() {
 }
 
 #[test]
+fn a_battle_with_side_views_is_checked_whole() {
+    // `battle --sides --secret-map` as a match round writes it: the neutral record, and each side's view without the
+    // map seed. replay makes all 30 files again; a changed side file, a lost one and an extra one each fail by name.
+    let rules = Rules::BB1;
+    let map = generate(&rules, 9);
+    let rec = play(&rules, &map, ["seeker", "sentry"], 9, 2).unwrap();
+    let dir = tmp("replay-sides");
+    write(&dir, &rec, Pov::Neutral).unwrap();
+    let mut side = rec.clone();
+    side.map.seed = None;
+    for (slot, s) in ["west", "east"].into_iter().enumerate() {
+        write(&dir.join(s), &side, Pov::Side(slot)).unwrap();
+    }
+    let res = replay(&dir).unwrap();
+    assert_eq!(res.len(), 30);
+    assert!(res.iter().all(|r| r.1), "{res:?}");
+    let bad = |res: Vec<(String, bool)>| res.into_iter().filter(|r| !r.1).map(|r| r.0).collect::<Vec<_>>();
+    let p = dir.join("east/summary.md");
+    let old = std::fs::read(&p).unwrap();
+    std::fs::write(&p, [old.as_slice(), b"x"].concat()).unwrap();
+    assert_eq!(bad(replay(&dir).unwrap()), ["east/summary.md"]);
+    std::fs::write(&p, &old).unwrap();
+    std::fs::remove_file(dir.join("west/orders.csv")).unwrap();
+    std::fs::write(dir.join("west/notes.txt"), "x").unwrap();
+    assert_eq!(bad(replay(&dir).unwrap()), ["west/orders.csv (missing)", "west/notes.txt (not made by the runner)"]);
+}
+
+#[test]
 fn side_views_hide_the_enemys_private_data() {
     let rules = Rules::BB1;
     let map = generate(&rules, 11);

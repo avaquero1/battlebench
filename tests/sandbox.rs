@@ -79,7 +79,9 @@ fn a_js_battle_replays_byte_identical() {
         std::fs::create_dir_all(dir.join("scripts")).unwrap();
         std::fs::write(dir.join("scripts").join(format!("{side}.js")), &src).unwrap();
         let res = replay(&dir).unwrap();
-        assert_eq!(res.len(), 10);
+        // the ten files of the record, and the script beside it (checked by its hash)
+        assert_eq!(res.len(), 11);
+        assert!(res.contains(&(format!("scripts/{side}.js"), true)), "{res:?}");
         for (name, same) in &res {
             assert!(same, "seed {seed}: {name} differs on replay");
         }

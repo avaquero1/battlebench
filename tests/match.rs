@@ -83,7 +83,8 @@ fn a_whole_match_with_stand_ins_on_both_sides() {
         let seeds: std::collections::BTreeSet<u64> = (1..=3).map(|b| json(&out.join(format!("rounds/{k}/{b}/summary.json")))["seed"].as_u64().unwrap()).collect();
         assert_eq!(seeds.len(), 3, "round {k}: each battle has its own seed");
         let o = Command::new(env!("CARGO_BIN_EXE_battlebench")).arg("replay").arg(out.join(format!("rounds/{k}"))).output().unwrap();
-        assert!(o.status.success() && String::from_utf8_lossy(&o.stdout).matches("identical: ").count() == 3, "{}", String::from_utf8_lossy(&o.stderr));
+        // three battles and the round's own files
+        assert!(o.status.success() && String::from_utf8_lossy(&o.stdout).matches("identical: ").count() == 4, "{}", String::from_utf8_lossy(&o.stderr));
     }
     let phases = |s: &str| r["sides"][s]["phases"].as_array().unwrap().clone();
     let row = |s: &str, ph: &str, turn: &str| phases(s).into_iter().find(|p| p["phase"] == ph && p["turn"] == turn).unwrap_or_else(|| panic!("{s} {ph} {turn}"));
@@ -283,4 +284,77 @@ fn a_round_goes_to_more_battle_points() {
     // the side's summary.md: after the round west leads 2-0, east starts round 3
     let md = battlebench::runner::round_md(&r, Some(1));
     assert!(md.contains("Match: you 0, the enemy 2. Round 3: you start west."), "{md}");
+    // a win, a loss and a draw: 1½ each, a drawn round, which counts for neither side
+    let r = round_summary(2, 5, [1, 0], &[battle(Some("west")), battle(Some("east")), battle(None)]);
+    assert_eq!((r["result"]["winner"].clone(), r["result"]["points"].clone()), (Value::Null, serde_json::json!({"west": "1.5", "east": "1.5"})));
+    assert!(battlebench::runner::round_md(&r, None).contains("A draw on points (west 1.5, east 1.5)."));
+    assert!(round_sentence(&r, 0).starts_with("a draw on points, 1.5 to 1.5."));
+    assert!(battlebench::runner::round_md(&r, Some(0)).contains("Match: you 1, the enemy 0."), "the score stays as it was");
+}
+
+/// A house match of two `still` bots (deal bb1), played once for the tests below. Two still bots are the same script
+/// on a map that is the same turned 180°, so every battle is a draw (both destroyed by the zone in the same tick).
+fn still_match() -> &'static PathBuf {
+    static M: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    M.get_or_init(|| play_deal("house:still", "house:still", "still-v-still", "bb1").0)
+}
+
+#[test]
+fn a_round_and_a_match_level_on_points_are_draws() {
+    let out = still_match();
+    let r = json(&out.join("result.json"));
+    // all rounds level on points (1½ to 1½) are drawn rounds; a match level on rounds won (0 to 0) is a draw
+    assert_eq!((r["winner"].as_str(), r["score"].clone()), (Some("draw"), serde_json::json!({"A": 0, "B": 0})), "{r:#}");
+    for k in 1..=5 {
+        let round = json(&out.join(format!("rounds/{k}/summary.json")));
+        assert_eq!(round["result"]["winner"], Value::Null, "round {k}");
+        assert_eq!(round["result"]["points"], serde_json::json!({"west": "1.5", "east": "1.5"}), "round {k}");
+        let md = std::fs::read_to_string(out.join(format!("rounds/{k}/summary.md"))).unwrap();
+        assert!(md.contains("A draw on points (west 1.5, east 1.5)."), "{md}");
+    }
+    let md = std::fs::read_to_string(out.join("summary.md")).unwrap();
+    assert!(md.contains("A 0 : 0 B"), "{md}");
+}
+
+#[test]
+fn replay_checks_every_file_of_a_round() {
+    let round = still_match().join("rounds/2");
+    let replay = |dir: &Path| {
+        let o = Command::new(env!("CARGO_BIN_EXE_battlebench")).arg("replay").arg(dir).env("BB_QUIET", "1").output().unwrap();
+        (o.status.success(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
+    };
+    let (ok, said) = replay(&round);
+    assert!(ok && said.contains("battle 1: identical: 32 files") && said.contains("round: identical: 2 files (summary.json, summary.md)"), "{said}");
+    // one changed byte in each kind of file, a missing file and a file the runner doesn't write: each fails by name
+    let cases: [(&str, &str); 7] = [
+        ("3/east/summary.md", "battle 3: different: east/summary.md"),
+        ("1/west/ticks.csv", "battle 1: different: west/ticks.csv"),
+        ("2/events.jsonl", "battle 2: different: events.jsonl"),
+        ("1/scripts/east.js", "1/scripts/east.js is not the script still:"),
+        ("summary.md", "round: different: summary.md"),
+        ("summary.json", "round: different: summary.json"),
+        ("2/east/my-log.txt", "battle 2: different: east/my-log.txt (missing)"),
+    ];
+    let copy = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("replay-round");
+    for (file, want) in cases {
+        let _ = std::fs::remove_dir_all(&copy);
+        let o = Command::new("cp").arg("-a").arg(&round).arg(&copy).status().unwrap();
+        assert!(o.success());
+        let p = copy.join(file);
+        if want.ends_with("(missing)") {
+            std::fs::remove_file(&p).unwrap();
+        } else {
+            let mut b = std::fs::read(&p).unwrap();
+            let i = b.len() / 2;
+            b[i] ^= 1;
+            std::fs::write(&p, b).unwrap();
+        }
+        let (ok, said) = replay(&copy);
+        assert!(!ok && said.contains(want), "{file}: {said}");
+    }
+    let _ = std::fs::remove_dir_all(&copy);
+    Command::new("cp").arg("-a").arg(&round).arg(&copy).status().unwrap();
+    std::fs::write(copy.join("1/west/extra.txt"), "x").unwrap();
+    let (ok, said) = replay(&copy);
+    assert!(!ok && said.contains("battle 1: different: west/extra.txt (not made by the runner)"), "{said}");
 }
