@@ -88,6 +88,8 @@ struct Answer {
     code: i32,
     outdir: Option<String>,
     files: Vec<(String, Vec<u8>)>,
+    /// Practice battles this request played (the service logs them; the season report counts them, design 5.3).
+    played: u64,
 }
 
 impl Answer {
@@ -234,6 +236,11 @@ impl Arena {
 
     /// Answers one request. Errors become exit code 1 with the message.
     pub fn handle(&self, req: &Msg) -> Msg {
+        self.handle_counted(req).0
+    }
+
+    /// The same, with the number of battles the request played.
+    fn handle_counted(&self, req: &Msg) -> (Msg, u64) {
         let mut r = Req { args: vec![], files: HashMap::new() };
         for (k, v) in req {
             if k == "arg" {
@@ -257,8 +264,10 @@ impl Arena {
             c => Err(format!("unknown arena command {c:?}\n{HELP}")),
         };
         let mut m: Msg = vec![];
+        let mut played = 0;
         match res {
             Ok(a) => {
+                played = a.played;
                 m.push(("code".into(), a.code.to_string().into_bytes()));
                 m.push(("out".into(), a.out.into_bytes()));
                 if let Some(d) = a.outdir {
@@ -273,7 +282,7 @@ impl Arena {
                 m.push(("err".into(), format!("arena {cmd}: {e}").into_bytes()));
             }
         }
-        m
+        (m, played)
     }
 
     fn check(&self, req: &Req) -> Result<Answer, String> {
@@ -371,7 +380,7 @@ impl Arena {
         let mut out = format!("battle: you ({}) against {} on practice map {map_seed}, round {round}\n", SIDES[slot], req.arg("--vs").unwrap_or_default());
         out += &record::summary_md(&rec, pov);
         out += &format!("Record: {dir}/ ({})\n", if pov == Pov::Neutral { "both sides' details: west and east are both your files" } else { "your side's view" });
-        Ok(Answer { out, code: 0, outdir: Some(dir), files: record_files(&rec, pov, scripts) })
+        Ok(Answer { out, code: 0, outdir: Some(dir), files: record_files(&rec, pov, scripts), played: 1 })
     }
 
     fn ghost(&self, req: &Req) -> Result<Answer, String> {
@@ -393,7 +402,7 @@ impl Arena {
         let mut out = format!("ghost: you ({}) against the enemy's recorded path from round {k}, on that round's map\n", SIDES[slot]);
         out += &record::summary_md(&rec, Pov::Side(slot));
         out += &format!("Record: {dir}/ (your side's view)\n");
-        Ok(Answer { out, code: 0, outdir: Some(dir), files: record_files(&rec, Pov::Side(slot), [None, None]) })
+        Ok(Answer { out, code: 0, outdir: Some(dir), files: record_files(&rec, Pov::Side(slot), [None, None]), played: 1 })
     }
 
     fn series(&self, req: &Req) -> Result<Answer, String> {
@@ -499,7 +508,7 @@ impl Arena {
         if !lost_on.is_empty() {
             s += &format!("lost on maps: {}\n", lost_on.join(", "));
         }
-        Ok(Answer::text(s))
+        Ok(Answer { played: total, ..Answer::text(s) })
     }
 
     fn show(&self, req: &Req) -> Result<Answer, String> {
@@ -581,7 +590,7 @@ impl Arena {
     pub fn serve(self: Arc<Self>, socket: &Path) -> std::io::Result<()> {
         let _ = std::fs::remove_file(socket);
         let listener = std::os::unix::net::UnixListener::bind(socket)?;
-        eprintln!("arena: listening on {} ({} battles at once, {} ticks a second each)", socket.display(), self.max, self.tick_rate);
+        eprintln!("arena: listening on {} ({} battles at once, {} ticks a second each); counts practice battles", socket.display(), self.max, self.tick_rate);
         for stream in listener.incoming() {
             let mut stream = match stream {
                 Ok(s) => s,
@@ -591,7 +600,13 @@ impl Arena {
             std::thread::spawn(move || {
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
                 let answer = match read_msg(&mut stream) {
-                    Ok(req) => me.handle(&req),
+                    Ok(req) => {
+                        let (m, played) = me.handle_counted(&req);
+                        if played > 0 {
+                            eprintln!("arena: played {played} {}", if played == 1 { "battle" } else { "battles" });
+                        }
+                        m
+                    }
                     Err(e) => vec![("code".into(), b"1".to_vec()), ("err".into(), format!("arena: a bad request: {e}").into_bytes())],
                 };
                 let _ = write_msg(&mut stream, &answer);
