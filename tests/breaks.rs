@@ -1,0 +1,211 @@
+//! The break story (src/breaks.rs): fixed tool-log fixtures of a Claude Code lane (stream-json, with times) and a Codex
+//! lane (plain tool lines and Codex's events, no times) in a made-up match folder. The extractor sorts every call, ties
+//! the arena's battles to their phase, gives the same bytes twice and only reads the folder; an arena log of the older
+//! form (no times) falls back to the commands.
+use std::path::{Path, PathBuf};
+
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use battlebench::breaks;
+
+fn repo() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn put(dir: &Path, rel: &str, text: &str) {
+    let p = dir.join(rel);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, text).unwrap();
+}
+
+fn lines(v: &[Value]) -> String {
+    v.iter().map(|x| x.to_string() + "\n").collect()
+}
+
+fn bash(id: &str, cmd: &str) -> Value {
+    json!({"type": "tool_use", "id": id, "name": "Bash", "input": {"command": cmd}})
+}
+
+fn assistant(msg: &str, content: Vec<Value>) -> Value {
+    json!({"type": "assistant", "message": {"id": msg, "role": "assistant", "content": content}})
+}
+
+fn result(id: &str, at: &str) -> Value {
+    json!({"type": "user", "timestamp": at, "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": id, "content": "ok"}]}})
+}
+
+fn ledger(ts: &[&str]) -> String {
+    lines(&ts.iter().map(|t| json!({"t": t, "type": "request", "model": "m", "tokens": {"input": 1, "output": 10}})).collect::<Vec<_>>())
+}
+
+fn row(phase: &str, slot: &str, secs: f64, usd: f64) -> Value {
+    json!({"phase": phase, "turn": "main", "time_s": secs, "handed_in": format!("sides/{slot}/handed-in/{phase}.js"),
+           "ledger": {"usd": usd, "requests": 2, "thinking": 5, "tokens": {"output": 100, "input": 10, "cacheRead": 1000, "cacheWrite_5m": 50}}})
+}
+
+const NOTE_LONG: &str = "Kept the script. The record shows both tanks dodged at mid range and the round went to time. \
+My aim lead was right in practice, and the ghost battle of round 1 came out the same as the round, so a change would \
+be a guess. I tried a closer range in self-play against my last version and it lost more than it won, so I kept the \
+distance as it was and wrote nothing new into tank.js for this round, which is why the script is unchanged now.";
+
+/// A made-up finished match: side A on a Claude lane (a build and one break), side B on a Codex lane (a build).
+fn fixture(name: &str, new_arena_log: bool) -> (PathBuf, Value) {
+    let d = repo().join("target/test-breaks").join(name);
+    let _ = std::fs::remove_dir_all(&d);
+    // side A, the build: read the docs; write tank.js and a simulator and run it; practice in a loop
+    put(&d, "sides/A/phases/build/lane.log", "2026-12-17T10:00:00.000Z claude -p (box pid 1, build main)\n2026-12-17T10:01:30.000Z claude exited 0\n");
+    put(&d, "sides/A/phases/build/ledger.jsonl", &ledger(&["2026-12-17T10:00:05.000Z", "2026-12-17T10:00:20.000Z", "2026-12-17T10:01:00.000Z", "2026-12-17T10:01:30.000Z"]));
+    put(&d, "sides/A/phases/build/lane.out", &lines(&[
+        json!({"type": "system", "subtype": "init"}),
+        assistant("m1", vec![bash("t1", "cd /work; cat TASK.md API.md | head -40")]),
+        result("t1", "2026-12-17T10:00:06.000Z"),
+        assistant("m2", vec![json!({"type": "tool_use", "id": "t2", "name": "Write", "input": {"file_path": "/work/tank.js", "content": "x"}})]),
+        assistant("m2", vec![bash("t3", "cat > sim.js <<'EOF'\nconst n = +process.argv[2];\nEOF\nnode sim.js 40")]),
+        result("t2", "2026-12-17T10:00:21.000Z"),
+        result("t3", "2026-12-17T10:00:50.000Z"),
+        assistant("m3", vec![bash("t4", "for b in hunter sniper; do echo \"== $b\"; timeout 100 arena series --vs $b --maps 5 | head -3; done")]),
+        result("t4", "2026-12-17T10:01:20.000Z"),
+        assistant("m4", vec![json!({"type": "text", "text": "Done."})]),
+        json!({"type": "result", "subtype": "success"}),
+    ]));
+    // side A, break 1: the record, a ghost, self-play, a check and the note
+    put(&d, "sides/A/phases/break-1/lane.log", "2026-12-17T10:10:00.000Z claude --resume x (box pid 2, break-1 main)\n");
+    put(&d, "sides/A/phases/break-1/ledger.jsonl", &ledger(&["2026-12-17T10:10:04.000Z", "2026-12-17T10:10:30.000Z", "2026-12-17T10:10:40.000Z"]));
+    put(&d, "sides/A/phases/break-1/lane.out", &lines(&[
+        assistant("b1", vec![bash("u1", "cat rounds/1/summary.md; arena ghost --round 1 | head -2; arena battle --vs versions/v1.js --map 2")]),
+        result("u1", "2026-12-17T10:10:10.000Z"),
+        assistant("b2", vec![bash("u2", "arena check | head -1; make it-so")]),
+        result("u2", "2026-12-17T10:10:31.000Z"),
+        assistant("b3", vec![json!({"type": "text", "text": "Kept it."})]),
+    ]));
+    put(&d, "sides/A/handed-in/build.js", "function tick(v) {\n  return {};\n}\n");
+    put(&d, "sides/A/handed-in/break-1.js", "function tick(v) {\n  return {};\n}\n");
+    put(&d, "sides/A/work/notes/round-1.md", NOTE_LONG);
+    let log = if new_arena_log {
+        format!(
+            "arena: listening on /run/arena/arena.sock (4 battles at once, 3600 ticks a second each); {}\n{}\n{}\n{}\n{}\n",
+            breaks::LOG_SAYS_KIND,
+            breaks::arena_line(10, "series", Some(&breaks::Against::House("hunter".into())), breaks::parse_iso("2026-12-17T10:01:05.000Z").unwrap()),
+            breaks::arena_line(10, "series", Some(&breaks::Against::House("sniper".into())), breaks::parse_iso("2026-12-17T10:01:19.000Z").unwrap()),
+            breaks::arena_line(1, "ghost", Some(&breaks::Against::Ghost(1)), breaks::parse_iso("2026-12-17T10:10:08.000Z").unwrap()),
+            breaks::arena_line(1, "battle", Some(&breaks::Against::File("versions/v1.js".into())), breaks::parse_iso("2026-12-17T10:10:09.000Z").unwrap()),
+        )
+    } else {
+        "arena: listening on /run/arena/arena.sock (4 battles at once, 3600 ticks a second each); counts practice battles\narena: played 10 battles\narena: played 10 battles\narena: played 1 battle\narena: played 1 battle\n".to_string()
+    };
+    put(&d, "sides/A/logs/arena.log", &log);
+    // side B, a Codex build: plain tool lines before Codex's own events, and no times
+    put(&d, "sides/B/phases/build/lane.log", "2026-12-17T10:00:00.000Z codex exec (box pid 3, build main)\n");
+    put(&d, "sides/B/phases/build/ledger.jsonl", &ledger(&["2026-12-17T10:00:09.000Z"]));
+    put(&d, "sides/B/phases/build/lane.out", &lines(&[
+        json!({"type": "thread.started", "thread_id": "th-1"}),
+        json!({"type": "turn.started"}),
+        json!({"type": "tool_use", "name": "Bash", "input": {"command": "arena series --vs rush --maps 3"}}),
+        json!({"type": "item.started", "item": {"id": "item_0", "type": "command_execution", "command": "/usr/bin/bash -lc 'arena series --vs rush --maps 3'", "status": "in_progress"}}),
+        json!({"type": "item.completed", "item": {"id": "item_0", "type": "command_execution", "command": "/usr/bin/bash -lc 'arena series --vs rush --maps 3'", "exit_code": 0, "status": "completed"}}),
+        json!({"type": "tool_use", "name": "Edit", "input": {"file_path": "/work/tank.js"}}),
+        json!({"type": "item.completed", "item": {"id": "item_1", "type": "file_change", "changes": [{"path": "/work/tank.js", "kind": "update"}], "status": "completed"}}),
+        json!({"type": "tool_use", "name": "Bash", "input": {"command": "python3 analyse.py rounds/1 && arena check"}}),
+        json!({"type": "item.completed", "item": {"id": "item_2", "type": "agent_message", "text": "done"}}),
+        json!({"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 2}}),
+    ]));
+    put(&d, "sides/B/handed-in/build.js", "function tick(v) {\n  return { fire: true };\n}\n");
+    put(&d, "sides/B/logs/arena.log", "arena: listening on /run/arena/arena.sock; counts practice battles\narena: played 6 battles\n");
+    let res = json!({"sides": {
+        "A": {"phases": [row("build", "A", 90.0, 0.5), row("break-1", "A", 40.0, 0.1)]},
+        "B": {"phases": [row("build", "B", 9.0, 0.05)]},
+    }});
+    (d, res)
+}
+
+fn shas(d: &Path) -> Vec<(String, String)> {
+    fn walk(d: &Path, base: &Path, out: &mut Vec<(String, String)>) {
+        let mut es: Vec<_> = std::fs::read_dir(d).unwrap().map(|e| e.unwrap().path()).collect();
+        es.sort();
+        for p in es {
+            if p.is_dir() {
+                walk(&p, base, out);
+            } else {
+                let b = std::fs::read(&p).unwrap();
+                out.push((p.strip_prefix(base).unwrap().display().to_string(), Sha256::digest(&b).iter().map(|x| format!("{x:02x}")).collect()));
+            }
+        }
+    }
+    let mut v = vec![];
+    walk(d, d, &mut v);
+    v
+}
+
+#[test]
+fn a_claude_lanes_calls_become_its_story_with_times() {
+    let (d, res) = fixture("claude", true);
+    let a = breaks::side(&d, "A", &res);
+    assert_eq!(a.len(), 2);
+    let b = &a[0];
+    assert_eq!(
+        b["story"],
+        "1 min 30 s: read files, edited tank.js once, 3 lines, wrote sim.js; ran sim.js once, 20 practice battles (10 vs hunter, 10 vs sniper); thinking between calls 39 s"
+    );
+    assert_eq!(b["battles_from"], "arena log");
+    assert_eq!(b["battles"], json!({"house": {"hunter": 10, "sniper": 10}, "ghost": {}, "files": {}, "total": 20}));
+    // the loop over two bots is expanded: the commands say the same as the arena
+    assert_eq!(b["battles_in_commands"], b["battles"]);
+    assert_eq!(b["own_code"], json!({"wrote": ["sim.js"], "ran": [{"file": "sim.js", "runs": 1}]}));
+    assert_eq!(b["edits"], 1);
+    assert_eq!(b["script"], json!({"changed": true, "lines_added": 3, "lines_removed": 0, "lines": 3}));
+    // times: thinking 5 + 14 + 10 + 10 s; the two calls asked together share the request's end
+    assert_eq!(b["thinking_s"], 39.0);
+    assert_eq!(b["tool_s"], 51.0);
+    let kinds: Vec<(String, f64)> = b["kinds"].as_array().unwrap().iter().map(|k| (k["kind"].as_str().unwrap().to_string(), k["time_s"].as_f64().unwrap())).collect();
+    assert_eq!(kinds, vec![("practice".into(), 20.0), ("own_code".into(), 29.0), ("edit".into(), 1.0), ("files".into(), 1.0)]);
+    assert_eq!(b["tokens"]["cache_write"], 50);
+
+    let k = &a[1];
+    assert_eq!(k["round_before"], 1);
+    assert_eq!(
+        k["story"],
+        "40 s: read the record, 1 ghost battle, 1 self-play battle (1 vs versions/v1.js), 1 test, 1 other command, kept the script; thinking between calls 33 s"
+    );
+    assert_eq!(k["other"], json!(["make it-so"]));
+    assert_eq!(k["battles"]["ghost"], json!({"round 1": 1}));
+    let words = breaks::note_words(NOTE_LONG);
+    assert!(words > breaks::NOTE_WORDS_MAX);
+    assert_eq!(k["note"]["words"], words);
+    assert_eq!(k["note"]["over_cap"], true);
+    assert!(breaks::note_over_cap(&d.join("sides/A"), 1) == Some(words));
+}
+
+#[test]
+fn a_codex_lanes_plain_lines_are_sorted_without_times() {
+    let (d, res) = fixture("codex", true);
+    let b = breaks::side(&d, "B", &res);
+    assert_eq!(b.len(), 1);
+    let p = &b[0];
+    assert_eq!(p["times"], false);
+    assert_eq!(p["thinking_s"], Value::Null);
+    assert_eq!(p["story"], "9 s: 6 practice battles (6 vs rush), edited tank.js once, 3 lines, ran analyse.py once, 1 test");
+    // an older arena log: the battles come from the commands
+    assert_eq!(p["battles_from"], "commands");
+    assert_eq!(p["calls"], 3);
+    assert!(p["kinds"].as_array().unwrap().iter().all(|k| k["time_s"].is_null()));
+}
+
+#[test]
+fn an_older_arena_log_counts_battles_from_the_commands() {
+    let (d, res) = fixture("old-log", false);
+    let a = breaks::side(&d, "A", &res);
+    assert_eq!(a[0]["battles_from"], "commands");
+    assert_eq!(a[0]["battles"]["total"], 20);
+    assert_eq!(a[1]["battles"]["total"], 2);
+}
+
+#[test]
+fn the_same_folder_gives_the_same_bytes_and_is_only_read() {
+    let (d, res) = fixture("twice", true);
+    let before = shas(&d);
+    let one = serde_json::to_string(&json!([breaks::side(&d, "A", &res), breaks::side(&d, "B", &res)])).unwrap();
+    let two = serde_json::to_string(&json!([breaks::side(&d, "A", &res), breaks::side(&d, "B", &res)])).unwrap();
+    assert_eq!(one, two);
+    assert_eq!(before, shas(&d), "the folder changed");
+}

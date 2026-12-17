@@ -1584,6 +1584,12 @@ impl Runner {
                 for l in &t.limits_hit {
                     s.flags.push(format!("break-{k}: {l}"));
                 }
+                // the note is kept as written; one over the task's cap is flagged (pack/TASK.md item 6)
+                if t.kind == Kind::Main {
+                    if let Some(n) = crate::breaks::note_over_cap(&s.dir, k) {
+                        s.flags.push(format!("break-{k}: the note is over {} words ({n})", crate::breaks::NOTE_WORDS_MAX));
+                    }
+                }
             }
         }
         for s in &mut self.sides {

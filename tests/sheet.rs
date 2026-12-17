@@ -228,8 +228,8 @@ fn nothing_is_fetched_and_the_page_is_small() {
 /// The sheet of a fixed match, as it was made when this test was written: the stand-in against `still` (seed 7), with a
 /// fixed start and end time, one clock for each side and one machine description. A change to the sheet (src/sheet.rs,
 /// viewer/sheet.*) changes this on purpose; then take the new hashes from the failure message.
-const FIXTURE_JSON_SHA256: &str = "8fb0c1deed47ab2a3be4535dfefb7ee0ba786a4d15f3a2d1e454fbb6993b52d5";
-const FIXTURE_PAGE_SHA256: &str = "0fdca3ab0f4513cdf65e260b95ebe9e6496b16ebfd1de00776c0a7bf9dbfc00c";
+const FIXTURE_JSON_SHA256: &str = "73ac9c4f745424941408221826073b07c58a02e6927414131274522f0e179bbd";
+const FIXTURE_PAGE_SHA256: &str = "2bdf6f7f68df6ad2d7c564956b27f1e41bccb01c161a7d2d8857dbc27349fd84";
 
 #[test]
 fn the_sheet_of_a_fixed_match_is_as_it_was() {
@@ -301,6 +301,85 @@ fn a_match_that_is_not_finished_has_no_sheet_and_one_with_no_rounds_has_a_short_
     assert_eq!(d["rounds_played"], 0);
     let page = std::fs::read_to_string(views.join("refused-sheet.html")).unwrap();
     assert!(page.contains("Tale of the tape") && page.contains("No rounds were played"));
+}
+
+#[test]
+fn the_breaks_card_tells_what_each_side_did_from_its_tool_log_and_the_arenas_log() {
+    let (dir, _, config) = played();
+    let d = json(&dir.join("sheet.json"));
+    // the house bot has no story; the stand-in has its build and four breaks
+    assert!(d["sides"]["B"]["breaks"].is_null());
+    let b = d["sides"]["A"]["breaks"].as_array().unwrap();
+    let phases: Vec<&str> = b.iter().map(|p| p["phase"].as_str().unwrap()).collect();
+    assert_eq!(phases, ["build", "break-1", "break-2", "break-3", "break-4"]);
+    // the arena's lines now carry their time and kind, so they are tied to the phases, and they agree with the commands
+    let log = std::fs::read_to_string(dir.join("sides/A/logs/arena.log")).unwrap();
+    assert!(log.contains(battlebench::breaks::LOG_SAYS_KIND), "{log}");
+    assert!(log.lines().filter(|l| l.starts_with("arena: played")).all(|l| l.contains(" at ") && (l.contains(" vs house bot ") || l.contains(" of round "))), "{log}");
+    for p in b {
+        assert_eq!(p["battles_from"], "arena log", "{p}");
+        assert_eq!(p["battles"], p["battles_in_commands"], "{p}");
+        assert!(p["story"].as_str().unwrap().contains(": "), "{p}");
+    }
+    assert_eq!(b[0]["battles"]["house"], serde_json::json!({"still": 1}));
+    assert_eq!(b[1]["battles"]["ghost"], serde_json::json!({"round 1": 1}));
+    assert!(b[1]["story"].as_str().unwrap().contains("read the record"), "{}", b[1]["story"]);
+    assert_eq!(b[1]["note"]["words"], battlebench::breaks::note_words(&std::fs::read_to_string(dir.join("sides/A/work/notes/round-1.md")).unwrap()));
+    // the season report still counts the practice battles from the new lines
+    let total: u64 = log.lines().filter_map(|l| l.strip_prefix("arena: played ")?.split(' ').next()?.parse::<u64>().ok()).sum();
+    assert_eq!(total, b.iter().map(|p| p["battles"]["total"].as_u64().unwrap()).sum::<u64>());
+    let page = std::fs::read_to_string(dir.join("sheet.html")).unwrap();
+    for want in ["The build", "Break 1, after round 1", "What it did", "its note ·"] {
+        assert!(page.contains(want), "the page has {want:?}");
+    }
+
+    // an older match, whose arena log has no times, still gets its sheet: the battles come from the commands
+    let old = repo().join("target/test-sheet/old-log");
+    let _ = std::fs::remove_dir_all(&old);
+    let cp = Command::new("cp").args(["-a", dir.to_str().unwrap(), old.to_str().unwrap()]).status().unwrap();
+    assert!(cp.success());
+    let old_log: String = log
+        .lines()
+        .map(|l| match l.strip_prefix("arena: played ") {
+            Some(r) => format!("arena: played {}\n", r.split(" at ").next().unwrap()),
+            None => l.replace(&format!("; {}", battlebench::breaks::LOG_SAYS_KIND), "; counts practice battles") + "\n",
+        })
+        .collect();
+    assert!(!old_log.contains(" at 20"), "{old_log}");
+    std::fs::write(old.join("sides/A/logs/arena.log"), &old_log).unwrap();
+    let out = repo().join("target/test-sheet/old-log-out");
+    let _ = std::fs::remove_dir_all(&out);
+    run_ok(&["sheet", old.to_str().unwrap(), "--out", out.to_str().unwrap()], config);
+    let o = json(&out.join("standin-vs-house-sheet.json"));
+    for (p, q) in o["sides"]["A"]["breaks"].as_array().unwrap().iter().zip(b) {
+        assert_eq!(p["battles_from"], "commands");
+        assert_eq!(p["battles"], q["battles"], "the commands say what the arena said");
+    }
+}
+
+#[test]
+fn a_note_over_the_cap_is_kept_and_flagged() {
+    let (cfg, views) = settings("long-note");
+    let dir = repo().join("target/test-sheet/long-note/matches/long-note");
+    run_ok(&["match", "--a", "test/standin:long-note", "--b", "house:still", "--deal", "test", "--id", "long-note", "--out", dir.to_str().unwrap()], &cfg);
+    // the runner keeps the whole note and flags it in result.json, so the replay page shows the flag by its round
+    let note = std::fs::read_to_string(dir.join("sides/A/work/notes/round-1.md")).unwrap();
+    assert_eq!(battlebench::breaks::note_words(&note), 90);
+    let res = json(&dir.join("result.json"));
+    let flags: Vec<&str> = res["sides"]["A"]["flags"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(flags.contains(&"break-1: the note is over 80 words (90)"), "{flags:?}");
+    assert!(!flags.iter().any(|f| f.starts_with("break-2: the note")), "{flags:?}");
+    let (data, _) = battlebench::viewer::match_page(&dir).unwrap();
+    assert!(data.contains("the note is over 80 words (90)"), "the replay page carries the flag");
+    // the sheet shows the whole note, its words and the mark
+    run_ok(&["sheet", dir.to_str().unwrap(), "--out", views.to_str().unwrap()], &cfg);
+    let d = json(&views.join("long-note-sheet.json"));
+    let n = &d["sides"]["A"]["breaks"][1]["note"];
+    assert_eq!(n["words"], 90);
+    assert_eq!(n["over_cap"], true);
+    assert_eq!(n["text"], note.trim());
+    let page = std::fs::read_to_string(views.join("long-note-sheet.html")).unwrap();
+    assert!(page.contains("over 80 words") && page.contains("word90"));
 }
 
 #[test]

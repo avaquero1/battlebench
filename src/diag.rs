@@ -111,7 +111,7 @@ pub fn steps(name: &str, input: &Value, failed: bool) -> Vec<Step> {
 }
 
 /// `tank.js` in the workspace (not the example's or a practice copy).
-fn is_script(p: &str) -> bool {
+pub(crate) fn is_script(p: &str) -> bool {
     let p = p.trim_matches(|c| c == '"' || c == '\'' || c == ';' || c == ')');
     let p = p.strip_prefix("/work/").or(p.strip_prefix("./")).unwrap_or(p);
     p == "tank.js"
@@ -203,7 +203,7 @@ fn base(t: &str) -> &str {
     t.rsplit('/').next().unwrap_or(t)
 }
 
-fn part_step(part: &str, body: &str) -> Step {
+pub(crate) fn part_step(part: &str, body: &str) -> Step {
     let mut s = Step::default();
     let words: Vec<&str> = part.split_whitespace().collect();
     // the command word, after variable settings and wrappers
