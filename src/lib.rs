@@ -29,6 +29,7 @@ pub mod rules;
 pub mod sandbox;
 pub mod season;
 pub mod series;
+pub mod sheet;
 pub mod show;
 mod sin_table;
 pub mod trig;

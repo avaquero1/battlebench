@@ -558,7 +558,7 @@ fn live_result(dir: &Path, m: &Value) -> Option<(Value, Value)> {
     Some((res, live))
 }
 
-fn fonts_css() -> String {
+pub fn fonts_css() -> String {
     format!(
         "@font-face{{font-family:Geist;font-weight:100 900;font-display:block;src:url(data:font/woff2;base64,{})format('woff2')}}\n\
          @font-face{{font-family:'Geist Mono';font-weight:100 900;font-display:block;src:url(data:font/woff2;base64,{})format('woff2')}}\n",

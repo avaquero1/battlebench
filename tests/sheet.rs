@@ -1,0 +1,270 @@
+//! The stat sheet (src/sheet.rs): made from real stand-in match folders by the command. The numbers
+//! are checked against the records' own summaries, the same folder gives the same bytes (and a pinned fixture its
+//! hash), the match folder is only read, and the runner writes the sheet when a match ends.
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
+
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+mod common;
+
+fn repo() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn run(args: &[&str], config: &Path) -> std::process::Output {
+    Command::new("nice")
+        .args(["-n", "19", env!("CARGO_BIN_EXE_battlebench")])
+        .args(args)
+        .env("BB_QUIET", "1")
+        .env("BB_CONFIG", config)
+        .env_remove("BB_HOOK")
+        .output()
+        .unwrap()
+}
+
+fn run_ok(args: &[&str], config: &Path) -> String {
+    let o = run(args, config);
+    assert!(o.status.success(), "{args:?}: {}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    String::from_utf8_lossy(&o.stdout).to_string()
+}
+
+fn json(p: &Path) -> Value {
+    serde_json::from_str(&std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))).unwrap()
+}
+
+fn sha(b: &[u8]) -> String {
+    Sha256::digest(b).iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// A settings file whose views go to `<name>/views`, so a runner's sheet lands there and not in the repository's folder.
+fn settings(name: &str) -> (PathBuf, PathBuf) {
+    let dir = repo().join("target/test-sheet").join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut v: Value = json(&repo().join("config.example.json"));
+    v["views"] = dir.join("views").to_str().unwrap().into();
+    let f = dir.join("settings.json");
+    std::fs::write(&f, v.to_string()).unwrap();
+    (f, dir.join("views"))
+}
+
+/// A stand-in against a house bot, all five rounds, played by the runner once for every test here.
+fn played() -> &'static (PathBuf, PathBuf, PathBuf) {
+    static M: OnceLock<(PathBuf, PathBuf, PathBuf)> = OnceLock::new();
+    M.get_or_init(|| {
+        let (config, views) = settings("runner");
+        let dir = repo().join("target/test-sheet/runner/matches/standin-vs-house");
+        run_ok(&["match", "--a", "test/standin:ok", "--b", &format!("house:{}", common::top_bot()), "--deal", "test", "--id", "standin-vs-house", "--out", dir.to_str().unwrap()], &config);
+        run_ok(&["sheet", dir.to_str().unwrap(), "--out", views.to_str().unwrap()], &config);
+        (dir, views, config)
+    })
+}
+
+fn f64_of(v: &Value) -> f64 {
+    v.as_f64().unwrap()
+}
+
+#[test]
+fn the_numbers_agree_with_the_records_own_summaries() {
+    let (dir, views, _) = played();
+    let d = json(&views.join("standin-vs-house-sheet.json"));
+    let result = json(&dir.join("result.json"));
+    let mut totals = [[0i64; 4]; 2]; // shots, hits, dealt, taken per slot
+    for (k, r) in d["rounds"].as_array().unwrap().iter().enumerate() {
+        let sum = json(&dir.join(format!("rounds/{}/summary.json", k + 1)));
+        assert_eq!(r["shared"]["in_sight_ticks"], sum["in_sight_ticks"], "round {}", k + 1);
+        assert_eq!(r["ticks"], sum["result"]["ticks"]);
+        let west = if result["rounds"][k]["west"] == "B" { 1 } else { 0 };
+        for (t, tank) in ["west", "east"].iter().enumerate() {
+            let slot = ["A", "B"][if t == 0 { west } else { 1 - west }];
+            let s = &r[slot];
+            let c = &sum["tanks"][tank];
+            assert_eq!(s["shooting"]["shots"], c["shots"], "round {} {tank} shots", k + 1);
+            assert_eq!(s["shooting"]["hits"], c["hits"], "round {} {tank} hits", k + 1);
+            assert_eq!(s["damage"]["zone"], c["zone_damage"], "round {} {tank} zone", k + 1);
+            // every shot is a hit, a wall or still flying
+            let sh = &s["shooting"];
+            assert_eq!(sh["shots"].as_i64(), Some(sh["hits"].as_i64().unwrap() + sh["walls"].as_i64().unwrap() + sh["flying"].as_i64().unwrap()));
+            // the bands add up to the shots
+            let band = |b: &str, f: &str| sh["by_range"][b][f].as_i64().unwrap();
+            assert_eq!(["close", "mid", "far"].iter().map(|b| band(b, "shots")).sum::<i64>(), sh["shots"].as_i64().unwrap());
+            assert_eq!(["close", "mid", "far"].iter().map(|b| band(b, "hits")).sum::<i64>(), sh["hits"].as_i64().unwrap());
+            // armour at the start minus armour left is the damage taken, shells and zone
+            let dm = &s["damage"];
+            assert_eq!(dm["armour_start"].as_i64().unwrap() - dm["armour_left"].as_i64().unwrap(), dm["taken"].as_i64().unwrap() + dm["zone"].as_i64().unwrap(), "round {} {tank}", k + 1);
+            // what one side dealt the other took, and defence is the other side's shooting
+            let o = &r[["B", "A"][if slot == "A" { 0 } else { 1 }]];
+            assert_eq!(dm["dealt"], o["damage"]["taken"]);
+            assert_eq!(s["defence"]["enemy_shots"], o["shooting"]["shots"]);
+            // a gun can't fire more often than it reloads
+            assert!(sh["shots"].as_i64().unwrap() <= s["tempo"]["shots_possible"].as_i64().unwrap());
+            let ops = &s["script"];
+            if !ops.is_null() {
+                assert_eq!(ops["ops_max"], c["ops_max"], "round {} {tank} ops max", k + 1);
+                assert_eq!(ops["errors"], c["errors"]);
+            }
+            let i = if slot == "A" { 0 } else { 1 };
+            totals[i][0] += sh["shots"].as_i64().unwrap();
+            totals[i][1] += sh["hits"].as_i64().unwrap();
+            totals[i][2] += dm["dealt"].as_i64().unwrap();
+            totals[i][3] += dm["taken"].as_i64().unwrap();
+        }
+    }
+    // the match is the sum of its rounds, and its ratios come from the summed counts
+    for (i, slot) in ["A", "B"].iter().enumerate() {
+        let m = &d["match"][slot];
+        assert_eq!(m["shooting"]["shots"].as_i64(), Some(totals[i][0]));
+        assert_eq!(m["shooting"]["hits"].as_i64(), Some(totals[i][1]));
+        assert_eq!(m["damage"]["dealt"].as_i64(), Some(totals[i][2]));
+        assert_eq!(m["damage"]["taken"].as_i64(), Some(totals[i][3]));
+        if totals[i][0] > 0 {
+            let want = (totals[i][1] as f64 * 100.0 / totals[i][0] as f64 * 10.0).round() / 10.0;
+            assert!((f64_of(&m["shooting"]["accuracy_pct"]) - want).abs() < 0.051, "{} against {want}", m["shooting"]["accuracy_pct"]);
+        }
+    }
+    // the house side has no script numbers; the model side has them
+    assert!(d["match"]["B"]["script"].is_null() && !d["match"]["A"]["script"].is_null());
+    assert_eq!(d["sides"]["B"]["house"], true);
+    assert_eq!(d["sides"]["A"]["lane"], "test/standin");
+}
+
+#[test]
+fn the_same_folder_gives_the_same_bytes_and_the_folder_is_only_read() {
+    let (dir, views, config) = played();
+    let tree = |d: &Path| -> Vec<(String, String)> {
+        fn walk(d: &Path, base: &Path, out: &mut Vec<(String, String)>) {
+            let mut es: Vec<_> = std::fs::read_dir(d).unwrap().map(|e| e.unwrap().path()).collect();
+            es.sort();
+            for p in es {
+                let rel = p.strip_prefix(base).unwrap().to_string_lossy().to_string();
+                if std::fs::symlink_metadata(&p).unwrap().is_dir() {
+                    walk(&p, base, out);
+                } else if let Ok(b) = std::fs::read(&p) {
+                    out.push((rel, sha(&b)));
+                }
+            }
+        }
+        let mut v = vec![];
+        walk(d, d, &mut v);
+        v
+    };
+    // the arenas' sockets and the like can't be read; the rest must not change
+    let before = tree(dir);
+    let (a, b) = (repo().join("target/test-sheet/again-1"), repo().join("target/test-sheet/again-2"));
+    for o in [&a, &b] {
+        let _ = std::fs::remove_dir_all(o);
+        let out = run_ok(&["sheet", dir.to_str().unwrap(), "--out", o.to_str().unwrap()], config);
+        assert!(out.contains("standin-vs-house-sheet.html") && out.contains("standin-vs-house-sheet.json"), "{out}");
+    }
+    assert_eq!(before, tree(dir), "the sheet command only reads the match folder");
+    for f in ["standin-vs-house-sheet.html", "standin-vs-house-sheet.json"] {
+        assert_eq!(std::fs::read(a.join(f)).unwrap(), std::fs::read(b.join(f)).unwrap(), "{f}: two runs, the same bytes");
+    }
+    // and the data is the same as the runner's, whatever the file it went to
+    assert_eq!(json(&a.join("standin-vs-house-sheet.json")), json(&views.join("standin-vs-house-sheet.json")));
+}
+
+#[test]
+fn nothing_is_fetched_and_the_page_is_small() {
+    let (_, views, _) = played();
+    let page = std::fs::read_to_string(views.join("standin-vs-house-sheet.html")).unwrap();
+    assert!(page.len() < 400_000, "{} bytes", page.len());
+    for bad in ["http://", "https://", "<link", "<img", "<iframe", " src=", "@import", "fetch(", "XMLHttpRequest", "WebSocket", "<script"] {
+        assert!(!page.contains(bad), "the page holds {bad:?}");
+    }
+    for (i, _) in page.match_indices("url(") {
+        assert!(page[i..].starts_with("url(data:"), "{}", &page[i..i + 40]);
+    }
+}
+
+/// The sheet of a fixed match, as it was made when this test was written: the stand-in against `still` (seed 7), with a
+/// fixed start and end time, one clock for each side and one machine description. A change to the sheet (src/sheet.rs,
+/// viewer/sheet.*) changes this on purpose; then take the new hashes from the failure message.
+const FIXTURE_JSON_SHA256: &str = "096c63e42f694f60065508f56d1f8235a269d7bb4d07d98f98a963ed7ddee942";
+const FIXTURE_PAGE_SHA256: &str = "0b13a46dc6e0237d5bcaf04d7bbea9635613bb633e056e0b736fa08c9bc544ae";
+
+#[test]
+fn the_sheet_of_a_fixed_match_is_as_it_was() {
+    let dir = repo().join("target/test-sheet/fixed");
+    let _ = std::fs::remove_dir_all(&dir);
+    let (config, _) = settings("fixed-settings");
+    run_ok(&["match", "--a", "test/standin:ok", "--b", "house:still", "--deal", "test", "--id", "golden", "--seed", "7", "--out", dir.to_str().unwrap()], &config);
+    let edit = |file: &str, f: &dyn Fn(&mut Value)| {
+        let path = dir.join(file);
+        let mut v = json(&path);
+        f(&mut v);
+        std::fs::write(&path, v.to_string()).unwrap();
+    };
+    let ran_on = serde_json::json!({"words": "workbench image 0123456789abcdef · tsc · arena caps systemd (400% CPU, 4G memory, 4 threads)"});
+    edit("match.json", &|m| {
+        m["created"] = "2026-01-01T00:00:00Z".into();
+        m["environment"] = ran_on.clone();
+    });
+    edit("result.json", &|r| {
+        r["environment"] = ran_on.clone();
+        r["ended"] = "2026-01-01T01:00:00Z".into();
+        for slot in ["A", "B"] {
+            r["sides"][slot]["time_s"] = 1.0.into();
+            // each phase's working time is a wall-clock measurement: it varies with the machine's load
+            for p in r["sides"][slot]["phases"].as_array_mut().unwrap() {
+                p["time_s"] = 1.0.into();
+            }
+        }
+    });
+    let (page, text, _) = battlebench::sheet::render(&dir, None).unwrap();
+    assert_eq!(sha(text.as_bytes()), FIXTURE_JSON_SHA256, "the sheet's JSON changed");
+    assert_eq!(sha(page.as_bytes()), FIXTURE_PAGE_SHA256, "the sheet's page changed");
+}
+
+#[test]
+fn a_match_that_is_not_finished_has_no_sheet_and_one_with_no_rounds_has_a_short_one() {
+    let (_, _, config) = played();
+    // no result.json: not finished
+    let none = repo().join("target/test-sheet/unfinished");
+    let _ = std::fs::remove_dir_all(&none);
+    std::fs::create_dir_all(&none).unwrap();
+    std::fs::write(none.join("match.json"), "{}").unwrap();
+    let o = run(&["sheet", none.to_str().unwrap(), "--out", repo().join("target/test-sheet/none-out").to_str().unwrap()], config);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("result.json"), "{}", String::from_utf8_lossy(&o.stderr));
+    // a side that refuses plays no round: the sheet still has its tale of the tape
+    let (cfg, views) = settings("refused");
+    let r = repo().join("target/test-sheet/refused/matches/refused");
+    run_ok(&["match", "--a", "test/standin:refuse", "--b", "house:still", "--deal", "test", "--id", "refused", "--out", r.to_str().unwrap()], &cfg);
+    run_ok(&["sheet", r.to_str().unwrap(), "--out", views.to_str().unwrap()], &cfg);
+    let d = json(&views.join("refused-sheet.json"));
+    assert_eq!(d["rounds_played"], 0);
+    let page = std::fs::read_to_string(views.join("refused-sheet.html")).unwrap();
+    assert!(page.contains("Tale of the tape") && page.contains("No rounds were played"));
+}
+
+#[test]
+fn every_number_has_one_definition() {
+    let keys: Vec<&str> = battlebench::sheet::GLOSSARY.iter().map(|g| g.0).collect();
+    let mut sorted = keys.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(sorted.len(), keys.len(), "a glossary key is used twice");
+    let names: Vec<&str> = battlebench::sheet::GLOSSARY.iter().map(|g| g.1).collect();
+    let mut n = names.clone();
+    n.sort();
+    n.dedup();
+    assert_eq!(n.len(), names.len(), "two numbers have one name");
+    // every row's caption on the page is a glossary name
+    let (_, views, _) = played();
+    let page = std::fs::read_to_string(views.join("standin-vs-house-sheet.html")).unwrap();
+    let mut seen = 0;
+    for part in page.split("<div class=\"cap\">").skip(1) {
+        let cap = &part[..part.find("</div>").unwrap()];
+        if cap.starts_with("Model") || cap.starts_with("Lane") || cap.starts_with("Effort") {
+            continue;
+        }
+        let name = cap.split(" · ").next().unwrap();
+        assert!(names.iter().any(|g| battlebench::viewer::html_escape(g) == name), "{cap:?} has no glossary entry");
+        seen += 1;
+    }
+    assert!(seen > 30, "{seen} captions");
+}

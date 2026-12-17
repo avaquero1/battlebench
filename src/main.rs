@@ -36,6 +36,9 @@ battlebench (bb1): the engine core and the script sandbox
   battlebench view MATCH_DIR... [--out DIR] [--open]
       Writes the replay page of each match folder (design 6): one self-contained HTML file, to the settings' \"views\"
       folder (default views/). --open opens it in the browser.
+  battlebench sheet MATCH_DIR... [--out DIR]
+      The stat sheet of each finished match: <id>-sheet.html (a fight card for a phone) and <id>-sheet.json, made of the
+      match's records only (no model, no clock, no randomness: the same folder gives the same bytes).
   battlebench season [MATCH_DIR...] [--matches DIR] [--ratings FILE] [--title T] [--name FILE.html] [--out DIR]
       The season page: the matches, the table and the chart of rating against dollars per side.
   battlebench report [MATCH_DIR...] [--matches DIR] [--out DIR] [--name NAME] [--house FILE] [--gauntlet FILE|none]
@@ -169,6 +172,9 @@ fn run(args: Vec<String>) -> Result<(), String> {
     }
     if args.first().map(String::as_str) == Some("view") {
         return battlebench::viewer::main(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("sheet") {
+        return battlebench::sheet::main(&args[1..]);
     }
     if args.first().map(String::as_str) == Some("season") {
         return battlebench::season::main(&args[1..]);

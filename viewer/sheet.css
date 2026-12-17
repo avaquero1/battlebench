@@ -1,0 +1,67 @@
+/* Battle Bench stat sheet: the replay page's tokens (near-black, three text tones, Pearl and Lilac for the two sides).
+   Plain HTML, no script. One column at any width; the two sides sit left and right of each caption. */
+:root {
+  --bg: #07060B;
+  --fill-1: rgba(255, 255, 255, .045);
+  --fill-2: rgba(255, 255, 255, .075);
+  --hair: rgba(255, 255, 255, .07);
+  --stroke: rgba(255, 255, 255, .12);
+  --t1: #F4F2F9;
+  --t2: rgba(244, 242, 249, .62);
+  --t3: rgba(244, 242, 249, .38);
+  --iris: linear-gradient(120deg, #FFC1DE 0%, #D2C3FF 42%, #A9E3FF 100%);
+  --pearl: #F2E6D3;
+  --lilac: #B9A8EE;
+  --mono: 'Geist Mono', ui-monospace, monospace;
+  --ui: Geist, system-ui, sans-serif;
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { background: var(--bg); color: var(--t1); font: 400 15px/23px var(--ui); -webkit-font-smoothing: antialiased; }
+body { min-height: 100vh; overflow-x: hidden; }
+main { max-width: 720px; margin: 0 auto; padding: 0 16px 40px; }
+.top { display: flex; align-items: center; gap: 10px; padding: 16px 0 8px; }
+.top b { font: 600 18px/24px var(--ui); letter-spacing: -.2px; white-space: nowrap; }
+.markstar { font-size: 22px; background: var(--iris); -webkit-background-clip: text; background-clip: text; color: transparent; }
+.meta { font: 400 13px/18px var(--ui); color: var(--t3); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pill { margin-left: auto; display: inline-flex; align-items: center; justify-content: center; min-height: 36px; padding: 0 14px; border-radius: 18px; background: var(--fill-2); font: 500 13px/18px var(--ui); color: var(--t1); text-decoration: none; white-space: nowrap; }
+.t2 { color: var(--t2); }
+.t3 { color: var(--t3); }
+.small { font-size: 13px; line-height: 19px; }
+.mono { font-family: var(--mono); font-size: 12px; }
+.score { margin: 0 0 4px; font-variant-numeric: tabular-nums; }
+.card { background: var(--fill-1); border: 1px solid var(--hair); border-radius: 20px; padding: 16px 18px; margin-top: 14px; }
+h2 { font: 600 20px/26px var(--ui); letter-spacing: -.4px; margin-bottom: 8px; }
+h3 { font: 500 11px/14px var(--ui); letter-spacing: .5px; text-transform: uppercase; color: var(--t3); margin: 22px 0 2px; padding-top: 14px; border-top: 1px solid var(--hair); }
+.duo { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; padding: 10px 0 6px; }
+.who { display: flex; align-items: center; gap: 8px; min-width: 0; font: 600 15px/20px var(--ui); }
+.who b { overflow-wrap: anywhere; }
+.duo .b { justify-content: flex-end; text-align: right; }
+.dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; flex: none; }
+.dot.a, .bar i.a { background: var(--pearl); }
+.dot.b, .bar i.b { background: var(--lilac); }
+.row { padding: 10px 0 8px; border-top: 1px solid var(--hair); }
+.row:first-of-type { border-top: 0; }
+.row .cap { font: 500 11px/14px var(--ui); letter-spacing: .5px; text-transform: uppercase; color: var(--t3); text-align: center; margin-bottom: 4px; }
+.row.sub .cap { text-transform: none; letter-spacing: 0; font-size: 12px; color: var(--t3); }
+.vals { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; }
+.vals.one { grid-template-columns: minmax(0, 1fr); }
+.va { text-align: left; }
+.vb { text-align: right; }
+.vc { text-align: center; }
+.v { font: 500 14px/20px var(--mono); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.v small { display: block; font: 400 12px/17px var(--ui); color: var(--t3); }
+.bar { display: block; height: 5px; border-radius: 3px; background: var(--fill-2); overflow: hidden; margin-top: 5px; }
+.bar i { display: block; height: 100%; border-radius: 3px; }
+.vb .bar i { margin-left: auto; }
+details > summary { cursor: pointer; font: 600 15px/22px var(--ui); list-style: none; min-height: 44px; display: flex; align-items: center; }
+details > summary::-webkit-details-marker { display: none; }
+details > summary::after { content: "+"; margin-left: auto; padding-left: 12px; color: var(--t3); font: 400 20px/1 var(--mono); }
+details[open] > summary::after { content: "–"; }
+details.round[open] > summary { margin-bottom: 4px; }
+.brk { padding: 10px 0 4px; border-top: 1px solid var(--hair); margin-top: 10px; }
+.brk .who { flex-wrap: wrap; }
+.q { font: 400 13px/19px var(--ui); color: var(--t2); margin: 4px 0 0 18px; white-space: pre-line; overflow-wrap: anywhere; }
+p { margin-top: 8px; }
+dl { margin-top: 8px; }
+dt { font: 600 14px/20px var(--ui); margin-top: 14px; }
+dd { font: 400 13px/19px var(--ui); color: var(--t2); }
