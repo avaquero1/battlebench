@@ -8,7 +8,8 @@ use serde_json::{json, Map as JMap, Value};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
-use crate::load::{milli, read_json};
+use crate::hostfile::{host_dir, open_host_file, read_host_text};
+use crate::load::milli;
 
 const TEMPLATE: &str = include_str!("../viewer/match.html");
 const CSS: &str = include_str!("../viewer/viewer.css");
@@ -170,8 +171,23 @@ fn num(v: &Value, k: &str) -> i64 {
     v.get(k).and_then(Value::as_i64).unwrap_or(0)
 }
 
-fn read_text(p: &Path, limit: usize) -> Option<String> {
-    let t = std::fs::read_to_string(p).ok()?;
+/// The most the page reads of one file of a match folder (a replay record of a long battle is several MB).
+const READ_MAX: u64 = 256 << 20;
+
+/// The text of `dir/rel`, through the host-file rule (src/hostfile.rs): never a link, a FIFO or a path out of `dir`.
+fn text_in(dir: &Path, rel: &str) -> Result<String, String> {
+    read_host_text(dir, rel, READ_MAX)
+}
+
+fn json_in(dir: &Path, rel: &str) -> Result<Value, String> {
+    let t = text_in(dir, rel)?;
+    serde_json::from_str(&t).map_err(|e| format!("{}: {e}", dir.join(rel).display()))
+}
+
+/// The first `limit` characters of a text file of the match folder, trimmed; None when it is missing, empty or refused.
+fn read_text(dir: &Path, rel: &str, limit: usize) -> Option<String> {
+    // four bytes cover a character, and a cut inside one only changes its last character
+    let t = read_host_text(dir, rel, limit as u64 * 4 + 4).ok()?;
     let t = t.trim();
     if t.is_empty() {
         return None;
@@ -180,8 +196,8 @@ fn read_text(p: &Path, limit: usize) -> Option<String> {
 }
 
 /// One round's record, packed for the page. `west` is the index (0 = A, 1 = B) of the side that started west.
-fn round_data(dir: &Path, west: usize) -> Result<Value, String> {
-    let r = read_json(&dir.join("replay.json"))?;
+fn round_data(dir: &Path, rel: &str, west: usize) -> Result<Value, String> {
+    let r = json_in(dir, &format!("{rel}/replay.json"))?;
     let map = r.get("map").ok_or("replay.json: map missing")?;
     let rows = r.get("ticks").and_then(Value::as_array).ok_or("replay.json: ticks missing")?;
     // ticks rows: [tick, then x, y, hull, speed, turret, armour, reload for west and for east, then sees].
@@ -353,9 +369,9 @@ fn round_data(dir: &Path, west: usize) -> Result<Value, String> {
 
 /// The whole match, for the page.
 pub fn match_data(dir: &Path) -> Result<Value, String> {
-    let m = read_json(&dir.join("match.json"))?;
+    let m = json_in(dir, "match.json")?;
     // A match still being played has no result.json yet: its page is made from what the runner has recorded so far.
-    let (res, live) = match read_json(&dir.join("result.json")) {
+    let (res, live) = match json_in(dir, "result.json") {
         Ok(res) => (res, None),
         Err(e) => live_result(dir, &m).ok_or(e).map(|(res, live)| (res, Some(live)))?,
     };
@@ -387,7 +403,7 @@ pub fn match_data(dir: &Path) -> Result<Value, String> {
     for r in res.get("rounds").and_then(Value::as_array).into_iter().flatten() {
         let k = num(r, "round");
         let west = if r.get("west").and_then(Value::as_str) == Some("B") { 1 } else { 0 };
-        let mut rd = round_data(&dir.join("rounds").join(k.to_string()), west)?;
+        let mut rd = round_data(dir, &format!("rounds/{k}"), west)?;
         // What each side changed in the break before this round (its build, for round 1).
         let mut changes = vec![];
         for slot in ["A", "B"] {
@@ -399,7 +415,7 @@ pub fn match_data(dir: &Path) -> Result<Value, String> {
             let script_of = |round: i64| -> Option<(String, String)> {
                 let e = s["scripts"].as_array()?.iter().find(|e| num(e, "round") == round)?;
                 let rel = e["script"].as_str()?;
-                Some((e["sha256"].as_str().unwrap_or("").to_string(), std::fs::read_to_string(dir.join(rel)).unwrap_or_default()))
+                Some((e["sha256"].as_str().unwrap_or("").to_string(), text_in(dir, rel).unwrap_or_default()))
             };
             let phase = if k == 1 { "build".to_string() } else { format!("break-{}", k - 1) };
             let flags: Vec<String> = s["flags"]
@@ -425,7 +441,7 @@ pub fn match_data(dir: &Path) -> Result<Value, String> {
                 _ => {}
             }
             if k > 1 {
-                let note = read_text(&dir.join("sides").join(slot).join("work/notes").join(format!("round-{}.md", k - 1)), 600);
+                let note = read_text(dir, &format!("sides/{slot}/work/notes/round-{}.md", k - 1), 600);
                 c.insert("note".into(), json!(note));
             }
             changes.push(Value::Object(c));
@@ -468,7 +484,7 @@ pub fn match_data(dir: &Path) -> Result<Value, String> {
 /// record is complete); a hold or a pause is open from its log line until the line that ends it. None when the folder
 /// has no log: it is not a match being played.
 fn live_result(dir: &Path, m: &Value) -> Option<(Value, Value)> {
-    let log = std::fs::read_to_string(dir.join("runner.log")).ok()?;
+    let log = text_in(dir, "runner.log").ok()?;
     let mut played: Vec<(i64, usize)> = vec![];
     let (mut held, mut paused): (Option<(String, String)>, Option<(String, String)>) = (None, None);
     let mut last = "";
@@ -506,7 +522,7 @@ fn live_result(dir: &Path, m: &Value) -> Option<(Value, Value)> {
     let mut rounds = vec![];
     let mut score = [0i64; 2];
     for (k, west) in played {
-        let Ok(summary) = read_json(&dir.join("rounds").join(k.to_string()).join("summary.json")) else { break };
+        let Ok(summary) = json_in(dir, &format!("rounds/{k}/summary.json")) else { break };
         let slot = |i: usize| ["A", "B"][i];
         match summary["result"]["winner"].as_str() {
             Some("west") => score[west] += 1,
@@ -521,10 +537,11 @@ fn live_result(dir: &Path, m: &Value) -> Option<(Value, Value)> {
         let house = spec.get("kind").and_then(Value::as_str) == Some("house");
         // a finished phase leaves its row in phases/<phase>/phase.json
         let mut phases: Vec<(i64, Value)> = vec![];
-        for e in std::fs::read_dir(dir.join("sides").join(slot).join("phases")).into_iter().flatten().flatten() {
+        let phases_rel = format!("sides/{slot}/phases");
+        for e in host_dir(dir, &phases_rel).and_then(|d| std::fs::read_dir(d).map_err(|e| e.to_string())).into_iter().flatten().flatten() {
             let name = e.file_name().to_string_lossy().to_string();
             let no = if name == "build" { 0 } else { name.strip_prefix("break-").and_then(|n| n.parse().ok()).unwrap_or(-1) };
-            if let (true, Ok(row)) = (no >= 0, read_json(&e.path().join("phase.json"))) {
+            if let (true, Ok(row)) = (no >= 0, json_in(dir, &format!("{phases_rel}/{name}/phase.json"))) {
                 phases.push((no, row));
             }
         }
@@ -547,7 +564,11 @@ fn live_result(dir: &Path, m: &Value) -> Option<(Value, Value)> {
                 let k = r["round"].as_i64()?;
                 let side = if r["west"] == slot { "west" } else { "east" };
                 let rel = format!("rounds/{k}/scripts/{side}.js");
-                let sha = std::fs::read(dir.join(&rel)).ok().map(|b| Sha256::digest(&b).iter().map(|x| format!("{x:02x}")).collect::<String>())?;
+                let sha = open_host_file(dir, &rel).ok().and_then(|mut f| {
+                    let mut b = vec![];
+                    std::io::Read::read_to_end(&mut f, &mut b).ok()?;
+                    Some(Sha256::digest(&b).iter().map(|x| format!("{x:02x}")).collect::<String>())
+                })?;
                 Some(json!({"round": k, "script": rel, "sha256": sha}))
             })
             .collect();

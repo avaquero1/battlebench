@@ -32,6 +32,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::boxes::{self, Config, ModelBox};
+use crate::hostfile;
 use crate::prices::{sum_ledger, Prices, Sum};
 
 pub const SIDE_NAMES: [&str; 2] = ["A", "B"];
@@ -147,20 +148,6 @@ fn random_u64() -> u64 {
         let _ = f.read_exact(&mut b);
     }
     u64::from_le_bytes(b)
-}
-
-fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(to)?;
-    for e in std::fs::read_dir(from)? {
-        let e = e?;
-        let p = e.path();
-        if p.is_dir() {
-            copy_tree(&p, &to.join(e.file_name()))?;
-        } else {
-            std::fs::copy(&p, to.join(e.file_name()))?;
-        }
-    }
-    Ok(())
 }
 
 /// The pack's id: the SHA-256 of its files' names and bytes, in order (design 4.3: part of the version id).
@@ -511,7 +498,7 @@ impl Runner {
     /// The workspaces, the boxes and one practice arena per model side.
     fn set_up(&mut self, maps: &[u64], seed: u64) -> Result<(), String> {
         let pack = self.root.join("pack");
-        copy_tree(&pack, &self.out.join("pack")).map_err(|e| e.to_string())?;
+        hostfile::copy_tree_into(&pack, &self.out, "pack")?;
         let wb = boxes::workbench(&self.cfg);
         let etc = match &wb {
             Some(w) => w.join("etc"),
@@ -539,18 +526,19 @@ impl Runner {
                 continue;
             }
             let d = s.dir.clone();
+            std::fs::create_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
             for sub in ["work", "home", "arena", "budget", "phases", "lane", "logs", "handed-in"] {
-                std::fs::create_dir_all(d.join(sub)).map_err(|e| e.to_string())?;
+                hostfile::make_dirs(&d, sub)?;
             }
-            copy_tree(&pack, &d.join("work")).map_err(|e| e.to_string())?;
+            hostfile::copy_tree_into(&pack, &d, "work")?;
             // the side's TASK.md says this deal's numbers, as its first message does
             let task = std::fs::read_to_string(pack.join("TASK.md")).map_err(|e| e.to_string())?;
-            std::fs::write(d.join("work/TASK.md"), fill(&task, &deal_words(&self.deal))).map_err(|e| e.to_string())?;
+            hostfile::write_host_file(&d, "work/TASK.md", fill(&task, &deal_words(&self.deal)))?;
             // and its TOOLS.md lists the house bots this copy of the code has
             let tools = std::fs::read_to_string(pack.join("TOOLS.md")).map_err(|e| e.to_string())?;
-            std::fs::write(d.join("work/TOOLS.md"), crate::pack::tools_md(&tools)).map_err(|e| e.to_string())?;
+            hostfile::write_host_file(&d, "work/TOOLS.md", crate::pack::tools_md(&tools))?;
             for sub in ["rounds", "scripts", "notes"] {
-                std::fs::create_dir_all(d.join("work").join(sub)).map_err(|e| e.to_string())?;
+                hostfile::make_dirs(&d, format!("work/{sub}"))?;
             }
             ModelBox { side: d.clone(), system: wb.clone().unwrap_or_default(), etc: etc.clone(), arena_bin: arena_bin.clone() }.save().map_err(|e| e.to_string())?;
             self.write_budget(i, &json!({"phase": "not started", "time_limit_s": 0, "time_used_s": 0, "money_used_usd": 0, "money_limit_usd": 0}));
@@ -782,12 +770,19 @@ impl Runner {
 
     /// Copies `tank.js` as the turn's hand-in (design 4.5: first, before a cut's SIGINT).
     fn hand_in(&self, t: &mut Turn) {
-        let src = self.sides[t.slot].dir.join("work/tank.js");
+        let side = &self.sides[t.slot].dir;
         let name = format!("{}{}.js", t.phase, if t.kind == Kind::Retry { "-retry" } else { "" });
-        let dst = self.sides[t.slot].dir.join("handed-in").join(name);
-        t.handed_in = match std::fs::copy(&src, &dst) {
-            Ok(_) => Some(dst),
-            Err(_) => None,
+        let dst = side.join("handed-in").join(name);
+        t.handed_in = match hostfile::copy_out(side, "work/tank.js", &dst) {
+            Ok(()) => Some(dst),
+            Err(e) => {
+                // a tank.js that is there but isn't a plain file (a link, a FIFO): nothing was read or written, and the
+                // turn is void with the reason. Not there at all: the usual "no tank.js".
+                if std::fs::symlink_metadata(side.join("work/tank.js")).is_ok() {
+                    t.limits_hit.push(format!("{HOST_FILE_REFUSED}{e}"));
+                }
+                None
+            }
         };
     }
 
@@ -997,10 +992,14 @@ impl Runner {
 
     /// A turn's lane has ended: the load check, and the retry when it fails (design 4.7).
     fn finish(&mut self, t: &mut Turn) -> Result<bool, String> {
+        let refused_file = t.limits_hit.iter().find_map(|l| l.strip_prefix(HOST_FILE_REFUSED).map(String::from));
+        if refused_file.is_some() {
+            t.ended = Some("void".into());
+        }
         let res = match &t.handed_in {
             Some(f) if std::fs::read(f).ok().as_deref() == Some(&self.pack_tank[..]) => (false, "tank.js is still the pack's empty script".to_string()),
             Some(f) => self.load_check(f),
-            None => (false, "there is no tank.js".to_string()),
+            None => (false, refused_file.map_or("there is no tank.js".to_string(), |r| format!("tank.js was not taken: {r}"))),
         };
         self.log(&format!("side {} {}{}: ended ({}); load check {}", SIDE_NAMES[t.slot], t.phase, if t.kind == Kind::Retry { " retry" } else { "" }, t.ended.as_deref().unwrap_or("?"), if res.0 { "ok" } else { "FAILED" }));
         let _ = std::fs::write(t.dir.join("check.txt"), &res.1);
@@ -1270,10 +1269,9 @@ impl Runner {
             if self.sides[i].lane.is_none() {
                 continue;
             }
-            let work = self.sides[i].dir.join("work");
-            let to = work.join("rounds").join(k.to_string());
-            copy_tree(&dir.join(crate::engine::SIDES[slot]), &to).map_err(|e| e.to_string())?;
-            std::fs::copy(self.sides[i].script.as_ref().unwrap(), work.join("scripts").join(format!("round-{k}.js"))).map_err(|e| e.to_string())?;
+            let (side, who) = (&self.sides[i].dir, SIDE_NAMES[i]);
+            hostfile::copy_tree_into(&dir.join(crate::engine::SIDES[slot]), side, format!("work/rounds/{k}")).map_err(|e| format!("round {k}: side {who}'s records: {e}"))?;
+            hostfile::copy_into(Path::new(self.sides[i].script.as_ref().unwrap()), side, format!("work/scripts/round-{k}.js")).map_err(|e| format!("round {k}: side {who}'s script: {e}"))?;
         }
         for &i in &order {
             let s = self.sides[i].script.clone().unwrap();
@@ -1573,6 +1571,9 @@ pub fn cgroup_limits(pid: u32) -> Value {
 
 /// How long a hold from a lane waits for the plan's window when neither the provider nor a hook says when it has room.
 const LANE_HOLD_RETRY_S: f64 = 300.0;
+
+/// What hand_in adds to a turn's `limits_hit` when tank.js is not a plain file (see src/hostfile.rs); finish() reads it.
+const HOST_FILE_REFUSED: &str = "void: host file refused: ";
 
 /// A length of time in words: seconds, minutes or hours.
 fn span(s: f64) -> String {

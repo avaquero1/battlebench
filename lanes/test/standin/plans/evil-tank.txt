@@ -1,0 +1,2 @@
+# evil-tank: see box/standin.sh
+build main evil-tank

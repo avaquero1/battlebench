@@ -1,0 +1,2 @@
+# evil-fifo: see box/standin.sh
+build main evil-fifo
