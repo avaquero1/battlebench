@@ -10,9 +10,22 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
 fails=()
 step() { echo; echo "== $1"; }
+# cargo_test NAME GREP-PATTERN CARGO-ARGS...: runs cargo test, shows only the lines the pattern picks, and records NAME
+# as failed when cargo itself fails (a failing test, an abort, a build error). The status is kept before the filter:
+# `cargo | grep || true` followed by PIPESTATUS reads 0 whatever cargo did, because `|| true` resets it.
+cargo_test() {
+  local name="$1" pattern="$2" out st
+  shift 2
+  out="$(nice -n 19 cargo test -j 2 --release "$@" 2>&1)"; st=$?
+  printf '%s\n' "$out" | grep -E "$pattern" || true
+  if [ "$st" -ne 0 ]; then
+    echo "$name: cargo exited with status $st; the last lines:"
+    printf '%s\n' "$out" | tail -n 15
+    fails+=("$name")
+  fi
+}
 step "licence check"
-nice -n 19 cargo test -j 2 --release --test licences 2>&1 | grep -E "^test |test result|panicked|error" || true
-[ "${PIPESTATUS[0]}" -eq 0 ] || fails+=("licence check")
+cargo_test "licence check" "^test |test result|panicked|error|signal" --test licences
 python3 -I release/notices.py --check || fails+=("notices")
 step "guest rebuild (sandbox/build.sh --check)"
 nice -n 19 sandbox/build.sh --check || fails+=("guest rebuild")
@@ -22,7 +35,6 @@ tmp="$(mktemp -d "${TMPDIR:-/tmp}/bb-export.XXXXXX")"
 release/export.sh "$tmp/tree" HEAD || fails+=("export scan")
 rm -rf "${tmp:?}"
 step "cargo test"
-nice -n 19 cargo test -j 2 --release 2>&1 | grep -E "^test result|FAILED|panicked|^error" || true
-[ "${PIPESTATUS[0]}" -eq 0 ] || fails+=("cargo test")
+cargo_test "cargo test" "^test result|FAILED|panicked|^error|signal"
 echo
 if [ ${#fails[@]} -eq 0 ]; then echo "release check: all passed"; else echo "release check FAILED: ${fails[*]}"; exit 1; fi
