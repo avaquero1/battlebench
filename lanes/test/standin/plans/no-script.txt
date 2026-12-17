@@ -1,0 +1,2 @@
+build main bad
+build retry bad

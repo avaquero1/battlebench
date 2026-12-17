@@ -1,0 +1,12 @@
+{
+ "note": "Battle Bench's settings. Copy to battlebench.local.json (git-ignored) or point BB_CONFIG at a copy, and change what your machine needs. Relative paths are under the repository; ~/ is your home folder. Secrets are never written here: only where a lane reads them at run time.",
+ "prices": "prices/2026-12-13.json",
+ "matches": "matches",
+ "workbench": "workbench/rootfs",
+ "hook": null,
+ "arena": { "caps": "systemd", "cpu_quota_pct": 400, "memory_max": "4G", "threads": 4 },
+ "lanes": {
+  "api-key/claude": { "cli": null, "upstream": "https://api.anthropic.com" },
+  "plan/claude": { "cli": null, "token_file": null, "upstream": "https://api.anthropic.com" }
+ }
+}

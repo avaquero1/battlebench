@@ -1,0 +1,125 @@
+'use strict';
+// A fake Anthropic Messages API for the Claude lane's tests: no model, no network, no credit. It listens on a unix
+// socket (the proxy's upstream in tests is unix:<socket>) and plays a script of steps, one assistant message per step:
+//   { "tool": "Bash", "input": { "command": "..." } }     a tool call (any tool name the CLI has)
+//   { "text": "..." }                                      a final answer (end_turn)
+//   { "status": 429, "headers": {...}, "body": {...} }     an error answer (a plan window that ran out...)
+//   any step may add "setMeter": {...} (written to the script's meterFile as JSON: a fake usage meter),
+//   "delayMs": N (wait before answering), "usage": {...} (this step's token counts).
+// The step is chosen by the number of the fake's own tool calls already in the request (so a resumed session goes on
+// where it stopped). Requests from the CLI that aren't the main loop (no tools: titles, quota checks) get a short text answer.
+// Every request is logged to the script's log (JSON lines) WITHOUT any header value: for the login it logs only
+// whether the bearer token's (or else the x-api-key's) sha256 equals the expected one (authOk), and the header names.
+//
+// Usage: node fake-anthropic.js SCRIPT.json SOCKET      (prints "ready" when it listens)
+const fs = require('fs');
+const http = require('http');
+const crypto = require('crypto');
+
+const [scriptFile, sock] = process.argv.slice(2);
+const sha = (s) => crypto.createHash('sha256').update(s).digest('hex');
+const script = () => JSON.parse(fs.readFileSync(scriptFile, 'utf8')); // re-read: a test may change it between legs
+const log = (x) => fs.appendFileSync(script().log, JSON.stringify(Object.assign({ t: new Date().toISOString() }, x)) + '\n');
+let served = 0, mainCalls = 0; // script.byCall: the step is the number of main requests so far instead
+
+const DEFAULT_USAGE = { input: 1000, cacheRead: 20000, cacheWrite_5m: 500, cacheWrite_1h: 0, output: 300 };
+
+function usageBlock(u) {
+    return {
+        input_tokens: u.input || 0,
+        cache_read_input_tokens: u.cacheRead || 0,
+        cache_creation_input_tokens: (u.cacheWrite_5m || 0) + (u.cacheWrite_1h || 0),
+        cache_creation: { ephemeral_5m_input_tokens: u.cacheWrite_5m || 0, ephemeral_1h_input_tokens: u.cacheWrite_1h || 0 },
+        output_tokens: 1,
+    };
+}
+
+function message(model, step, u) {
+    const id = `msg_fake_${++served}`;
+    const content = step.tool
+        ? [{ type: 'tool_use', id: `toolu_fake_${served}`, name: step.tool, input: step.input || {} }]
+        : [{ type: 'text', text: step.text || 'ok' }];
+    return { id, type: 'message', role: 'assistant', model, content, stop_reason: step.tool ? 'tool_use' : 'end_turn', stop_sequence: null, usage: Object.assign(usageBlock(u), { output_tokens: u.output || 0 }) };
+}
+
+function sse(res, m, u) {
+    res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', 'request-id': `req_fake_${served}` });
+    const ev = (type, data) => res.write(`event: ${type}\ndata: ${JSON.stringify(Object.assign({ type }, data))}\n\n`);
+    ev('message_start', { message: Object.assign({}, m, { content: [], stop_reason: null, usage: usageBlock(u) }) });
+    ev('ping', {});
+    const c = m.content[0];
+    if (c.type === 'tool_use') {
+        ev('content_block_start', { index: 0, content_block: { type: 'tool_use', id: c.id, name: c.name, input: {} } });
+        const j = JSON.stringify(c.input);
+        const half = Math.floor(j.length / 2); // two chunks, as the real stream splits it
+        ev('content_block_delta', { index: 0, delta: { type: 'input_json_delta', partial_json: j.slice(0, half) } });
+        ev('content_block_delta', { index: 0, delta: { type: 'input_json_delta', partial_json: j.slice(half) } });
+    } else {
+        ev('content_block_start', { index: 0, content_block: { type: 'text', text: '' } });
+        ev('content_block_delta', { index: 0, delta: { type: 'text_delta', text: c.text } });
+    }
+    ev('content_block_stop', { index: 0 });
+    ev('message_delta', { delta: { stop_reason: m.stop_reason, stop_sequence: null }, usage: { output_tokens: u.output || 0 } });
+    ev('message_stop', {});
+    res.end();
+}
+
+const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (d) => { body += d; });
+    req.on('end', async () => {
+        const sc = script();
+        let j = {};
+        try { j = JSON.parse(body || '{}'); } catch (e) { /* not json */ }
+        const auth = req.headers.authorization || '';
+        const bearer = auth.startsWith('Bearer ') ? auth.slice(7) : (req.headers['x-api-key'] || '');
+        const tools = (j.tools || []).map((t) => t.type && t.type !== 'custom' ? `${t.type}:${t.name}` : t.name);
+        const lastUser = [...(j.messages || [])].reverse().find((x) => x.role === 'user');
+        const lastText = lastUser ? (typeof lastUser.content === 'string' ? lastUser.content : (lastUser.content || []).map((b) => b.text || (b.type === 'tool_result' ? '[tool_result]' : `[${b.type}]`)).join(' ')) : '';
+        const entry = {
+            method: req.method, path: req.url, model: j.model || null, stream: !!j.stream, messages: (j.messages || []).length, tools,
+            effort: (j.output_config && j.output_config.effort) || null, thinking: (j.thinking && j.thinking.type) || null,
+            authScheme: auth ? auth.split(' ')[0] : null, authOk: !!bearer && sha(bearer) === sc.tokenSha256,
+            xApiKey: 'x-api-key' in req.headers, beta: (req.headers['anthropic-beta'] || '').split(',').map((s) => s.trim()).filter(Boolean),
+            headerNames: Object.keys(req.headers).sort(), lastUser: lastText.slice(0, 300),
+        };
+        if (!/^\/v1\/messages(\?|$)/.test(req.url)) {
+            log(Object.assign(entry, { answer: 'count_tokens or other' }));
+            if (/count_tokens/.test(req.url)) { res.writeHead(200, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ input_tokens: 1234 })); }
+            res.writeHead(404, { 'content-type': 'application/json' }); return res.end('{"type":"error","error":{"type":"not_found_error","message":"fake: no such path"}}');
+        }
+        if (sc.requireAuth !== false && !entry.authOk) {
+            log(Object.assign(entry, { answer: 401 }));
+            res.writeHead(401, { 'content-type': 'application/json' });
+            return res.end('{"type":"error","error":{"type":"authentication_error","message":"fake: bad login"}}');
+        }
+        const main = (j.tools || []).length > 0 && (!sc.model || j.model === sc.model);
+        let step, n = null;
+        if (main) {
+            // Its own tool calls so far (an interrupt adds assistant messages of the CLI's own, which don't count).
+            n = sc.byCall ? mainCalls : (j.messages || []).filter((x) => x.role === 'assistant' && Array.isArray(x.content) && x.content.some((b) => b.type === 'tool_use' && /^toolu_fake_/.test(b.id || ''))).length;
+            mainCalls++;
+            step = (sc.steps || [])[n] || { text: 'Done.' };
+        } else step = { text: 'ok', usage: { input: 50, output: 5 } };
+        if (step.delayMs) await new Promise((r) => setTimeout(r, step.delayMs));
+        if (step.setMeter && sc.meterFile) { // merged into the fake meter; fiveHourResetsInS is made absolute
+            let m = {}; try { m = JSON.parse(fs.readFileSync(sc.meterFile, 'utf8')); } catch (e) { /* new */ }
+            Object.assign(m, step.setMeter);
+            if (m.fiveHourResetsInS !== undefined) { m.fiveHourResets = Date.now() + m.fiveHourResetsInS * 1000; delete m.fiveHourResetsInS; }
+            fs.writeFileSync(sc.meterFile, JSON.stringify(m));
+        }
+        const u = Object.assign({}, DEFAULT_USAGE, sc.usage || {}, step.usage || {});
+        if (step.status) {
+            log(Object.assign(entry, { main, step: n, answer: step.status }));
+            res.writeHead(step.status, Object.assign({ 'content-type': 'application/json' }, step.headers || {}));
+            return res.end(JSON.stringify(step.body || { type: 'error', error: { type: 'rate_limit_error', message: 'fake limit' } }));
+        }
+        const m = message(j.model, step, u);
+        log(Object.assign(entry, { main, step: n, answer: 200, usage: u, sent: step.tool ? `tool:${step.tool}` : 'text' }));
+        if (j.stream) sse(res, m, u);
+        else { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(m)); }
+    });
+});
+try { fs.unlinkSync(sock); } catch (e) { /* none */ }
+server.listen(sock, () => console.log('ready'));
+for (const s of ['SIGTERM', 'SIGINT']) process.on(s, () => { server.close(); process.exit(0); });

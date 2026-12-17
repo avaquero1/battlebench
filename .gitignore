@@ -1,3 +1,6 @@
 /target
 /out
 /.toolchain
+matches/
+battlebench.local.json
+/workbench/rootfs

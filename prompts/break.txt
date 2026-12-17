@@ -1,0 +1,5 @@
+Round {round} is over: {result}
+Match: you {me}, enemy {enemy}. Round {next} is on a new map, and you start {next_side}.
+The full record is in rounds/{round}/ (start with summary.md).
+You may change tank.js now: up to {minutes} minutes and ${usd} at list price, and you don't have to use them.
+The script in tank.js when you end your turn plays round {next}.

@@ -1,0 +1,8 @@
+# Side A of the runner's whole-match test (tests/match.rs).
+build main bad
+build retry ok
+break-1 main stall
+break-2 main void
+break-3 main money
+break-4 main bad
+break-4 retry bad

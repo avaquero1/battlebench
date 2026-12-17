@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# The stand-in lane (lanes/README.md has the lane contract). Outside the box it does what a lane does: it writes the
+# ledger (one made-up request a launch, more for `money`), and reports our side's failure (`void`), a refusal or a
+# provider limit (`pause`). Inside the box, box/standin.sh does the model's part with the real `arena` and `budget`.
+# What to do in each phase comes from plans/$BB_MODEL.txt: lines of `PHASE TURN WHAT` (TURN = main or retry).
+set -u
+plan="$BB_LANE_DIR/plans/$BB_MODEL.txt"
+what="$(awk -v p="$BB_PHASE" -v t="$BB_TURN" '$1 == p && $2 == t { print $3 }' "$plan" 2>/dev/null)"
+what="${what:-ok}"
+count="$BB_STATE/launches-$BB_PHASE-$BB_TURN"
+n=$(( $(cat "$count" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$count"
+led() { printf '%s\n' "$1" >> "$BB_LEDGER"; }
+req() { led '{"type":"request","model":"standin","effort":"none","tokens":{"input":2000,"output":400}}'; }
+echo "standin lane: $BB_PHASE $BB_TURN launch $n: $what (resume $BB_RESUME)"
+case "$what" in
+  void) if [ "$n" = 1 ]; then led '{"type":"infra","what":"the stand-in plays a failure on our side"}'; exit 75; fi; what=ok ;;
+  pause)
+    if [ "$n" = 1 ]; then
+      led "{\"type\":\"plan-limit\",\"status\":429,\"reset_unix\":$(( $(date +%s) + 2 ))}"
+      sleep 30 & s=$!; trap 'kill "$s"; exit 0' INT; wait "$s"; exit 0
+    fi
+    what=ok ;;
+  refuse) led '{"type":"refused","why":"the stand-in plays a refusal"}'; echo "I will not do this task."; exit 0 ;;
+esac
+req
+if [ "$what" = money ]; then ( while :; do req; sleep 0.2; done ) & fi
+"$BB_BOX_EXE" box "$BB_SIDE" --ro-at "$BB_LANE_DIR/box" /opt/lane --env "BB_DO=$what" --env "BB_PHASE=$BB_PHASE" \
+  --env "BB_TURN=$BB_TURN" -- /bin/bash /opt/lane/standin.sh < "$BB_PROMPT" &
+box=$!
+trap 'kill -INT "$box" 2>/dev/null; wait "$box"; exit 0' INT
+wait "$box"

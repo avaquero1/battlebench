@@ -22,9 +22,16 @@ use battlebench::{bots, replay, sandbox, show};
 const USAGE: &str = "\
 battlebench (bb1): the engine core and the script sandbox
 
-  battlebench battle --west BOT|FILE.js --east BOT|FILE.js [--seed N] [--map-seed N] [--round K] [--out DIR] [--sides]
+  battlebench battle --west BOT|FILE.js --east BOT|FILE.js [--seed N] [--map-seed N] [--round K] [--score W,E]
+                     [--out DIR] [--sides [--secret-map]]
       Plays one battle and writes its record to DIR (default out/battle-<seed>). --sides also writes each side's own
-      view to DIR/west and DIR/east. The map comes from --map-seed (default: the battle's seed).
+      view to DIR/west and DIR/east (--secret-map: with the map seed left out). The map comes from --map-seed (default:
+      the battle's seed). --score is the match score before this round.
+  battlebench match --a LANE:MODEL[:EFFORT]|house:BOT --b ... [--deal bb1|test|FILE] [--maps S1,..,S5 | --set FILE]
+                    [--seed N] [--id ID] [--out DIR] [--wait]
+      Plays a whole match (design 4): the build, five rounds and four breaks, and writes the match folder (RUNNER.md).
+  battlebench box SIDE_DIR [--ro-at SRC DEST]... [--env K=V]... -- CMD...
+      Runs CMD in a side's model box (lanes call it).
   battlebench replay DIR                 Plays a record again and checks every file is byte-identical.
   battlebench show DIR --tick T [--to T2] [--every N]
                                          The text picture of a record after tick T .
@@ -103,9 +110,42 @@ fn arena(args: Vec<String>) -> Result<(), String> {
     }
 }
 
+/// `battlebench box SIDE [--ro-at SRC DEST]... [--env K=V]... -- CMD...`: runs CMD in the side's model box (a lane's
+/// launch script calls it; src/boxes.rs says what the box sees).
+fn model_box(args: &[String]) -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
+    let side = PathBuf::from(args.first().ok_or("box SIDE_DIR [--ro-at SRC DEST]... [--env K=V]... -- CMD...")?);
+    let b = battlebench::boxes::ModelBox::load(&side)?;
+    let (mut extra, mut env, mut i) = (vec![], vec![], 1);
+    while i < args.len() && args[i] != "--" {
+        match args[i].as_str() {
+            "--ro-at" if i + 2 < args.len() => {
+                extra.push((PathBuf::from(&args[i + 1]), args[i + 2].clone()));
+                i += 3;
+            }
+            "--env" if i + 1 < args.len() => {
+                let (k, v) = args[i + 1].split_once('=').ok_or(format!("--env K=V, not {:?}", args[i + 1]))?;
+                env.push((k.to_string(), v.to_string()));
+                i += 2;
+            }
+            a => return Err(format!("box: unknown argument {a:?}")),
+        }
+    }
+    let cmd: Vec<String> = args.get(i + 1..).map(|c| c.to_vec()).unwrap_or_default();
+    let cmd = if cmd.is_empty() { vec!["/bin/bash".to_string(), "-l".to_string()] } else { cmd };
+    let mut c = b.command(&extra, &env, &cmd).map_err(|e| e.to_string())?;
+    Err(format!("box: {}", c.exec()))
+}
+
 fn run(args: Vec<String>) -> Result<(), String> {
     if args.first().map(String::as_str) == Some("arena") {
         return arena(args[1..].to_vec());
+    }
+    if args.first().map(String::as_str) == Some("match") {
+        return battlebench::runner::main(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("box") {
+        return model_box(&args[1..]);
     }
     let cmd = args.first().cloned().unwrap_or_default();
     let rest = &args[1.min(args.len())..];
@@ -166,6 +206,16 @@ fn run(args: Vec<String>) -> Result<(), String> {
             let seed = arg(rest, "--seed").map(|s| num(&s)).transpose()?.unwrap_or(1);
             let map_seed = arg(rest, "--map-seed").map(|s| num(&s)).transpose()?.unwrap_or(seed);
             let round = arg(rest, "--round").map(|s| num(&s)).transpose()?.unwrap_or(1) as u32;
+            let score = match arg(rest, "--score") {
+                Some(s) => {
+                    let v: Vec<u32> = s.split(',').map(|x| x.parse().map_err(|_| format!("--score W,E: {s:?}"))).collect::<Result<_, _>>()?;
+                    if v.len() != 2 {
+                        return Err(format!("--score W,E: {s:?}"));
+                    }
+                    [v[0], v[1]]
+                }
+                None => [0, 0],
+            };
             let out = PathBuf::from(arg(rest, "--out").unwrap_or(format!("out/battle-{seed}")));
             if recipe != Recipe::BB1 {
                 return Err("--recipe is for series and map only (a record's map must be what its seed makes)".into());
@@ -174,7 +224,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
             let (w, wsrc) = sandbox::controller(&west)?;
             let (e, esrc) = sandbox::controller(&east)?;
             let t0 = std::time::Instant::now();
-            let rec = Battle::new(&rules, &map, [w, e], seed, round, [0, 0]).run();
+            let rec = Battle::new(&rules, &map, [w, e], seed, round, score).run();
             let secs = t0.elapsed().as_secs_f64();
             record::write(&out, &rec, Pov::Neutral).map_err(|e| e.to_string())?;
             // the scripts that played go beside the neutral record, so `replay` can play it again
@@ -186,9 +236,14 @@ fn run(args: Vec<String>) -> Result<(), String> {
                 }
             }
             if rest.iter().any(|a| a == "--sides") {
+                // --secret-map: a match round's map seed is secret (design 3.3), so the sides' views say null
+                let mut side_rec = rec.clone();
+                if rest.iter().any(|a| a == "--secret-map") {
+                    side_rec.map.seed = None;
+                }
                 for slot in 0..2 {
                     let d = out.join(battlebench::engine::SIDES[slot]);
-                    record::write(&d, &rec, Pov::Side(slot)).map_err(|e| e.to_string())?;
+                    record::write(&d, &side_rec, Pov::Side(slot)).map_err(|e| e.to_string())?;
                 }
             }
             say!("{}", record::summary_md(&rec, Pov::Neutral));

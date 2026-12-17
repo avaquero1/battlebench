@@ -1,0 +1,137 @@
+'use strict';
+// The lanes' shared proxy (lanes/lib/proxy.js), with the api-key lane's login: provider-side tools, the money limit,
+// token counts, and the secret from a file or an environment variable. Against a FAKE Anthropic upstream: no model is
+// called, no network is used, and the secret is a random test token. Copied from Screeps Bench's lane tests.
+// Run: node --test lanes/       (tests/lane.rs runs it under cargo test)
+const test = require('node:test');
+const assert = require('node:assert');
+const fs = require('fs');
+const path = require('path');
+const proxy = require('../proxy');
+const prices = require('../prices');
+const { TMP, P, HAIKU, TOKEN, TOKEN_FILE, TOKEN_SHA, startFake, startProxy, readJsonl, call, tool, msg, tokenHits } = require('./helpers');
+
+test('proxy: provider-side tools, MCP servers and tools off the list are refused, and nothing reaches the upstream', async () => {
+    assert.match(proxy.refuseBody({ tools: [{ type: 'web_search_20250305', name: 'web_search' }] }, null), /provider-side.*web_search_20250305/);
+    assert.match(proxy.refuseBody({ tools: [{ type: 'web_fetch_20250910', name: 'web_fetch' }] }, null), /web_fetch/);
+    assert.match(proxy.refuseBody({ tools: [{ type: 'code_execution_20250825', name: 'code_execution' }] }, null), /code_execution/);
+    assert.match(proxy.refuseBody({ tools: [tool('Bash'), tool('WebFetch')] }, ['Bash']), /WebFetch is not on the lane's list/);
+    assert.match(proxy.refuseBody({ mcp_servers: [{ type: 'url', url: 'https://x' }] }, null), /MCP/);
+    assert.strictEqual(proxy.refuseBody({ tools: [tool('Bash'), { type: 'custom', name: 'Read' }] }, ['Bash', 'Read']), null);
+
+    const fake = await startFake('p-tools', { steps: [{ text: 'hello' }] });
+    const px = await startProxy('p-tools', fake);
+    let r = await call(px.sock, msg({ tools: [tool('Bash'), { type: 'web_search_20250305', name: 'web_search', max_uses: 5 }] }));
+    assert.strictEqual(r.status, 400);
+    assert.match(r.body, /provider-side/);
+    r = await call(px.sock, msg({ tools: [tool('Bash'), tool('WebSearch')] }));
+    assert.strictEqual(r.status, 400);
+    r = await call(px.sock, msg(), { pathName: '/api/oauth/profile' }); // not a model endpoint
+    assert.strictEqual(r.status, 404);
+    assert.strictEqual(fake.log().length, 0, 'nothing was forwarded');
+    const l = px.ledger();
+    assert.deepStrictEqual(l.map((x) => x.type), ['blocked', 'infra', 'blocked', 'infra']); // a void: our settings let it through
+    r = await call(px.sock, msg()); // an allowed request goes through
+    assert.strictEqual(r.status, 200);
+    assert.strictEqual(fake.log().length, 1);
+    px.stop(); fake.stop();
+});
+
+test('proxy: the money limit refuses every request once the ledger reaches the phase\'s limit, and a closed turn refuses too', async () => {
+    const fake = await startFake('p-limit', { steps: [{ text: 'a' }, { text: 'b' }] });
+    // A ledger that already holds $0.0005125 of Haiku requests; limit $0.001.
+    const one = JSON.stringify({ type: 'request', model: 'claude-haiku-5-5', tokens: { input: 1000, cacheRead: 20000, cacheWrite_5m: 500, output: 300 } });
+    const px = await startProxy('p-limit', fake, { usd: 0.001, ledger: `${one}\n` });
+    assert.strictEqual((await call(px.sock, msg())).status, 200); // $0.0005 < $0.001: forwarded, and now $0.001025
+    const r = await call(px.sock, msg());
+    assert.strictEqual(r.status, 400);
+    assert.match(r.body, /money limit is used up/);
+    assert.strictEqual((await call(px.sock, msg())).status, 400);
+    const l = px.ledger();
+    assert.deepStrictEqual(l.map((x) => x.type), ['request', 'request', 'limit']); // one limit line, however many refusals
+    assert.strictEqual(fake.log().length, 1);
+    // A closed turn (the runner's cut): refused with the reason.
+    fs.writeFileSync(path.join(px.dir, 'control', 'closed'), 'paused: test\n');
+    assert.match((await call(px.sock, msg({ messages: [{ role: 'user', content: 'x' }] }))).body, /paused: test/);
+    px.stop(); fake.stop();
+});
+
+test('proxy: tokens are counted from the stream and from a JSON body, in the price file\'s kinds', async () => {
+    const u = { input: 1234, cacheRead: 56789, cacheWrite_5m: 300, cacheWrite_1h: 700, output: 4321 };
+    const fake = await startFake('p-count', { steps: [{ tool: 'Bash', input: { command: 'ls' }, usage: u }, { tool: 'Bash', input: { command: 'ls' }, usage: u }], model: null });
+    const px = await startProxy('p-count', fake);
+    assert.strictEqual((await call(px.sock, msg())).status, 200);
+    assert.strictEqual((await call(px.sock, msg({ stream: false, messages: [{ role: 'user', content: 'a' }, { role: 'assistant', content: 'b' }, { role: 'user', content: 'c' }] }))).status, 200);
+    assert.strictEqual((await call(px.sock, msg({ model: 'claude-haiku-5-5-20261001' }))).status, 200); // a dated id: priced as its row
+    const l = px.ledger().filter((x) => x.type === 'request');
+    assert.strictEqual(l.length, 3);
+    for (const x of l) assert.deepStrictEqual(x.tokens, u);
+    assert.strictEqual(l[2].model, 'claude-haiku-5-5');
+    assert.strictEqual(l[2].modelSent, 'claude-haiku-5-5-20261001');
+    const sum = prices.sumLedger(fs.readFileSync(path.join(px.dir, 'ledger.jsonl'), 'utf8'), (m) => prices.row(P, m));
+    const one = prices.priceRequest(HAIKU, u).usd;
+    assert.ok(Math.abs(sum.usd - 3 * one) < 1e-6, `${sum.usd} vs ${3 * one}`); // the ledger sum is rounded to 1e-6
+    // The pure parts: a message_delta's output count replaces the start's; a missing 5m/1h split counts as 5m.
+    const s = proxy.sseUsage();
+    s.push('event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":5,"cache_creation_input_tokens":9,"cache_read_input_tokens":7,"output_tokens":1}}}\n\n');
+    s.push('event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":42}}\n\n');
+    assert.deepStrictEqual(s.get().tokens, { input: 5, cacheRead: 7, cacheWrite_5m: 9, cacheWrite_1h: 0, output: 42 });
+    // Upstream errors: a 529 then a success = a retry line; a plan 429 = a plan-limit line (the runner pauses the turn).
+    px.stop(); fake.stop();
+    const fake2 = await startFake('p-errors', { steps: [{ status: 529 }, { text: 'ok' }], byCall: true });
+    const px2 = await startProxy('p-errors', fake2);
+    assert.strictEqual((await call(px2.sock, msg())).status, 529);
+    assert.strictEqual((await call(px2.sock, msg({ messages: [{ role: 'user', content: 'a' }, { role: 'assistant', content: 'b' }, { role: 'user', content: 'c' }] }))).status, 200);
+    assert.deepStrictEqual(px2.ledger().map((x) => x.type), ['upstream-error', 'retry', 'request']);
+    px2.stop(); fake2.stop();
+    // With the api-key login a 429 is a provider error like any other (only a plan lane's auth knows a plan window).
+    const fake3 = await startFake('p-429', { steps: [{ status: 429, headers: { 'anthropic-ratelimit-unified-status': 'rejected' } }] });
+    const px3 = await startProxy('p-429', fake3);
+    assert.strictEqual((await call(px3.sock, msg())).status, 429);
+    assert.deepStrictEqual(px3.ledger().map((x) => x.type), ['upstream-error']);
+    px3.stop(); fake3.stop();
+});
+
+test('proxy: the key goes upstream in place of the box\'s placeholder, is never logged, and an unsafe token file is refused', async () => {
+    const fake = await startFake('p-login', { steps: [{ text: 'ok' }] });
+    const px = await startProxy('p-login', fake);
+    assert.strictEqual((await call(px.sock, msg(), { headers: { 'x-api-key': 'sk-ant-box-should-not-pass' } })).status, 200);
+    const f = fake.log()[0];
+    assert.strictEqual(f.authOk, true, 'the upstream got the test token (checked by its sha256)');
+    assert.ok(f.xApiKey, 'the key went as x-api-key');
+    assert.ok(!f.headerNames.includes('authorization'));
+    const up = readJsonl(path.join(px.dir, 'proxy.log')).find((x) => x.event === 'up');
+    assert.strictEqual(up.tokenSha256, TOKEN_SHA.slice(0, 12));
+    assert.deepStrictEqual(tokenHits(path.join(TMP, 'p-login')), []);
+    px.stop(); fake.stop();
+    // Mode 644, a link, an empty file: the proxy won't start, and says why without the token.
+    const bad = path.join(TMP, 'secrets', 'bad-token');
+    fs.writeFileSync(bad, `${TOKEN}\n`, { mode: 0o644 }); fs.chmodSync(bad, 0o644);
+    let r = await startProxy('p-login-644', fake, { tokenFile: bad });
+    assert.strictEqual(r.exitCode, 3); assert.match(r.err, /mode 644/); assert.ok(!r.err.includes(TOKEN));
+    const link = path.join(TMP, 'secrets', 'link-token');
+    fs.symlinkSync(TOKEN_FILE, link);
+    r = await startProxy('p-login-link', fake, { tokenFile: link });
+    assert.strictEqual(r.exitCode, 3); assert.match(r.err, /not a regular file/);
+    fs.rmSync(bad); fs.rmSync(link);
+});
+
+// ---- the night and the cap -------------------------------------------------------------------------------------------
+
+test('proxy: the login from an environment variable goes upstream, is removed from the proxy\'s environment, and is never logged', async () => {
+    const fake = await startFake('p-env', { steps: [{ text: 'ok' }] });
+    const px = await startProxy('p-env', fake, { tokenEnv: TOKEN });
+    assert.strictEqual((await call(px.sock, msg())).status, 200);
+    assert.strictEqual(fake.log()[0].authOk, true);
+    assert.deepStrictEqual(tokenHits(path.join(TMP, 'p-env')), []);
+    assert.strictEqual(proxy.envToken.length, 1);
+    process.env.BB_TEST_ENV_TOKEN = 'abc';
+    assert.strictEqual(proxy.envToken('BB_TEST_ENV_TOKEN'), 'abc');
+    assert.strictEqual(process.env.BB_TEST_ENV_TOKEN, undefined, 'read once, then gone from the environment');
+    assert.throws(() => proxy.envToken('BB_TEST_ENV_TOKEN'), /must hold the token/);
+    px.stop(); fake.stop();
+});
+
+test('after the tests: the test login is in no file the proxies or the fake wrote', () => {
+    assert.deepStrictEqual(tokenHits(TMP), []);
+});

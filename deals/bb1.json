@@ -1,0 +1,14 @@
+{
+ "format": "bb1-deal/1",
+ "name": "bb1",
+ "note": "Design 4.1, 4.5, 4.7: the limits of a side in a match. They are safety nets: a phase that reaches one is flagged (design 5.6), not failed.",
+ "rounds": 5,
+ "build": { "time_s": 3600, "usd": 15 },
+ "break": { "time_s": 900, "usd": 4 },
+ "retry": { "time_s": 300 },
+ "stall_s": 600,
+ "grace_s": 60,
+ "void_resumes": 2,
+ "max_pauses": 2,
+ "meter_every_s": 60
+}

@@ -1,0 +1,15 @@
+{
+ "format": "bb1-deal/1",
+ "name": "test",
+ "test": true,
+ "note": "For the runner's tests with the stand-in lane: the same rules as bb1, in seconds.",
+ "rounds": 5,
+ "build": { "time_s": 20, "usd": 1 },
+ "break": { "time_s": 8, "usd": 0.5 },
+ "retry": { "time_s": 6 },
+ "stall_s": 3,
+ "grace_s": 2,
+ "void_resumes": 2,
+ "max_pauses": 2,
+ "meter_every_s": 1
+}

@@ -1,0 +1,10 @@
+{
+ "format": "bb1-lane/1",
+ "kind": "test",
+ "name": "standin",
+ "note": "A scripted stand-in for a model, for the runner's tests: it plays a plan (plans/<model>.txt) of what to do in each phase, in the real model's box, with the real arena. It calls no model. Its made-up requests are priced with test_price, so it plays only on a test deal.",
+ "launch": "launch.sh",
+ "models": null,
+ "secret_env": [],
+ "test_price": { "input": 10, "output": 50 }
+}

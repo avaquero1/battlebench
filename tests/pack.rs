@@ -103,7 +103,7 @@ fn api_and_tools_md_have_the_limits() {
 #[test]
 fn the_pack_has_no_house_code_and_the_files_of_design_4_3() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    for f in ["RULES.md", "API.md", "TOOLS.md", "RECORD.md", "example/tank.js", "tank.js"] {
+    for f in ["TASK.md", "RULES.md", "API.md", "TOOLS.md", "RECORD.md", "example/tank.js", "tank.js"] {
         assert!(root.join("pack").join(f).is_file(), "pack/{f} is missing");
     }
     let mut lines = vec![];

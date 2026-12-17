@@ -1,0 +1,155 @@
+//! Dollars at list price from a lane's ledger (design 4.5, 5.3). The price file is dated (`prices/<date>.json`); the
+//! match records which one priced it, so an old match can be priced again with a later file. The same rules as the
+//! Claude lane's proxy (`lanes/claude/prices.js`): a long-prompt tier applies to the whole request, and a token kind a
+//! row has no price for is charged at the row's input price.
+
+use serde_json::{Map, Value};
+
+pub struct Prices {
+    pub file: Value,
+}
+
+impl Prices {
+    pub fn load(path: &std::path::Path) -> Result<Prices, String> {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let file: Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        if file["format"] != "bb1-prices/1" {
+            return Err(format!("{}: not a price file (format bb1-prices/1)", path.display()));
+        }
+        Ok(Prices { file })
+    }
+
+    /// The row of a model: exact, or without a date suffix (`-20261101`).
+    pub fn row(&self, model: &str) -> Option<&Value> {
+        let m = &self.file["models"];
+        m.get(model).or_else(|| {
+            let (base, tail) = model.rsplit_once('-')?;
+            (tail.len() == 8 && tail.bytes().all(|b| b.is_ascii_digit())).then(|| m.get(base)).flatten()
+        })
+    }
+}
+
+/// The price of one request (tokens by kind), and whether the long tier applied.
+pub fn price_request(row: &Value, tokens: &Map<String, Value>) -> (f64, bool) {
+    let prompt: f64 = tokens.iter().filter(|(k, _)| *k == "input" || *k == "cacheRead" || k.starts_with("cacheWrite")).map(|(_, v)| v.as_f64().unwrap_or(0.0)).sum();
+    let long = row["long"]["abovePromptTokens"].as_f64().is_some_and(|t| prompt > t);
+    let rates = if long { &row["long"] } else { row };
+    let mut usd = 0.0;
+    for (k, n) in tokens {
+        let n = n.as_f64().unwrap_or(0.0);
+        if n == 0.0 {
+            continue;
+        }
+        let rate = rates[k.as_str()].as_f64().or_else(|| rates["input"].as_f64()).unwrap_or(0.0);
+        usd += n * rate / 1e6;
+    }
+    (usd, long)
+}
+
+/// A ledger added up. Lines (JSONL, written by the lane; `lanes/README.md`):
+/// `request` (model, effort, tokens), `retry` (s), `limit`, `infra` (what), `refused` (why), `plan-limit` (reset),
+/// `blocked`; anything else counts as activity only.
+#[derive(Debug, Default, Clone)]
+pub struct Sum {
+    pub usd: f64,
+    pub requests: u64,
+    pub tokens: Map<String, Value>,
+    pub retry_s: f64,
+    pub infra: Vec<String>,
+    pub refused: Option<String>,
+    pub limit: bool,
+    pub plan_limit: Option<Value>,
+    pub plan_limits: usize,
+    pub unpriced: Vec<String>,
+    pub efforts: Map<String, Value>,
+    pub lines: u64,
+}
+
+impl Sum {
+    pub fn json(&self) -> Value {
+        serde_json::json!({
+            "usd": (self.usd * 1e6).round() / 1e6, "requests": self.requests, "tokens": self.tokens, "retry_s": self.retry_s,
+            "infra": self.infra, "refused": self.refused, "limit": self.limit, "unpriced": self.unpriced, "efforts": self.efforts,
+        })
+    }
+}
+
+/// Adds up a ledger's text. A half-written last line is skipped. `test_price` is a lane's own row for its made-up
+/// requests (the stand-in lane); a real lane has none.
+pub fn sum_ledger(text: &str, prices: &Prices, test_price: Option<&Value>) -> Sum {
+    let mut s = Sum::default();
+    for line in text.lines() {
+        let Ok(e) = serde_json::from_str::<Value>(line) else { continue };
+        s.lines += 1;
+        match e["type"].as_str().unwrap_or("") {
+            "request" => {
+                s.requests += 1;
+                let model = e["model"].as_str().unwrap_or("");
+                if let Some(eff) = e["effort"].as_str() {
+                    let n = s.efforts.get(eff).and_then(Value::as_u64).unwrap_or(0);
+                    s.efforts.insert(eff.into(), (n + 1).into());
+                }
+                let empty = Map::new();
+                let tokens = e["tokens"].as_object().unwrap_or(&empty);
+                for (k, v) in tokens {
+                    let n = s.tokens.get(k).and_then(Value::as_u64).unwrap_or(0) + v.as_u64().unwrap_or(0);
+                    s.tokens.insert(k.clone(), n.into());
+                }
+                match prices.row(model).or(test_price) {
+                    Some(row) => s.usd += price_request(row, tokens).0,
+                    None if !s.unpriced.iter().any(|m| m == model) => s.unpriced.push(model.into()),
+                    None => {}
+                }
+            }
+            "retry" => s.retry_s += e["s"].as_f64().unwrap_or(0.0),
+            "limit" => s.limit = true,
+            "infra" => s.infra.push(e["what"].as_str().unwrap_or("infra").into()),
+            "refused" => s.refused = s.refused.take().or(Some(e["why"].as_str().unwrap_or("refused").into())),
+            "plan-limit" => {
+                s.plan_limit = Some(e.clone());
+                s.plan_limits += 1;
+            }
+            _ => {}
+        }
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn prices() -> Prices {
+        Prices::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("prices/2026-12-13.json")).unwrap()
+    }
+
+    #[test]
+    fn haiku_long_tier_and_dated_ids() {
+        let p = prices();
+        assert!(p.row("claude-haiku-5-5-20261101").is_some());
+        assert!(p.row("claude-haiku-5-5-x").is_none());
+        let row = p.row("claude-haiku-5-5").unwrap();
+        let t = |input: u64| serde_json::json!({"input": input, "output": 1000}).as_object().unwrap().clone();
+        let (short, l1) = price_request(row, &t(100_000));
+        let (long, l2) = price_request(row, &t(100_001));
+        assert!(!l1 && l2);
+        assert!((short - (0.1 * 0.1 + 0.0005)).abs() < 1e-9, "{short}");
+        assert!((long - (100_001.0 * 0.5 / 1e6 + 1000.0 * 2.5 / 1e6)).abs() < 1e-9, "{long}");
+    }
+
+    #[test]
+    fn ledger_sum() {
+        let p = prices();
+        let text = concat!(
+            "{\"type\":\"request\",\"model\":\"claude-opus-5-5\",\"effort\":\"high\",\"tokens\":{\"input\":1000000,\"output\":100000}}\n",
+            "{\"type\":\"retry\",\"s\":2.5}\n{\"type\":\"infra\",\"what\":\"x\"}\n{\"type\":\"request\",\"model\":\"nobody\",\"tokens\":{\"input\":5}}\n",
+            "{\"type\":\"request\",\"model\":\"claude-opus"
+        );
+        let s = sum_ledger(text, &p, None);
+        assert!((s.usd - 6.0).abs() < 1e-9, "{}", s.usd);
+        assert_eq!(s.requests, 2);
+        assert_eq!(s.retry_s, 2.5);
+        assert_eq!(s.infra, vec!["x"]);
+        assert_eq!(s.unpriced, vec!["nobody"]);
+    }
+}

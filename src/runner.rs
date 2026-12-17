@@ -1,0 +1,1370 @@
+//! The match runner (design 4.1–4.9, 5.5, 5.6; step 5 of 8.1). `battlebench match` plays one match between two sides
+//! and writes its folder. A side is a model through a lane (`lanes/<name>/`) or a house bot (`house:still`).
+//!
+//! The phases: the build, then five rounds with a break after each of the first four (design decision 1: all five
+//! rounds are played). Both sides work at the same time; a round starts when both have ended their turn or hit a limit.
+//! In each turn the runner keeps the side's budget file, prices its ledger, and cuts it at the phase's time or money,
+//! after a stall, at a cap of the optional hook, or when our side failed (void: resumed at most `void_resumes` times).
+//! A cut copies `tank.js` first, then sends SIGINT to the lane (which ends the model's turn) and kills the lane's
+//! process group after `grace_s`. The handed-in script gets the load check (design 4.7) and one retry of 5 minutes.
+//!
+//! The match folder (private: it holds both scripts, the maps and their seeds):
+//!   match.json     what was asked and what it ran on (maps and seeds, deal, sides, lanes, versions)
+//!   runner.log     one line per event
+//!   rounds/k/      the neutral record of round k, with both scripts in scripts/west.js and scripts/east.js
+//!   sides/A|B/     work/ (the model's /work), home/, arena/ (socket), budget/, phases/<phase>/ (prompt, ledger, lane
+//!                  output, phase.json), handed-in scripts, lane/ (the lane's own state), logs/
+//!   result.json    labels (design 5.5), the score, every phase's time, money and limits hit (5.6)
+//!   summary.md     the same in a few lines
+//!
+//! Host-only parts (a plan's usage meter, a quiet machine, rows for a usage ledger) are behind one optional hook (`hook` in the
+//! local settings, or BB_HOOK): `hook precheck|meter|event`, a JSON object on stdin and one on stdout (hooks/README.md).
+
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::io::Write as _;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::boxes::{self, Config, ModelBox};
+use crate::prices::{sum_ledger, Prices, Sum};
+
+pub const SIDE_NAMES: [&str; 2] = ["A", "B"];
+
+/// One side as asked on the command line: `LANE:MODEL[:EFFORT]` or `house:BOT`.
+#[derive(Clone, Debug)]
+pub enum SideSpec {
+    Lane { lane: String, model: String, effort: Option<String> },
+    House(String),
+}
+
+impl SideSpec {
+    pub fn parse(s: &str) -> Result<SideSpec, String> {
+        let parts: Vec<&str> = s.split(':').collect();
+        match parts.as_slice() {
+            ["house", bot] if crate::house::HOUSE.contains(bot) => Ok(SideSpec::House(bot.to_string())),
+            ["house", bot] => Err(format!("house:{bot}: not a house bot ({})", crate::house::HOUSE.join(", "))),
+            [lane, model] => Ok(SideSpec::Lane { lane: lane.to_string(), model: model.to_string(), effort: None }),
+            [lane, model, effort] => Ok(SideSpec::Lane { lane: lane.to_string(), model: model.to_string(), effort: Some(effort.to_string()) }),
+            _ => Err(format!("a side is LANE:MODEL[:EFFORT] or house:BOT, not {s:?}")),
+        }
+    }
+    fn json(&self) -> Value {
+        match self {
+            SideSpec::Lane { lane, model, effort } => json!({"kind": "lane", "lane": lane, "model": model, "effort": effort}),
+            SideSpec::House(b) => json!({"kind": "house", "bot": b}),
+        }
+    }
+}
+
+pub struct Opts {
+    pub sides: [SideSpec; 2],
+    pub deal: PathBuf,
+    pub out: Option<PathBuf>,
+    pub id: Option<String>,
+    pub maps: Option<Vec<u64>>,
+    pub seed: Option<u64>,
+    pub wait: bool,
+}
+
+/// The deal: the limits of design 4.1/4.5 (deals/bb1.json), or a test deal in seconds.
+#[derive(Clone, Debug)]
+pub struct Deal {
+    pub name: String,
+    pub test: bool,
+    pub rounds: u32,
+    pub build: (f64, f64),
+    pub brk: (f64, f64),
+    pub retry_s: f64,
+    pub stall_s: f64,
+    pub grace_s: f64,
+    pub void_resumes: u32,
+    pub max_pauses: u32,
+    pub meter_every_s: f64,
+    pub raw: Value,
+}
+
+impl Deal {
+    pub fn load(p: &Path) -> Result<Deal, String> {
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?).map_err(|e| format!("{}: {e}", p.display()))?;
+        if v["format"] != "bb1-deal/1" {
+            return Err(format!("{}: not a deal (format bb1-deal/1)", p.display()));
+        }
+        let f = |ptr: &str| v.pointer(ptr).and_then(Value::as_f64).ok_or(format!("{}: no {ptr}", p.display()));
+        Ok(Deal {
+            name: v["name"].as_str().unwrap_or("?").into(),
+            test: v["test"].as_bool().unwrap_or(false),
+            rounds: f("/rounds")? as u32,
+            build: (f("/build/time_s")?, f("/build/usd")?),
+            brk: (f("/break/time_s")?, f("/break/usd")?),
+            retry_s: f("/retry/time_s")?,
+            stall_s: f("/stall_s")?,
+            grace_s: f("/grace_s")?,
+            void_resumes: f("/void_resumes")? as u32,
+            max_pauses: f("/max_pauses")? as u32,
+            meter_every_s: f("/meter_every_s")?,
+            raw: v,
+        })
+    }
+}
+
+fn now_unix() -> f64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
+}
+
+fn iso_now() -> String {
+    // UTC, seconds; no date crate: days from the epoch to y-m-d (the civil-from-days algorithm).
+    let s = now_unix() as i64;
+    let (days, rem) = (s.div_euclid(86_400), s.rem_euclid(86_400));
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", if m <= 2 { y + 1 } else { y }, m, d, rem / 3600, rem / 60 % 60, rem % 60)
+}
+
+fn sha_hex(b: &[u8]) -> String {
+    Sha256::digest(b).iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn random_u64() -> u64 {
+    let mut b = [0u8; 8];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read;
+        let _ = f.read_exact(&mut b);
+    }
+    u64::from_le_bytes(b)
+}
+
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for e in std::fs::read_dir(from)? {
+        let e = e?;
+        let p = e.path();
+        if p.is_dir() {
+            copy_tree(&p, &to.join(e.file_name()))?;
+        } else {
+            std::fs::copy(&p, to.join(e.file_name()))?;
+        }
+    }
+    Ok(())
+}
+
+/// The pack's id: the SHA-256 of its files' names and bytes, in order (design 4.3: part of the version id).
+pub fn pack_id(pack: &Path) -> String {
+    let mut files = vec![];
+    fn walk(d: &Path, base: &Path, out: &mut Vec<(String, Vec<u8>)>) {
+        let mut es: Vec<_> = std::fs::read_dir(d).map(|r| r.filter_map(|e| e.ok()).map(|e| e.path()).collect()).unwrap_or_default();
+        es.sort();
+        for p in es {
+            if p.is_dir() {
+                walk(&p, base, out);
+            } else {
+                out.push((p.strip_prefix(base).unwrap().to_string_lossy().to_string(), std::fs::read(&p).unwrap_or_default()));
+            }
+        }
+    }
+    walk(pack, pack, &mut files);
+    let mut h = Sha256::new();
+    for (n, b) in files {
+        h.update(n.as_bytes());
+        h.update([0]);
+        h.update((b.len() as u64).to_le_bytes());
+        h.update(&b);
+    }
+    h.finalize().iter().take(8).map(|x| format!("{x:02x}")).collect()
+}
+
+/// Fills `{name}` in a prompt template.
+pub fn fill(t: &str, vals: &[(&str, String)]) -> String {
+    let mut s = t.to_string();
+    for (k, v) in vals {
+        s = s.replace(&format!("{{{k}}}"), v);
+    }
+    s
+}
+
+/// The sentence of the break message about a round, from the neutral summary.json, for `slot`'s side (design 4.9).
+pub fn result_sentence(summary: &Value, slot: usize) -> String {
+    let me = crate::engine::SIDES[slot];
+    let en = crate::engine::SIDES[1 - slot];
+    let r = &summary["result"];
+    let ticks = r["ticks"].as_u64().unwrap_or(1).max(1) as u32;
+    let at = crate::fmt::clock(ticks - 1);
+    let (am, ae) = (r["armour"][me].as_u64().unwrap_or(0), r["armour"][en].as_u64().unwrap_or(0));
+    match (r["winner"].as_str(), r["how"].as_str().unwrap_or("")) {
+        (None, "both-destroyed") => format!("a draw. Both tanks were destroyed at {at}."),
+        (None, _) => format!("a draw on armour at the time limit ({at}): you {am}, the enemy {ae}."),
+        (Some(w), "destroyed") if w == me => format!("you won. You destroyed the enemy at {at}; you had {am} armour left."),
+        (Some(_), "destroyed") => format!("you lost. The enemy destroyed you at {at}; it had {ae} armour left."),
+        (Some(w), _) if w == me => format!("you won on armour at the time limit ({at}): you {am}, the enemy {ae}."),
+        (Some(_), _) => format!("you lost on armour at the time limit ({at}): you {am}, the enemy {ae}."),
+    }
+}
+
+/// The lane of a side: `lanes/<name>/lane.json`.
+#[derive(Clone)]
+struct Lane {
+    dir: PathBuf,
+    v: Value,
+    name: String,
+}
+
+impl Lane {
+    fn load(root: &Path, name: &str) -> Result<Lane, String> {
+        // KIND/NAME: api-key/claude, plan/claude, test/standin (lanes/README.md)
+        let ok = |p: &str| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        if !matches!(name.split('/').collect::<Vec<_>>().as_slice(), [k, n] if ok(k) && ok(n)) {
+            return Err(format!("lane {name:?}: KIND/NAME, such as api-key/claude"));
+        }
+        let dir = root.join("lanes").join(name);
+        let f = dir.join("lane.json");
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&f).map_err(|e| format!("{}: {e}", f.display()))?).map_err(|e| format!("{}: {e}", f.display()))?;
+        if v["format"] != "bb1-lane/1" {
+            return Err(format!("{}: not a lane (format bb1-lane/1)", f.display()));
+        }
+        let kind = name.split('/').next().unwrap_or("");
+        if v["kind"].as_str() != Some(kind) {
+            return Err(format!("{}: its kind is not {kind:?}", f.display()));
+        }
+        Ok(Lane { dir, v, name: name.to_string() })
+    }
+    fn secret_env(&self) -> Vec<String> {
+        self.v["secret_env"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default()
+    }
+    fn test_price(&self) -> Option<&Value> {
+        self.v.get("test_price").filter(|_| self.v["kind"] == "test")
+    }
+    /// A plan lane runs on a subscription with a usage window: the hook's meter watches it.
+    fn plan(&self) -> bool {
+        self.v["kind"] == "plan"
+    }
+}
+
+/// What a running turn is cut for, and when the SIGINT went.
+struct Cut {
+    why: String,
+    at: Instant,
+    killed: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Kind {
+    Main,
+    Retry,
+}
+
+/// One side's turn in a build or a break (and its load-check retry).
+struct Turn {
+    slot: usize,
+    phase: String,
+    kind: Kind,
+    dir: PathBuf,
+    limit_s: f64,
+    limit_usd: f64,
+    used_s: f64,
+    child: Option<Child>,
+    launched: Option<Instant>,
+    prompt: String,
+    resume: bool,
+    launches: u32,
+    voids: u32,
+    cut: Option<Cut>,
+    paused: Option<(Instant, Option<f64>, String)>, // since, resume at (unix), why
+    paused_s: f64,
+    last_act: Instant,
+    act: u64,
+    act_checked: Instant,
+    ended: Option<String>,
+    limits_hit: Vec<String>,
+    handed_in: Option<PathBuf>,
+    check: Option<(bool, String)>,
+    retry_check: Option<(bool, String)>,
+    infra_seen: usize,
+    plan_limit_seen: usize,
+    refused: Option<String>,
+    sum: Sum,
+    done: bool,
+    started_unix: f64,
+}
+
+/// A side in the match.
+struct Side {
+    spec: SideSpec,
+    lane: Option<Lane>,
+    dir: PathBuf,
+    arena: Option<Child>,
+    arena_unit: Option<String>,
+    /// The script that plays: the latest hand-in that passed the check (a path), or the house bot's name.
+    script: Option<String>,
+    label: Option<String>,
+    phases: Vec<Value>,
+    resumable: bool,
+    kept_previous: Option<u32>,
+    flags: Vec<String>,
+    scripts: Vec<Value>,
+}
+
+pub struct Runner {
+    root: PathBuf,
+    cfg: Config,
+    exe: PathBuf,
+    out: PathBuf,
+    id: String,
+    deal: Deal,
+    prices: Prices,
+    prices_file: PathBuf,
+    sides: Vec<Side>,
+    log: std::fs::File,
+    hook: Option<PathBuf>,
+    secrets: Vec<String>,
+    pack_tank: Vec<u8>,
+    pauses: u32,
+    meter_at: Instant,
+}
+
+impl Runner {
+    fn log(&mut self, msg: &str) {
+        let _ = writeln!(self.log, "{} {msg}", iso_now());
+        if std::env::var_os("BB_QUIET").is_none() {
+            eprintln!("{msg}");
+        }
+    }
+
+    /// A child's environment: the runner's own, without any secret a lane declares (only that lane's launch gets it).
+    fn clean_env(&self, c: &mut Command, keep: &[String]) {
+        for k in &self.secrets {
+            if !keep.contains(k) {
+                c.env_remove(k);
+            }
+        }
+        c.env_remove("BB_ARENA_SOCKET");
+    }
+
+    /// Calls the optional hook. Returns its answer (JSON), or None when there is no hook or it said nothing.
+    fn hook(&mut self, event: &str, input: &Value) -> Option<Value> {
+        let h = self.hook.clone()?;
+        let mut c = Command::new(&h);
+        c.arg(event).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        self.clean_env(&mut c, &[]);
+        c.env("BB_ROOT", &self.root);
+        if let Some(f) = &self.cfg.file {
+            c.env("BB_CONFIG", f);
+        }
+        let mut ch = match c.spawn() {
+            Ok(ch) => ch,
+            Err(e) => {
+                self.log(&format!("hook {event}: can't start {}: {e}", h.display()));
+                return None;
+            }
+        };
+        if let Some(mut si) = ch.stdin.take() {
+            let _ = si.write_all(input.to_string().as_bytes());
+        }
+        let o = ch.wait_with_output().ok()?;
+        let text = String::from_utf8_lossy(&o.stdout).to_string();
+        if !o.status.success() {
+            self.log(&format!("hook {event}: exit {:?}: {}", o.status.code(), String::from_utf8_lossy(&o.stderr).trim()));
+        }
+        serde_json::from_str(text.trim()).ok()
+    }
+
+    pub fn new(opts: &Opts) -> Result<Runner, String> {
+        let root = boxes::root();
+        let cfg = Config::load(&root)?;
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let deal = Deal::load(&opts.deal)?;
+        let prices_file = cfg.path("/prices").ok_or("the settings name no price file (prices)")?;
+        let prices = Prices::load(&prices_file)?;
+        let id = opts.id.clone().unwrap_or_else(|| format!("bb1-{}-{:08x}", iso_now().replace([':', '-'], "").trim_end_matches('Z'), random_u64() as u32));
+        if !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            return Err(format!("match id {id:?}: letters, digits, - and _ only"));
+        }
+        let out = match &opts.out {
+            Some(o) => o.clone(),
+            None => cfg.path("/matches").ok_or("the settings name no match folder (matches)")?.join(&id),
+        };
+        if out.join("match.json").exists() {
+            return Err(format!("{} already holds a match", out.display()));
+        }
+        std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+        let out = out.canonicalize().map_err(|e| e.to_string())?;
+        let log = std::fs::OpenOptions::new().create(true).append(true).open(out.join("runner.log")).map_err(|e| e.to_string())?;
+        let hook = std::env::var_os("BB_HOOK").map(PathBuf::from).or(cfg.path("/hook"));
+        let mut sides = vec![];
+        let mut secrets = vec![];
+        for (slot, spec) in opts.sides.iter().enumerate() {
+            let lane = match spec {
+                SideSpec::Lane { lane, model, .. } => {
+                    let l = Lane::load(&root, lane)?;
+                    if let Some(ms) = l.v["models"].as_array() {
+                        if !ms.iter().any(|m| m == model) {
+                            return Err(format!("lane {lane} doesn't run {model}"));
+                        }
+                    }
+                    if prices.row(model).is_none() && l.test_price().is_none() {
+                        return Err(format!("no price row for {model} in {} (design 7.1: no row, no match)", prices_file.display()));
+                    }
+                    if l.test_price().is_some() && !deal.test {
+                        return Err(format!("lane {lane} is a test lane: it plays only on a test deal"));
+                    }
+                    secrets.extend(l.secret_env());
+                    Some(l)
+                }
+                SideSpec::House(_) => None,
+            };
+            let dir = out.join("sides").join(SIDE_NAMES[slot]);
+            sides.push(Side {
+                spec: spec.clone(),
+                lane,
+                dir,
+                arena: None,
+                arena_unit: None,
+                script: None,
+                label: None,
+                phases: vec![],
+                resumable: false,
+                kept_previous: None,
+                flags: vec![],
+                scripts: vec![],
+            });
+        }
+        let pack_tank = std::fs::read(root.join("pack/tank.js")).map_err(|e| e.to_string())?;
+        Ok(Runner { root, cfg, exe, out, id, deal, prices, prices_file, sides, log, hook, secrets, pack_tank, pauses: 0, meter_at: Instant::now() })
+    }
+
+    fn rel(&self, p: &Path) -> String {
+        p.strip_prefix(&self.out).map(|r| r.to_string_lossy().to_string()).unwrap_or_else(|_| p.to_string_lossy().to_string())
+    }
+
+    // ---- set-up ------------------------------------------------------------------------------------------------
+
+    /// The workspaces, the boxes and one practice arena per model side.
+    fn set_up(&mut self, maps: &[u64], seed: u64) -> Result<(), String> {
+        let pack = self.root.join("pack");
+        copy_tree(&pack, &self.out.join("pack")).map_err(|e| e.to_string())?;
+        let wb = boxes::workbench(&self.cfg);
+        let etc = match &wb {
+            Some(w) => w.join("etc"),
+            None => {
+                let e = self.out.join("box-etc");
+                boxes::write_min_etc(&e).map_err(|e| e.to_string())?;
+                e
+            }
+        };
+        let arena_bin = self.exe.with_file_name("arena");
+        if !arena_bin.is_file() {
+            return Err(format!("no arena client at {} (cargo build -j 2 --release)", arena_bin.display()));
+        }
+        let mut caps = self.arena_caps();
+        let mut info_sides = BTreeMap::new();
+        let mut seen_caps = BTreeMap::new();
+        for i in 0..2 {
+            let s = &self.sides[i];
+            let mut sj = s.spec.json();
+            if let Some(l) = &s.lane {
+                sj["lane_json"] = l.v.clone();
+            }
+            info_sides.insert(SIDE_NAMES[i], sj);
+            if s.lane.is_none() {
+                continue;
+            }
+            let d = s.dir.clone();
+            for sub in ["work", "home", "arena", "budget", "phases", "lane", "logs", "handed-in"] {
+                std::fs::create_dir_all(d.join(sub)).map_err(|e| e.to_string())?;
+            }
+            copy_tree(&pack, &d.join("work")).map_err(|e| e.to_string())?;
+            for sub in ["rounds", "scripts", "notes"] {
+                std::fs::create_dir_all(d.join("work").join(sub)).map_err(|e| e.to_string())?;
+            }
+            ModelBox { side: d.clone(), system: wb.clone().unwrap_or_default(), etc: etc.clone(), arena_bin: arena_bin.clone() }.save().map_err(|e| e.to_string())?;
+            self.write_budget(i, &json!({"phase": "not started", "time_limit_s": 0, "time_used_s": 0, "money_used_usd": 0, "money_limit_usd": 0}));
+            let seen = self.start_arena(i, &caps)?;
+            seen_caps.insert(SIDE_NAMES[i], seen);
+        }
+        caps["seen"] = json!(seen_caps);
+        let rev = Command::new("git").arg("-C").arg(&self.root).args(["rev-parse", "--short=12", "HEAD"]).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+        let dirty = Command::new("git").arg("-C").arg(&self.root).args(["status", "--porcelain", "--", "src", "pack", "lanes", "prompts", "js", "sandbox"]).output().map(|o| !o.stdout.is_empty()).unwrap_or(false);
+        let info = json!({
+            "format": "bb1-match/1",
+            "id": self.id,
+            "created": iso_now(),
+            "sides": info_sides,
+            "deal": self.deal.raw,
+            "maps": maps,
+            "seed": seed,
+            "a_starts": "west",
+            "versions": {
+                "code": format!("{rev}{}", if dirty { "+dirty" } else { "" }),
+                "pack": pack_id(&pack),
+                "guest_sha256": crate::sandbox::guest_sha256(),
+                "prices": self.prices_file.file_name().map(|n| n.to_string_lossy().to_string()),
+                "workbench": match &wb { Some(w) => std::fs::read(w.join("../SHA256SUMS")).map(|b| sha_hex(&b)[..16].to_string()).unwrap_or("image".into()), None => "host /usr".into() },
+            },
+            "arena_caps": caps,
+            "hook": self.hook.is_some(),
+        });
+        std::fs::write(self.out.join("match.json"), serde_json::to_string_pretty(&info).unwrap() + "\n").map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// How each arena's CPU share and memory are capped (design 2.7: 4 threads a side): a systemd user scope when the
+    /// user manager answers, else none (said in match.json). Settings: `arena.cpu_quota_pct`, `arena.memory_max`,
+    /// `arena.caps` ("systemd" or "none").
+    fn arena_caps(&self) -> Value {
+        let cpu = self.cfg.v.pointer("/arena/cpu_quota_pct").and_then(Value::as_u64).unwrap_or(400);
+        let mem = self.cfg.v.pointer("/arena/memory_max").and_then(Value::as_str).unwrap_or("4G").to_string();
+        let threads = self.cfg.v.pointer("/arena/threads").and_then(Value::as_u64).unwrap_or(4);
+        let want = self.cfg.v.pointer("/arena/caps").and_then(Value::as_str).unwrap_or("systemd");
+        let ok = want == "systemd"
+            && Command::new("systemd-run").args(["--user", "--scope", "--quiet", "--collect", "--", "true"]).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+        json!({"how": if ok { "systemd" } else { "none" }, "cpu_quota_pct": cpu, "memory_max": mem, "threads": threads})
+    }
+
+    fn start_arena(&mut self, i: usize, caps: &Value) -> Result<Value, String> {
+        let d = self.sides[i].dir.clone();
+        let sock = d.join("arena/arena.sock");
+        let threads = caps["threads"].as_u64().unwrap_or(4).to_string();
+        let mut c;
+        if caps["how"] == "systemd" {
+            let unit = format!("bb-arena-{}-{}", self.id, SIDE_NAMES[i]);
+            c = Command::new("systemd-run");
+            c.args(["--user", "--scope", "--quiet", "--collect", &format!("--unit={unit}")]);
+            c.arg("-p").arg(format!("CPUQuota={}%", caps["cpu_quota_pct"]));
+            c.arg("-p").arg(format!("MemoryMax={}", caps["memory_max"].as_str().unwrap_or("4G")));
+            c.args(["-p", "MemorySwapMax=0", "--"]);
+            c.arg(&self.exe);
+            self.sides[i].arena_unit = Some(unit);
+        } else {
+            c = Command::new(&self.exe);
+        }
+        c.args(["arena", "up", "--socket"]).arg(&sock).arg("--budget").arg(d.join("budget/budget.json")).args(["--threads", &threads]);
+        let log = std::fs::File::create(d.join("logs/arena.log")).map_err(|e| e.to_string())?;
+        c.stdout(log.try_clone().map_err(|e| e.to_string())?).stderr(log).stdin(Stdio::null());
+        self.clean_env(&mut c, &[]);
+        let child = c.spawn().map_err(|e| format!("the arena of side {}: {e}", SIDE_NAMES[i]))?;
+        self.sides[i].arena = Some(child);
+        let t0 = Instant::now();
+        while !sock.exists() {
+            if t0.elapsed() > Duration::from_secs(20) || self.sides[i].arena.as_mut().is_some_and(|c| c.try_wait().ok().flatten().is_some()) {
+                return Err(format!("the arena of side {} didn't start (logs/arena.log)", SIDE_NAMES[i]));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let pid = self.sides[i].arena.as_ref().map(|c| c.id()).unwrap_or(0);
+        let seen = cgroup_limits(pid);
+        self.log(&format!("side {}: arena up (pid {pid}, caps {}: {seen})", SIDE_NAMES[i], caps["how"]));
+        Ok(seen)
+    }
+
+    fn stop_arenas(&mut self) {
+        for s in &mut self.sides {
+            if let Some(unit) = &s.arena_unit {
+                let _ = Command::new("systemctl").args(["--user", "stop", &format!("{unit}.scope")]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+            }
+            if let Some(mut c) = s.arena.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+
+    /// The budget file `budget` reads (step 4), replaced by rename.
+    fn write_budget(&self, i: usize, v: &Value) {
+        let d = self.sides[i].dir.join("budget");
+        let tmp = d.join(".budget.json.new");
+        if std::fs::write(&tmp, v.to_string() + "\n").is_ok() {
+            let _ = std::fs::rename(&tmp, d.join("budget.json"));
+        }
+    }
+
+    // ---- turns ---------------------------------------------------------------------------------------------------
+
+    fn new_turn(&self, slot: usize, phase: &str, kind: Kind, prompt: String, limit_s: f64, limit_usd: f64) -> Turn {
+        let sub = if kind == Kind::Retry { format!("{phase}-retry") } else { phase.to_string() };
+        let dir = self.sides[slot].dir.join("phases").join(sub);
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::OpenOptions::new().create(true).append(true).open(self.sides[slot].dir.join("phases").join(phase).join("ledger.jsonl"));
+        Turn {
+            slot,
+            phase: phase.into(),
+            kind,
+            dir,
+            limit_s,
+            limit_usd,
+            used_s: 0.0,
+            child: None,
+            launched: None,
+            prompt,
+            resume: self.sides[slot].resumable,
+            launches: 0,
+            voids: 0,
+            cut: None,
+            paused: None,
+            paused_s: 0.0,
+            last_act: Instant::now(),
+            act: 0,
+            act_checked: Instant::now(),
+            ended: None,
+            limits_hit: vec![],
+            handed_in: None,
+            check: None,
+            retry_check: None,
+            infra_seen: 0,
+            plan_limit_seen: 0,
+            refused: None,
+            sum: Sum::default(),
+            done: false,
+            started_unix: now_unix(),
+        }
+    }
+
+    fn ledger_of(&self, t: &Turn) -> PathBuf {
+        self.sides[t.slot].dir.join("phases").join(&t.phase).join("ledger.jsonl")
+    }
+
+    fn launch(&mut self, t: &mut Turn) -> Result<(), String> {
+        let side = &self.sides[t.slot];
+        let lane = side.lane.clone().expect("a lane side");
+        let SideSpec::Lane { model, effort, .. } = side.spec.clone() else { unreachable!() };
+        let n = t.launches + 1;
+        let prompt = t.dir.join(format!("prompt-{n}.txt"));
+        std::fs::write(&prompt, &t.prompt).map_err(|e| e.to_string())?;
+        let launch = lane.dir.join(lane.v["launch"].as_str().unwrap_or("launch.sh"));
+        let mut c = Command::new(&launch);
+        let out = std::fs::OpenOptions::new().create(true).append(true).open(t.dir.join("lane.out")).map_err(|e| e.to_string())?;
+        let err = std::fs::OpenOptions::new().create(true).append(true).open(t.dir.join("lane.err")).map_err(|e| e.to_string())?;
+        c.stdin(Stdio::null()).stdout(out).stderr(err).process_group(0);
+        self.clean_env(&mut c, &lane.secret_env());
+        let env: Vec<(&str, String)> = vec![
+            ("BB_ROOT", self.root.to_string_lossy().into()),
+            ("BB_CONFIG", self.cfg.file.as_ref().map(|f| f.to_string_lossy().to_string()).unwrap_or_default()),
+            ("BB_LANE_DIR", lane.dir.to_string_lossy().into()),
+            ("BB_LANE", lane.name.clone()),
+            ("BB_MODEL", model.clone()),
+            ("BB_EFFORT", effort.clone().unwrap_or_default()),
+            ("BB_SIDE", side.dir.to_string_lossy().into()),
+            ("BB_BOX_EXE", self.exe.to_string_lossy().into()),
+            ("BB_MATCH", self.id.clone()),
+            ("BB_PHASE", t.phase.clone()),
+            ("BB_TURN", if t.kind == Kind::Retry { "retry".into() } else { "main".into() }),
+            ("BB_PROMPT", prompt.to_string_lossy().into()),
+            ("BB_RESUME", if t.resume { "1".into() } else { "0".into() }),
+            ("BB_STATE", side.dir.join("lane").to_string_lossy().into()),
+            ("BB_LEDGER", self.ledger_of(t).to_string_lossy().into()),
+            ("BB_LIMIT_USD", format!("{}", t.limit_usd)),
+            ("BB_PRICES", self.prices_file.to_string_lossy().into()),
+            ("BB_LOG", t.dir.join("lane.log").to_string_lossy().into()),
+        ];
+        for (k, v) in env {
+            c.env(k, v);
+        }
+        let child = c.spawn().map_err(|e| format!("lane {}: {e}", launch.display()))?;
+        t.launches = n;
+        t.launched = Some(Instant::now());
+        t.last_act = Instant::now();
+        t.cut = None;
+        let msg = format!("side {} {}{}: lane started (launch {n}, pid {}{})", SIDE_NAMES[t.slot], t.phase, if t.kind == Kind::Retry { " retry" } else { "" }, child.id(), if t.resume { ", resumed" } else { "" });
+        t.child = Some(child);
+        self.sides[t.slot].resumable = true;
+        self.log(&msg);
+        Ok(())
+    }
+
+    fn running_s(&self, t: &Turn) -> f64 {
+        t.used_s + t.launched.map(|l| l.elapsed().as_secs_f64()).unwrap_or(0.0)
+    }
+
+    /// Activity: the lane's output and ledger, and the workspace's files (sizes and times).
+    fn activity(&self, t: &Turn) -> u64 {
+        let size = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        let mut a = size(&t.dir.join("lane.out")) + size(&t.dir.join("lane.err")) + size(&self.ledger_of(t));
+        fn walk(d: &Path, a: &mut u64, n: &mut u32) {
+            if let Ok(rd) = std::fs::read_dir(d) {
+                for e in rd.flatten() {
+                    *n += 1;
+                    if *n > 20_000 {
+                        return;
+                    }
+                    if let Ok(m) = e.metadata() {
+                        if m.is_dir() {
+                            walk(&e.path(), a, n);
+                        } else {
+                            let t = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_nanos() as u64).unwrap_or(0);
+                            *a = a.wrapping_add(m.len()).wrapping_add(t);
+                        }
+                    }
+                }
+            }
+        }
+        let mut n = 0;
+        walk(&self.sides[t.slot].dir.join("work"), &mut a, &mut n);
+        a
+    }
+
+    /// Copies `tank.js` as the turn's hand-in (design 4.5: first, before a cut's SIGINT).
+    fn hand_in(&self, t: &mut Turn) {
+        let src = self.sides[t.slot].dir.join("work/tank.js");
+        let name = format!("{}{}.js", t.phase, if t.kind == Kind::Retry { "-retry" } else { "" });
+        let dst = self.sides[t.slot].dir.join("handed-in").join(name);
+        t.handed_in = match std::fs::copy(&src, &dst) {
+            Ok(_) => Some(dst),
+            Err(_) => None,
+        };
+    }
+
+    fn signal(pid: u32, sig: &str, group: bool) {
+        let target = if group { format!("-{pid}") } else { pid.to_string() };
+        let _ = Command::new("kill").args([&format!("-{sig}"), "--", &target]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    }
+
+    fn cut(&mut self, t: &mut Turn, why: &str) {
+        if t.cut.is_some() || t.child.is_none() {
+            return;
+        }
+        if why != "pause" && why != "void" {
+            self.hand_in(t);
+        }
+        let pid = t.child.as_ref().unwrap().id();
+        Self::signal(pid, "INT", false);
+        self.log(&format!("side {} {}: cut ({why}): SIGINT to the lane", SIDE_NAMES[t.slot], t.phase));
+        t.cut = Some(Cut { why: why.into(), at: Instant::now(), killed: false });
+    }
+
+    fn budget_of(&self, t: &Turn) -> Value {
+        json!({
+            "phase": if t.kind == Kind::Retry { format!("{} (load-check retry)", t.phase) } else { t.phase.clone() },
+            "time_used_s": (self.running_s(t) * 10.0).round() / 10.0,
+            "time_limit_s": t.limit_s,
+            "money_used_usd": (t.sum.usd * 1e4).round() / 1e4,
+            "money_limit_usd": t.limit_usd,
+        })
+    }
+
+    /// One look at a running turn. Returns true when the turn is finished.
+    fn poll(&mut self, t: &mut Turn) -> Result<bool, String> {
+        if t.done {
+            return Ok(true);
+        }
+        // a paused turn waits for its resume time or the hook
+        if let Some((since, at, why)) = t.paused.clone() {
+            let ready = match at {
+                Some(at) => now_unix() >= at,
+                None => false,
+            };
+            if ready {
+                t.paused_s += since.elapsed().as_secs_f64();
+                t.paused = None;
+                self.log(&format!("side {} {}: resumed after a pause ({why}, {:.1} s)", SIDE_NAMES[t.slot], t.phase, since.elapsed().as_secs_f64()));
+                t.prompt = std::fs::read_to_string(self.root.join("prompts/resume-pause.txt")).unwrap_or_default();
+                t.resume = true;
+                self.launch(t)?;
+            }
+            return Ok(false);
+        }
+        let ledger = std::fs::read_to_string(self.ledger_of(t)).unwrap_or_default();
+        let tp = self.sides[t.slot].lane.as_ref().and_then(|l| l.test_price().cloned());
+        t.sum = sum_ledger(&ledger, &self.prices, tp.as_ref());
+        if let Some(r) = &t.sum.refused {
+            t.refused.get_or_insert(r.clone());
+        }
+        let exited = match t.child.as_mut() {
+            Some(c) => c.try_wait().map_err(|e| e.to_string())?,
+            None => None,
+        };
+        if let Some(st) = exited {
+            let code = st.code().unwrap_or(128);
+            t.used_s += t.launched.take().map(|l| l.elapsed().as_secs_f64()).unwrap_or(0.0);
+            t.child = None;
+            let cut = t.cut.take();
+            let infra = t.sum.infra.len() > t.infra_seen;
+            self.log(&format!("side {} {}: lane exited {code}{}", SIDE_NAMES[t.slot], t.phase, cut.as_ref().map(|c| format!(" after the cut ({})", c.why)).unwrap_or_default()));
+            if let Some(c) = &cut {
+                if c.why == "pause" {
+                    let at = t.sum.plan_limit.as_ref().and_then(|p| p["reset_unix"].as_f64()).or(Some(now_unix() + self.deal.meter_every_s));
+                    let hookwait = self.hook.is_some() && self.sides[t.slot].lane.as_ref().is_some_and(Lane::plan);
+                    t.paused = Some((Instant::now(), if hookwait { None } else { at }, "provider usage limit".into()));
+                    return Ok(false);
+                }
+            }
+            if cut.as_ref().is_none_or(|c| c.why == "void") && (code == 75 || infra) {
+                t.infra_seen = t.sum.infra.len();
+                t.voids += 1;
+                let what = t.sum.infra.last().cloned().unwrap_or(format!("the lane exited {code}"));
+                if t.voids <= self.deal.void_resumes && t.sum.refused.is_none() {
+                    self.log(&format!("side {} {}: our side failed ({what}); resuming ({} of {})", SIDE_NAMES[t.slot], t.phase, t.voids, self.deal.void_resumes));
+                    t.prompt = std::fs::read_to_string(self.root.join("prompts/resume-void.txt")).unwrap_or_default();
+                    t.resume = self.sides[t.slot].resumable;
+                    self.launch(t)?;
+                    return Ok(false);
+                }
+                t.ended = Some("void".into());
+                t.limits_hit.push(format!("void: {what}"));
+                return self.finish(t);
+            }
+            match &cut {
+                Some(c) => {
+                    t.ended = Some(c.why.clone());
+                    if c.why == "time" || c.why == "money" || c.why == "cap" || c.why == "window-out" {
+                        t.limits_hit.push(c.why.clone());
+                    }
+                }
+                None => {
+                    t.ended = Some(if t.sum.limit { "money".into() } else { "turn-ended".into() });
+                    if t.sum.limit {
+                        t.limits_hit.push("money".into());
+                    }
+                    self.hand_in(t);
+                }
+            }
+            return self.finish(t);
+        }
+        // still running
+        self.write_budget(t.slot, &self.budget_of(t));
+        if t.act_checked.elapsed() >= Duration::from_millis(500) {
+            let a = self.activity(t);
+            if a != t.act {
+                t.act = a;
+                t.last_act = Instant::now();
+            }
+            t.act_checked = Instant::now();
+        }
+        if let Some(c) = &mut t.cut {
+            if !c.killed && c.at.elapsed().as_secs_f64() >= self.deal.grace_s {
+                c.killed = true;
+                let pid = t.child.as_ref().map(|c| c.id()).unwrap_or(0);
+                Self::signal(pid, "KILL", true);
+                let msg = format!("side {} {}: killed the lane's process group after {} s", SIDE_NAMES[t.slot], t.phase, self.deal.grace_s);
+                self.log(&msg);
+            }
+            return Ok(false);
+        }
+        if t.sum.infra.len() > t.infra_seen {
+            self.cut(t, "void");
+        } else if t.sum.plan_limits > t.plan_limit_seen {
+            t.plan_limit_seen = t.sum.plan_limits;
+            self.pauses += 1;
+            self.pause(t, "a provider usage limit (the lane's proxy saw it)");
+        } else if t.sum.limit || t.sum.usd >= t.limit_usd {
+            self.cut(t, "money");
+        } else if self.running_s(t) >= t.limit_s {
+            self.cut(t, "time");
+        } else if t.last_act.elapsed().as_secs_f64() >= self.deal.stall_s {
+            self.cut(t, "stall");
+        }
+        Ok(false)
+    }
+
+    /// Pauses a turn (its clock stops). `self.pauses` counts the match's pauses; past `max_pauses` it is a cut.
+    fn pause(&mut self, t: &mut Turn, why: &str) {
+        if self.pauses > self.deal.max_pauses {
+            self.cut(t, "window-out");
+            return;
+        }
+        let _ = std::fs::OpenOptions::new().append(true).open(self.ledger_of(t)).and_then(|mut f| writeln!(f, "{}", json!({"type": "pause-start", "t": iso_now(), "why": why})));
+        self.log(&format!("side {} {}: pause ({why})", SIDE_NAMES[t.slot], t.phase));
+        self.cut(t, "pause");
+    }
+
+    /// A turn's lane has ended: the load check, and the retry when it fails (design 4.7).
+    fn finish(&mut self, t: &mut Turn) -> Result<bool, String> {
+        let res = match &t.handed_in {
+            Some(f) if std::fs::read(f).ok().as_deref() == Some(&self.pack_tank[..]) => (false, "tank.js is still the pack's empty script".to_string()),
+            Some(f) => self.load_check(f),
+            None => (false, "there is no tank.js".to_string()),
+        };
+        self.log(&format!("side {} {}{}: ended ({}); load check {}", SIDE_NAMES[t.slot], t.phase, if t.kind == Kind::Retry { " retry" } else { "" }, t.ended.as_deref().unwrap_or("?"), if res.0 { "ok" } else { "FAILED" }));
+        let _ = std::fs::write(t.dir.join("check.txt"), &res.1);
+        let row = self.phase_row(t, &res);
+        self.sides[t.slot].phases.push(row.clone());
+        let _ = std::fs::write(t.dir.join("phase.json"), serde_json::to_string_pretty(&row).unwrap() + "\n");
+        self.hook("event", &json!({"event": "phase-end", "match": self.id, "side": SIDE_NAMES[t.slot], "row": row}));
+        match t.kind {
+            Kind::Main => t.check = Some(res.clone()),
+            Kind::Retry => t.retry_check = Some(res.clone()),
+        }
+        if res.0 {
+            let f = t.handed_in.clone().unwrap();
+            self.sides[t.slot].script = Some(f.to_string_lossy().to_string());
+            t.done = true;
+            return Ok(true);
+        }
+        let failed_hard = t.ended.as_deref() == Some("void");
+        if t.kind == Kind::Main && !failed_hard && t.handed_in.is_some() && t.refused.is_none() {
+            // one retry: the fixed message, 5 minutes, the phase's money left
+            let err = first_error(&res.1);
+            let prompt = fill(&std::fs::read_to_string(self.root.join("prompts/check-failed.txt")).unwrap_or_default(), &[("error", err)]);
+            let mut r = self.new_turn(t.slot, &t.phase.clone(), Kind::Retry, prompt, self.deal.retry_s, t.limit_usd);
+            r.resume = true;
+            r.voids = t.voids;
+            r.check = t.check.clone();
+            r.refused = t.refused.clone();
+            *t = r;
+            self.launch(t)?;
+            return Ok(false);
+        }
+        t.done = true;
+        Ok(true)
+    }
+
+    fn phase_row(&self, t: &Turn, check: &(bool, String)) -> Value {
+        let hand = t.handed_in.as_ref().and_then(|f| std::fs::read(f).ok());
+        json!({
+            "phase": t.phase,
+            "turn": if t.kind == Kind::Retry { "retry" } else { "main" },
+            "ended": t.ended,
+            "time_s": (t.used_s * 10.0).round() / 10.0,
+            "paused_s": (t.paused_s * 10.0).round() / 10.0,
+            "time_limit_s": t.limit_s,
+            "money_limit_usd": t.limit_usd,
+            "ledger": t.sum.json(),
+            "limits_hit": t.limits_hit,
+            "launches": t.launches,
+            "voids": t.voids,
+            "refused": t.refused,
+            "handed_in": t.handed_in.as_ref().map(|f| self.rel(f)),
+            "script_sha256": hand.as_ref().map(|b| sha_hex(b)),
+            "check": {"ok": check.0, "first_error": if check.0 { Value::Null } else { first_error(&check.1).into() }},
+            "started": t.started_unix,
+        })
+    }
+
+    /// `arena check` on a hand-in, in a child process at nice 19 (the same check as the model's tool).
+    fn load_check(&mut self, f: &Path) -> (bool, String) {
+        let mut c = Command::new("nice");
+        c.args(["-n", "19"]).arg(&self.exe).args(["arena", "check", "--script"]).arg(f);
+        self.clean_env(&mut c, &[]);
+        match c.output() {
+            Ok(o) => (o.status.success(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))),
+            Err(e) => (false, format!("the check didn't run: {e}")),
+        }
+    }
+
+    /// Runs the turns of one phase for every model side, at the same time, until all are done.
+    fn run_turns(&mut self, mut turns: Vec<Turn>) -> Result<Vec<Turn>, String> {
+        for t in turns.iter_mut() {
+            self.launch(t)?;
+        }
+        self.meter_at = Instant::now();
+        loop {
+            let mut all = true;
+            for t in turns.iter_mut() {
+                if !self.poll(t)? {
+                    all = false;
+                }
+            }
+            if all {
+                break;
+            }
+            self.meter(&mut turns);
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        Ok(turns)
+    }
+
+    /// The hook's meter, for plan lanes (a host's usage meter and nightly cap). `cap` cuts every running turn;
+    /// `pause` pauses them until the hook says `ok`.
+    fn meter(&mut self, turns: &mut [Turn]) {
+        if self.hook.is_none() || self.meter_at.elapsed().as_secs_f64() < self.deal.meter_every_s {
+            return;
+        }
+        let plan: Vec<usize> = (0..turns.len()).filter(|&i| !turns[i].done && self.sides[turns[i].slot].lane.as_ref().is_some_and(Lane::plan)).collect();
+        if plan.is_empty() {
+            return;
+        }
+        self.meter_at = Instant::now();
+        let ans = self.hook("meter", &json!({"match": self.id, "paused": plan.iter().any(|&i| turns[i].paused.is_some())}));
+        let Some(ans) = ans else { return };
+        if ans["pause"].is_string() && plan.iter().any(|&i| turns[i].paused.is_none() && turns[i].cut.is_none()) {
+            self.pauses += 1;
+        }
+        let _ = std::fs::OpenOptions::new().create(true).append(true).open(self.out.join("meter.jsonl")).and_then(|mut f| writeln!(f, "{}", json!({"t": iso_now(), "answer": ans})));
+        for i in plan {
+            let t = &mut turns[i];
+            if let Some(why) = ans["cap"].as_str() {
+                if t.paused.is_some() {
+                    t.paused = None;
+                    t.ended = Some("cap".into());
+                    t.limits_hit.push("cap".into());
+                    self.hand_in(t);
+                    let _ = self.finish(t);
+                } else {
+                    let why = format!("cap: {why}");
+                    self.log(&why);
+                    self.cut(t, "cap");
+                }
+            } else if let Some(why) = ans["pause"].as_str() {
+                if t.paused.is_none() && t.cut.is_none() {
+                    let why = why.to_string();
+                    self.pause(t, &why);
+                }
+            } else if ans["ok"].as_bool() == Some(true) {
+                if let Some(p) = &mut t.paused {
+                    p.1 = Some(now_unix());
+                }
+            }
+        }
+    }
+
+    // ---- rounds ------------------------------------------------------------------------------------------------
+
+    /// Plays round k on its map: a child process at nice 19 writes the neutral record and both sides' views, with the
+    /// map seed left out of the views (design 3.3). Returns the neutral summary.json.
+    fn play_round(&mut self, k: u32, map_seed: u64, battle_seed: u64, score: [u32; 2]) -> Result<(Value, [usize; 2]), String> {
+        // side A is west in rounds 1, 3, 5 (design 3.4)
+        let west = if k % 2 == 1 { 0 } else { 1 };
+        let order = [west, 1 - west];
+        let spec = |i: usize| self.sides[i].script.clone().ok_or(format!("side {} has no script", SIDE_NAMES[i]));
+        let (w, e) = (spec(order[0])?, spec(order[1])?);
+        let dir = self.out.join("rounds").join(k.to_string());
+        let mut c = Command::new("nice");
+        c.args(["-n", "19"]).arg(&self.exe).args(["battle", "--west", &w, "--east", &e]);
+        c.args(["--seed", &battle_seed.to_string(), "--map-seed", &map_seed.to_string(), "--round", &k.to_string()]);
+        c.args(["--score", &format!("{},{}", score[order[0]], score[order[1]]), "--sides", "--secret-map", "--out"]).arg(&dir);
+        self.clean_env(&mut c, &[]);
+        let o = c.output().map_err(|e| e.to_string())?;
+        if !o.status.success() {
+            return Err(format!("round {k} didn't play: {}", String::from_utf8_lossy(&o.stderr)));
+        }
+        let summary: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("summary.json")).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        // each model side's own view into its workspace, and its own script as scripts/round-k.js (design 4.4)
+        for (slot, &i) in order.iter().enumerate() {
+            if self.sides[i].lane.is_none() {
+                continue;
+            }
+            let work = self.sides[i].dir.join("work");
+            let to = work.join("rounds").join(k.to_string());
+            copy_tree(&dir.join(crate::engine::SIDES[slot]), &to).map_err(|e| e.to_string())?;
+            std::fs::copy(self.sides[i].script.as_ref().unwrap(), work.join("scripts").join(format!("round-{k}.js"))).map_err(|e| e.to_string())?;
+        }
+        for &i in &order {
+            let s = self.sides[i].script.clone().unwrap();
+            let sha = match &self.sides[i].spec {
+                SideSpec::House(_) => std::fs::read(dir.join("scripts").join(format!("{}.js", crate::engine::SIDES[order.iter().position(|&x| x == i).unwrap()]))).map(|b| sha_hex(&b)).unwrap_or_default(),
+                _ => std::fs::read(&s).map(|b| sha_hex(&b)).unwrap_or_default(),
+            };
+            let from = if self.sides[i].lane.is_some() { self.rel(Path::new(&s)) } else { format!("house:{s}") };
+            self.sides[i].scripts.push(json!({"round": k, "script": from, "sha256": sha}));
+        }
+        Ok((summary, order))
+    }
+
+    // ---- the match ---------------------------------------------------------------------------------------------
+
+    pub fn run(&mut self, opts: &Opts) -> Result<Value, String> {
+        let seed = opts.seed.unwrap_or_else(random_u64);
+        let maps: Vec<u64> = match &opts.maps {
+            Some(m) => m.clone(),
+            None => (0..self.deal.rounds).map(|k| crate::rng::derive(seed, &format!("map-{}", k + 1))).collect(),
+        };
+        if maps.len() < self.deal.rounds as usize {
+            return Err(format!("{} maps for {} rounds", maps.len(), self.deal.rounds));
+        }
+        // the hook may hold the start (a quiet machine, a plan's night window)
+        loop {
+            let ans = self.hook("precheck", &json!({"match": self.id, "sides": opts.sides.iter().map(SideSpec::json).collect::<Vec<_>>(), "deal": self.deal.raw}));
+            match ans {
+                Some(a) if a["refuse"].is_string() => return Err(format!("the hook refused the match: {}", a["refuse"].as_str().unwrap())),
+                Some(a) if a["wait"].is_string() => {
+                    let why = a["wait"].as_str().unwrap().to_string();
+                    if !opts.wait {
+                        return Err(format!("not now: {why} (--wait waits)"));
+                    }
+                    self.log(&format!("waiting: {why}"));
+                    std::thread::sleep(Duration::from_secs_f64(a["retry_s"].as_f64().unwrap_or(60.0)));
+                }
+                _ => break,
+            }
+        }
+        self.log(&format!("match {}: {} against {}", self.id, describe(&opts.sides[0]), describe(&opts.sides[1])));
+        let r = self.set_up(&maps, seed).and_then(|_| self.play(&maps, seed));
+        self.stop_arenas();
+        let result = match r {
+            Ok(v) => v,
+            Err(e) => {
+                self.log(&format!("the runner failed: {e}"));
+                let v = self.result(&[], [0, 0], Some(&e));
+                std::fs::write(self.out.join("result.json"), serde_json::to_string_pretty(&v).unwrap() + "\n").map_err(|e| e.to_string())?;
+                return Err(e);
+            }
+        };
+        Ok(result)
+    }
+
+    fn play(&mut self, maps: &[u64], seed: u64) -> Result<Value, String> {
+        for i in 0..2 {
+            if let SideSpec::House(b) = &self.sides[i].spec {
+                self.sides[i].script = Some(b.clone());
+                self.sides[i].label = Some("house".into());
+            }
+        }
+        let task = std::fs::read_to_string(self.root.join("pack/TASK.md")).map_err(|e| e.to_string())?;
+        let first = std::fs::read_to_string(self.root.join("prompts/first.txt")).map_err(|e| e.to_string())?;
+        // the build
+        let mut turns = vec![];
+        for i in 0..2 {
+            if self.sides[i].lane.is_some() {
+                let p = fill(&first, &[("match", self.id.clone()), ("side", SIDE_NAMES[i].into())]) + &task;
+                turns.push(self.new_turn(i, "build", Kind::Main, p, self.deal.build.0, self.deal.build.1));
+            }
+        }
+        let turns = self.run_turns(turns)?;
+        for t in &turns {
+            let s = &mut self.sides[t.slot];
+            if s.script.is_none() {
+                s.label = Some(match () {
+                    _ if t.ended.as_deref() == Some("void") => "void",
+                    _ if t.refused.is_some() => "refused",
+                    _ if t.ended.as_deref() == Some("stall") => "stalled",
+                    _ => "no-script",
+                }.into());
+            }
+            for l in &t.limits_hit {
+                s.flags.push(format!("build: {l}"));
+            }
+        }
+        let mut rounds = vec![];
+        let mut score = [0u32; 2];
+        if self.sides.iter().any(|s| s.script.is_none()) {
+            let v = self.result(&rounds, score, None);
+            return self.write_result(v);
+        }
+        let break_t = std::fs::read_to_string(self.root.join("prompts/break.txt")).map_err(|e| e.to_string())?;
+        let kept_t = std::fs::read_to_string(self.root.join("prompts/kept-previous.txt")).map_err(|e| e.to_string())?;
+        for k in 1..=self.deal.rounds {
+            let bseed = crate::rng::derive(seed, &format!("round-{k}"));
+            let (summary, order) = self.play_round(k, maps[k as usize - 1], bseed, score)?;
+            let winner = summary["result"]["winner"].as_str().map(|w| if w == "west" { order[0] } else { order[1] });
+            if let Some(w) = winner {
+                score[w] += 1;
+            }
+            self.log(&format!("round {k}: {} (west {}, map {})", winner.map(|w| format!("side {} won", SIDE_NAMES[w])).unwrap_or("a draw".into()), SIDE_NAMES[order[0]], k));
+            rounds.push(json!({
+                "round": k, "west": SIDE_NAMES[order[0]], "east": SIDE_NAMES[order[1]],
+                "winner": winner.map(|w| SIDE_NAMES[w]), "how": summary["result"]["how"], "ticks": summary["result"]["ticks"],
+                "armour": {SIDE_NAMES[order[0]]: summary["result"]["armour"]["west"], SIDE_NAMES[order[1]]: summary["result"]["armour"]["east"]},
+                "margin": summary["result"]["margin"],
+            }));
+            if k == self.deal.rounds {
+                break;
+            }
+            // the break after round k
+            let next_west = if (k + 1) % 2 == 1 { 0 } else { 1 };
+            let mut turns = vec![];
+            for i in 0..2 {
+                if self.sides[i].lane.is_none() {
+                    continue;
+                }
+                let slot = order.iter().position(|&x| x == i).unwrap();
+                let mut p = String::new();
+                if let Some(r) = self.sides[i].kept_previous.take() {
+                    p += &fill(&kept_t, &[("round", r.to_string())]);
+                }
+                p += &fill(
+                    &break_t,
+                    &[
+                        ("round", k.to_string()),
+                        ("result", result_sentence(&summary, slot)),
+                        ("me", score[i].to_string()),
+                        ("enemy", score[1 - i].to_string()),
+                        ("next", (k + 1).to_string()),
+                        ("next_side", if next_west == i { "west".into() } else { "east".into() }),
+                        ("minutes", format!("{}", (self.deal.brk.0 / 60.0 * 10.0).round() / 10.0)),
+                        ("usd", format!("{}", self.deal.brk.1)),
+                    ],
+                );
+                turns.push(self.new_turn(i, &format!("break-{k}"), Kind::Main, p, self.deal.brk.0, self.deal.brk.1));
+            }
+            let before: Vec<Option<String>> = self.sides.iter().map(|s| s.script.clone()).collect();
+            let turns = self.run_turns(turns)?;
+            for t in &turns {
+                let s = &mut self.sides[t.slot];
+                let passed = t.check.as_ref().is_some_and(|c| c.0) || t.retry_check.as_ref().is_some_and(|c| c.0);
+                if !passed {
+                    // the previous script plays; the model is told at the next break (design 4.7)
+                    s.script = before[t.slot].clone();
+                    s.kept_previous = Some(k + 1);
+                    s.flags.push(format!("break-{k}: kept the previous script ({})", if t.retry_check.is_some() { "the hand-in failed the check twice".to_string() } else { t.ended.clone().unwrap_or_default() }));
+                }
+                for l in &t.limits_hit {
+                    s.flags.push(format!("break-{k}: {l}"));
+                }
+            }
+        }
+        for s in &mut self.sides {
+            if s.label.is_none() {
+                s.label = Some("completed".into());
+            }
+        }
+        let v = self.result(&rounds, score, None);
+        self.write_result(v)
+    }
+
+    fn write_result(&mut self, v: Value) -> Result<Value, String> {
+        std::fs::write(self.out.join("result.json"), serde_json::to_string_pretty(&v).unwrap() + "\n").map_err(|e| e.to_string())?;
+        std::fs::write(self.out.join("summary.md"), summary_md(&v)).map_err(|e| e.to_string())?;
+        self.hook("event", &json!({"event": "match-end", "match": self.id, "result": v}));
+        self.log(&format!("match {}: {} — {}", self.id, v["label"].as_str().unwrap_or(""), v["score_line"].as_str().unwrap_or("")));
+        Ok(v)
+    }
+
+    fn result(&self, rounds: &[Value], score: [u32; 2], error: Option<&str>) -> Value {
+        let labels: Vec<String> = self.sides.iter().map(|s| s.label.clone().unwrap_or("void".into())).collect();
+        let failed = |l: &str| matches!(l, "refused" | "no-script" | "stalled");
+        let label = if error.is_some() || labels.iter().any(|l| l == "void") {
+            "void"
+        } else if labels.iter().any(|l| failed(l)) {
+            "unrated"
+        } else {
+            "rated"
+        };
+        let winner = if rounds.is_empty() {
+            Value::Null
+        } else if score[0] > score[1] {
+            json!("A")
+        } else if score[1] > score[0] {
+            json!("B")
+        } else {
+            json!("draw")
+        };
+        let mut sides = serde_json::Map::new();
+        for (i, s) in self.sides.iter().enumerate() {
+            // a retry shares its phase's ledger, so money is counted once a phase (its last row has the total)
+            let mut by_phase: BTreeMap<String, f64> = BTreeMap::new();
+            for p in &s.phases {
+                by_phase.insert(p["phase"].as_str().unwrap_or("").into(), p["ledger"]["usd"].as_f64().unwrap_or(0.0));
+            }
+            let usd: f64 = by_phase.values().sum::<f64>() + 0.0;
+            let secs: f64 = s.phases.iter().map(|p| p["time_s"].as_f64().unwrap_or(0.0)).sum::<f64>() + 0.0;
+            sides.insert(SIDE_NAMES[i].into(), json!({
+                "spec": s.spec.json(),
+                "label": labels[i],
+                "failed": failed(&labels[i]),
+                "usd": (usd * 1e4).round() / 1e4,
+                "time_s": (secs * 10.0).round() / 10.0,
+                "flags": s.flags,
+                "phases": s.phases,
+                "scripts": s.scripts,
+            }));
+        }
+        json!({
+            "format": "bb1-result/1",
+            "id": self.id,
+            "label": label,
+            "error": error,
+            "score": {"A": score[0], "B": score[1]},
+            "score_line": format!("A {} : {} B", score[0], score[1]),
+            "winner": winner,
+            "rounds": rounds,
+            "sides": sides,
+            "prices": self.prices_file.file_name().map(|n| n.to_string_lossy().to_string()),
+            "ended": iso_now(),
+        })
+    }
+}
+
+/// The CPU and memory limits of the cgroup a process is in (cgroup v2), as the kernel has them.
+pub fn cgroup_limits(pid: u32) -> Value {
+    let cg = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap_or_default();
+    let Some(path) = cg.lines().find_map(|l| l.strip_prefix("0::")) else { return Value::Null };
+    let d = Path::new("/sys/fs/cgroup").join(path.trim_start_matches('/'));
+    let r = |f: &str| std::fs::read_to_string(d.join(f)).ok().map(|s| s.trim().to_string());
+    json!({"cgroup": path.rsplit('/').next(), "cpu.max": r("cpu.max"), "memory.max": r("memory.max"), "memory.swap.max": r("memory.swap.max")})
+}
+
+fn describe(s: &SideSpec) -> String {
+    match s {
+        SideSpec::Lane { lane, model, effort } => format!("{model}{} ({lane} lane)", effort.as_ref().map(|e| format!(" at {e}")).unwrap_or_default()),
+        SideSpec::House(b) => format!("house bot {b}"),
+    }
+}
+
+/// The first line that says what failed, from `arena check`'s output.
+pub fn first_error(out: &str) -> String {
+    let lines: Vec<&str> = out.lines().collect();
+    for (i, l) in lines.iter().enumerate() {
+        if l.starts_with("setup: ") && !l.starts_with("setup: ok") {
+            return l.trim_start_matches("setup: ").trim().to_string();
+        }
+        if l.starts_with("errors: ") && l != &"errors: 0" {
+            if let Some(n) = lines.get(i + 1) {
+                return n.trim().to_string();
+            }
+        }
+    }
+    lines.iter().rev().find(|l| !l.trim().is_empty()).map(|l| l.trim().trim_end_matches('.').to_string()).unwrap_or("the check failed".into())
+}
+
+pub fn summary_md(v: &Value) -> String {
+    let mut s = format!("# Match {}\n\n{} — {}\n\n", v["id"].as_str().unwrap_or(""), v["label"].as_str().unwrap_or(""), v["score_line"].as_str().unwrap_or(""));
+    for n in SIDE_NAMES {
+        let sd = &v["sides"][n];
+        let spec = &sd["spec"];
+        let who = if spec["kind"] == "house" { format!("house bot {}", spec["bot"].as_str().unwrap_or("")) } else { format!("{} ({} lane)", spec["model"].as_str().unwrap_or(""), spec["lane"].as_str().unwrap_or("")) };
+        s += &format!("- Side {n}: {who}: {}, ${:.4}, {:.0} s", sd["label"].as_str().unwrap_or(""), sd["usd"].as_f64().unwrap_or(0.0), sd["time_s"].as_f64().unwrap_or(0.0));
+        let flags: Vec<String> = sd["flags"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+        if !flags.is_empty() {
+            s += &format!(" (flags: {})", flags.join("; "));
+        }
+        s.push('\n');
+    }
+    s.push('\n');
+    for r in v["rounds"].as_array().into_iter().flatten() {
+        s += &format!(
+            "- Round {}: west {}; {} ({}, {} ticks)\n",
+            r["round"],
+            r["west"].as_str().unwrap_or(""),
+            r["winner"].as_str().map(|w| format!("side {w} won")).unwrap_or("a draw".into()),
+            r["how"].as_str().unwrap_or(""),
+            r["ticks"]
+        );
+    }
+    s
+}
+
+/// `battlebench match …`
+pub fn main(args: &[String]) -> Result<(), String> {
+    let arg = |n: &str| args.iter().position(|a| a == n).and_then(|i| args.get(i + 1).cloned());
+    let a = SideSpec::parse(&arg("--a").ok_or("--a LANE:MODEL[:EFFORT] or house:BOT")?)?;
+    let b = SideSpec::parse(&arg("--b").ok_or("--b LANE:MODEL[:EFFORT] or house:BOT")?)?;
+    let root = boxes::root();
+    let deal = arg("--deal").map(|d| if d.contains('/') || d.ends_with(".json") { PathBuf::from(d) } else { root.join("deals").join(format!("{d}.json")) }).unwrap_or(root.join("deals/bb1.json"));
+    let num = |s: &str| -> Result<u64, String> {
+        match s.strip_prefix("0x") {
+            Some(h) => u64::from_str_radix(h, 16),
+            None => s.parse(),
+        }
+        .map_err(|_| format!("not a seed: {s:?}"))
+    };
+    let maps = match (arg("--maps"), arg("--set")) {
+        (Some(m), _) => Some(m.split(',').map(num).collect::<Result<Vec<_>, _>>()?),
+        (None, Some(f)) => {
+            let v: Value = serde_json::from_str(&std::fs::read_to_string(&f).map_err(|e| format!("{f}: {e}"))?).map_err(|e| format!("{f}: {e}"))?;
+            Some(v["maps"].as_array().ok_or(format!("{f}: no maps"))?.iter().map(|x| x.as_u64().ok_or("a map seed is a number".to_string())).collect::<Result<Vec<_>, _>>()?)
+        }
+        _ => None,
+    };
+    let opts = Opts {
+        sides: [a, b],
+        deal,
+        out: arg("--out").map(PathBuf::from),
+        id: arg("--id"),
+        maps,
+        seed: arg("--seed").map(|s| num(&s)).transpose()?,
+        wait: args.iter().any(|a| a == "--wait"),
+    };
+    let mut r = Runner::new(&opts)?;
+    let out = r.out.clone();
+    let v = r.run(&opts)?;
+    println!("{}", summary_md(&v));
+    println!("Match folder: {}", out.display());
+    Ok(())
+}
