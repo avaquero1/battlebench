@@ -6,6 +6,7 @@ pub mod arena_client;
 pub mod bots;
 pub mod boxes;
 pub mod calibrate;
+pub mod diag;
 pub mod engine;
 pub mod fmt;
 pub mod gauntlet;
