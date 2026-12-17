@@ -304,3 +304,94 @@ fn the_story_names_the_file_of_its_own_code_that_it_ran_most() {
     // the table keeps every file with its runs
     assert_eq!(b["own_code"]["ran"], json!([{"file": "/tmp/harness.js", "runs": 5}, {"file": "/tmp/other.js", "runs": 2}]));
 }
+
+/// One break of side A, from `lane.out` lines, request ends and a lane.log start; `extra` puts more files.
+fn one_break(name: &str, out: &[Value], requests: &[&str], extra: &[(&str, &str)]) -> PathBuf {
+    let d = repo().join("target/test-breaks").join(name);
+    let _ = std::fs::remove_dir_all(&d);
+    put(&d, "sides/A/phases/break-1/lane.log", "2026-12-17T10:00:00.000Z claude --resume x (box pid 1, break-1 main)\n");
+    put(&d, "sides/A/phases/break-1/ledger.jsonl", &ledger(requests));
+    put(&d, "sides/A/phases/break-1/lane.out", &lines(out));
+    for (rel, text) in extra {
+        put(&d, rel, text);
+    }
+    d
+}
+
+#[test]
+fn a_hold_in_a_break_is_not_thinking() {
+    let out = [
+        assistant("m1", vec![bash("t1", "cat rounds/1/summary.md")]),
+        result("t1", "2026-12-17T10:00:06.000Z"),
+        assistant("m2", vec![bash("t2", "node sim.js")]),
+        result("t2", "2026-12-17T10:00:18.000Z"),
+        // the hold: 10:00:20 to 14:00:00, then the lane is started again
+        assistant("m3", vec![bash("t3", "arena check")]),
+        result("t3", "2026-12-17T14:00:12.000Z"),
+        assistant("m4", vec![json!({"type": "text", "text": "Done."})]),
+    ];
+    let reqs = ["2026-12-17T10:00:05.000Z", "2026-12-17T10:00:15.000Z", "2026-12-17T14:00:10.000Z", "2026-12-17T14:00:30.000Z"];
+    let mut ledger_text = ledger(&reqs);
+    ledger_text.push_str(&json!({"t": "2026-12-17T10:00:20Z", "type": "pause-start", "why": "hold: the window is at 87% used (stop at 85%)"}).to_string());
+    ledger_text.push('\n');
+    let runner_log = "2026-12-17T10:00:00Z side A break-1: lane started (launch 1, pid 1, resumed)\n\
+                      2026-12-17T10:00:20Z side A break-1: pause (hold: both clocks stop)\n\
+                      2026-12-17T14:00:00Z side A break-1: resumed after a pause (hold, 14380.0 s)\n\
+                      2026-12-17T14:00:00Z side A break-1: lane started (launch 2, pid 2, resumed)\n";
+    let mut r = row("break-1", "A", 50.0, 0.1);
+    r["paused_s"] = json!(14380.0);
+    r["held_s"] = json!(14380.0);
+    let res = json!({"sides": {"A": {"phases": [r]}}});
+    for with_log in [true, false] {
+        let mut extra = vec![("sides/A/phases/break-1/ledger.jsonl", ledger_text.as_str())];
+        if with_log {
+            extra.push(("runner.log", runner_log));
+        }
+        let d = one_break(if with_log { "held" } else { "held-no-log" }, &out, &reqs, &extra);
+        let b = &breaks::side(&d, "A", &res)[0];
+        // thinking 5 + 9 + (2 before the hold, 10 after it) + 18 at the end; the calls 1 + 3 + 2
+        assert_eq!((b["thinking_s"].as_f64(), b["tool_s"].as_f64()), (Some(44.0), Some(6.0)), "runner.log: {with_log}");
+        assert!(b["thinking_s"].as_f64().unwrap() + b["tool_s"].as_f64().unwrap() <= b["time_s"].as_f64().unwrap() + 1.0);
+        assert!(b["story"].as_str().unwrap().ends_with("; thinking between calls 44 s"), "{}", b["story"]);
+    }
+}
+
+#[test]
+fn a_retry_has_its_own_requests_time_and_money() {
+    let d = one_break("retry", &[
+        assistant("m1", vec![bash("t1", "cat rounds/1/summary.md")]),
+        result("t1", "2026-12-17T10:00:06.000Z"),
+        assistant("m2", vec![json!({"type": "text", "text": "Done."})]),
+    ], &["2026-12-17T10:00:05.000Z", "2026-12-17T10:00:12.000Z", "2026-12-17T10:01:05.000Z", "2026-12-17T10:01:20.000Z"], &[
+        ("sides/A/phases/break-1-retry/lane.log", "2026-12-17T10:01:00.000Z claude --resume x (box pid 2, break-1 retry)\n"),
+        ("sides/A/phases/break-1-retry/lane.out", &lines(&[
+            assistant("r1", vec![bash("v1", "arena check")]),
+            result("v1", "2026-12-17T10:01:06.000Z"),
+            assistant("r2", vec![json!({"type": "text", "text": "Fixed."})]),
+        ])),
+    ]);
+    let main = row("break-1", "A", 12.0, 0.1);
+    // the retry runs on the phase's ledger: its row has the phase's total so far
+    let mut retry = row("break-1", "A", 20.0, 0.25);
+    retry["turn"] = json!("retry");
+    retry["ledger"]["requests"] = json!(4);
+    retry["ledger"]["tokens"]["output"] = json!(250);
+    let res = json!({"sides": {"A": {"phases": [main, retry]}}});
+    let a = breaks::side(&d, "A", &res);
+    assert_eq!(a.len(), 2);
+    // the main turn ends where the retry starts: its last answer is 6 s, not the 74 s to the retry's last request
+    assert_eq!((a[0]["thinking_s"].as_f64(), a[0]["tool_s"].as_f64()), (Some(11.0), Some(1.0)));
+    assert_eq!((a[1]["folder"].as_str(), a[1]["thinking_s"].as_f64(), a[1]["tool_s"].as_f64()), (Some("break-1-retry"), Some(19.0), Some(1.0)));
+    // each row shows its own part, and the two add up to the phase
+    assert_eq!((a[0]["usd"].as_f64(), a[0]["requests"].as_i64(), a[0]["tokens"]["output"].as_i64()), (Some(0.1), Some(2), Some(100)));
+    assert_eq!((a[1]["usd"].as_f64(), a[1]["requests"].as_i64(), a[1]["tokens"]["output"].as_i64()), (Some(0.15), Some(2), Some(150)));
+}
+
+#[test]
+fn a_turn_with_no_tool_calls_thinks_until_its_last_request() {
+    let d = one_break("reply-only", &[assistant("m1", vec![json!({"type": "text", "text": "I keep the script."})])], &["2026-12-17T10:00:30.000Z", "2026-12-17T10:00:45.000Z"], &[]);
+    let res = json!({"sides": {"A": {"phases": [row("break-1", "A", 46.0, 0.01)]}}});
+    let b = &breaks::side(&d, "A", &res)[0];
+    assert_eq!((b["calls"].as_u64(), b["thinking_s"].as_f64()), (Some(0), Some(45.0)));
+    assert_eq!(b["story"], "46 s: no tool calls; thinking 45 s");
+}
