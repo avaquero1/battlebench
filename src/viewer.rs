@@ -435,15 +435,23 @@ pub fn match_data(dir: &Path) -> Result<Value, String> {
             }
             changes.push(Value::Object(c));
         }
-        // One entry a battle: `b` of `nb`, and the round's winner `rw` (counted in the score at the round's last battle).
+        // One entry a battle: `b` of `nb`, and the round's winner `rw` (counted in the score at the round's last battle)
+        // and points `rp`, in halves [A, B] (a battle won 2, a draw 1 each), when the round has them.
         let dirs = battle_dirs(dir, k);
         let nb = dirs.len();
+        let rp = match (points_halves(&r["points"]["A"]), points_halves(&r["points"]["B"])) {
+            (Some(a), Some(b)) => json!([a, b]),
+            _ => Value::Null,
+        };
         for (b, rel) in dirs.iter().enumerate() {
             let mut rd = round_data(dir, rel, west)?;
             rd["k"] = json!(k);
             rd["b"] = json!(b + 1);
             rd["nb"] = json!(nb);
             rd["rw"] = round_winner.clone();
+            if !rp.is_null() {
+                rd["rp"] = rp.clone();
+            }
             rd["changes"] = json!(changes);
             rounds.push(rd);
         }
@@ -532,7 +540,13 @@ fn live_result(dir: &Path, m: &Value) -> Option<(Value, Value)> {
         if let Some(w) = winner {
             score[w] += 1;
         }
-        rounds.push(json!({"round": k, "west": slot(west), "winner": winner.map(slot)}));
+        let mut r = json!({"round": k, "west": slot(west), "winner": winner.map(slot)});
+        // a round of several battles has its points (in halves) by west and east
+        if let (Some(w), Some(e)) = (summary["result"]["points_halves"]["west"].as_u64(), summary["result"]["points_halves"]["east"].as_u64()) {
+            let (a, b) = if west == 0 { (w, e) } else { (e, w) };
+            r["points"] = json!({"A": crate::runner::halves(a as u32), "B": crate::runner::halves(b as u32)});
+        }
+        rounds.push(r);
     }
     let mut sides = JMap::new();
     for slot in ["A", "B"] {
@@ -595,6 +609,27 @@ pub fn fonts_css() -> String {
     )
 }
 
+/// A round's points for one side in halves, from result.json's text ("1.5") or a number (1.5).
+pub fn points_halves(v: &Value) -> Option<u64> {
+    let x = v.as_f64().or_else(|| v.as_str()?.trim().parse::<f64>().ok())?;
+    let h = (x * 2.0).round();
+    (h >= 0.0 && (x * 2.0 - h).abs() < 1e-9).then_some(h as u64)
+}
+
+/// Points in halves as the pages write them: 3 -> "1½", 1 -> "½", 4 -> "2".
+pub fn points_text(h: u64) -> String {
+    match (h / 2, h % 2) {
+        (0, 1) => "½".into(),
+        (n, 1) => format!("{n}½"),
+        (n, _) => format!("{n}"),
+    }
+}
+
+/// A round's best-of-three score as the pages write it, side A first: "2–1", "1½–1½".
+pub fn round_score_text(a: u64, b: u64) -> String {
+    format!("{}–{}", points_text(a), points_text(b))
+}
+
 /// The page's text for readers without scripts: the score and the rounds.
 fn plain_summary(d: &Value, sheet: Option<&str>) -> String {
     let name = |i: usize| html_escape(d["sides"][i]["name"].as_str().unwrap_or(""));
@@ -606,13 +641,23 @@ fn plain_summary(d: &Value, sheet: Option<&str>) -> String {
         name(1),
         html_escape(d["label"].as_str().unwrap_or(""))
     );
-    for r in d["rounds"].as_array().into_iter().flatten() {
+    let rounds: Vec<&Value> = d["rounds"].as_array().into_iter().flatten().collect();
+    for (j, r) in rounds.iter().enumerate() {
         let who = match r["winner"].as_u64() {
             Some(i) => format!("{} won", name(i as usize)),
             None => "a draw".into(),
         };
         let what = if r["nb"].as_u64().unwrap_or(1) > 1 { format!("Round {}, battle {}", r["k"], r["b"]) } else { format!("Round {}", r["k"]) };
         s.push_str(&format!("<li>{what}: {who} ({}, {} ticks)</li>", html_escape(r["how"].as_str().unwrap_or("")), r["ticks"]));
+        // after a round's last battle, the round on points
+        let last = rounds.get(j + 1).is_none_or(|n| n["k"] != r["k"]);
+        if let (true, Some(a), Some(b)) = (last, r["rp"][0].as_u64(), r["rp"][1].as_u64()) {
+            let rwho = match r["rw"].as_u64() {
+                Some(i) => format!("{} won it", name(i as usize)),
+                None => "a draw".into(),
+            };
+            s.push_str(&format!("<li><b>Round {}: {rwho}, {} on battle points</b></li>", r["k"], round_score_text(a, b)));
+        }
     }
     s.push_str("</ul>");
     if d.get("live").is_some() {
@@ -654,7 +699,7 @@ pub fn match_page_with(dir: &Path, sheet: Option<&str>) -> Result<(String, Value
         .replace("{{TITLE}}", &html_escape(&title))
         .replace("{{FONTS}}", &fonts_css())
         .replace("{{CSS}}", CSS)
-        .replace("{{SHEET}}", &sheet.map_or(String::new(), |f| format!("<a class=\"pill\" style=\"margin-left:4px;text-decoration:none\" href=\"{}\">Stat sheet</a>", html_escape(f))))
+        .replace("{{SHEET}}", &sheet.map_or(String::new(), |f| format!("<a class=\"pill sheetlink\" href=\"{}\">Stat sheet</a>", html_escape(f))))
         .replace("{{NOSCRIPT}}", &plain_summary(&d, sheet))
         .replace("{{DATA}}", &data)
         .replace("{{JS}}", JS);

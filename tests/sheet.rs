@@ -468,3 +468,107 @@ fn a_match_from_when_a_round_was_one_battle_still_has_its_sheet_and_page() {
     assert!(rounds.iter().all(|e| e["nb"] == 1));
     assert_eq!(battlebench::viewer::battle_dirs(&old, 2), ["rounds/2"]);
 }
+
+/// The match of `played`, copied, with round 1 made a drawn round: battle 2 a draw, 1½ points each.
+fn draw_copy(name: &str) -> PathBuf {
+    fn copy_tree(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap().flatten() {
+            let (src, dst) = (e.path(), to.join(e.file_name()));
+            if e.file_type().unwrap().is_dir() {
+                copy_tree(&src, &dst);
+            } else if e.file_type().unwrap().is_file() {
+                std::fs::copy(&src, &dst).unwrap();
+            }
+        }
+    }
+    let (dir, _, _) = played();
+    let d = repo().join("target/test-sheet").join(name);
+    let _ = std::fs::remove_dir_all(&d);
+    copy_tree(dir, &d);
+    let mut res = json(&d.join("result.json"));
+    let r = &mut res["rounds"][0];
+    r["winner"] = Value::Null;
+    r["points"] = json!({"A": "1.5", "B": "1.5"});
+    r["battles"][1]["winner"] = Value::Null;
+    std::fs::write(d.join("result.json"), res.to_string()).unwrap();
+    d
+}
+
+#[test]
+fn each_rounds_best_of_three_score_is_on_the_replay_page_and_agrees_with_the_summary() {
+    let (dir, _, _) = played();
+    let summary = std::fs::read_to_string(dir.join("summary.md")).unwrap();
+    let res = json(&dir.join("result.json"));
+    let (page, d) = battlebench::viewer::match_page(dir).unwrap();
+    for r in res["rounds"].as_array().unwrap() {
+        let k = r["round"].as_u64().unwrap();
+        let (a, b) = (r["points"]["A"].as_str().unwrap(), r["points"]["B"].as_str().unwrap());
+        // summary.md's line for the round, and the page's data and text, say the same points
+        assert!(summary.contains(&format!("- Round {k}: ")) && summary.contains(&format!("points A {a} B {b}")), "round {k}: {summary}");
+        let half = |s: &str| (s.parse::<f64>().unwrap() * 2.0) as u64;
+        for e in d["rounds"].as_array().unwrap().iter().filter(|e| e["k"] == k) {
+            assert_eq!(e["rp"], json!([half(a), half(b)]), "round {k}");
+        }
+        let words = battlebench::viewer::round_score_text(half(a), half(b));
+        assert!(page.contains(&format!("Round {k}: ")) && page.contains(&format!(", {words} on battle points")), "round {k}: {words}");
+    }
+}
+
+#[test]
+fn a_drawn_round_reads_one_and_a_half_each() {
+    let d = draw_copy("draw");
+    let (page, data) = battlebench::viewer::match_page(&d).unwrap();
+    assert_eq!(data["rounds"][0]["rp"], json!([3, 3]));
+    assert_eq!(data["rounds"][0]["rw"], Value::Null);
+    assert!(page.contains("Round 1: a draw, 1½–1½ on battle points"), "the page's text");
+    // the words the page's script uses for a score are the same rule
+    assert_eq!(battlebench::viewer::round_score_text(4, 2), "2–1");
+    assert_eq!(battlebench::viewer::round_score_text(1, 5), "½–2½");
+    assert_eq!(battlebench::viewer::round_score_text(6, 0), "3–0");
+}
+
+/// tools/view-check.mjs on the replay page and the sheet, at a phone's two widths and a desktop's: nothing in the top
+/// bar overlaps or is cut off, nothing runs past the score card, the round scores show, and the sheet (a page with no
+/// playback) gets its full-page screenshots and report. Needs node and chromium; without them the test says so and
+/// passes.
+#[test]
+fn view_check_sees_no_overlap_at_360_412_and_1440_and_reads_the_sheet() {
+    let have = |cmd: &str| Command::new(cmd).arg("--version").output().is_ok_and(|o| o.status.success());
+    let chromium = std::env::var("CHROMIUM").unwrap_or_else(|_| "chromium".into());
+    if !have("node") || !have(&chromium) {
+        eprintln!("view-check skipped: node or {chromium} is not here");
+        return;
+    }
+    let (dir, _, _) = played();
+    let (config, views) = settings("view-check");
+    run_ok(&["view", dir.to_str().unwrap()], &config);
+    let check = |page: &str, size: &str, out: &str| -> Value {
+        let out = views.join(out);
+        let o = Command::new("node")
+            .arg(repo().join("tools/view-check.mjs"))
+            .args([views.join(page).to_str().unwrap(), "--size", size, "--dpr", "2", "--play", "1", "--round", "3", "--out", out.to_str().unwrap()])
+            .output()
+            .unwrap();
+        let report = json(&out.join("report.json"));
+        assert!(o.status.success(), "{page} at {size}: {report}\n{}", String::from_utf8_lossy(&o.stderr));
+        report
+    };
+    for size in ["360x800", "412x915", "1440x900"] {
+        let r = check("standin-vs-house.html", size, &format!("replay-{size}"));
+        assert_eq!(r["top"]["overlaps"], json!([]), "{size}");
+        assert_eq!(r["top"]["cut"], json!([]), "{size}");
+        assert_eq!(r["top"]["spill"], json!([]), "{size}");
+        assert_eq!(r["errors"], json!([]), "{size}");
+        assert_eq!(r["requests"], json!([]), "{size}");
+        // rounds 1 and 2 are seen: their scores show, as the pips' captions (and the desktop's round pills)
+        let scores: Vec<String> = r["top"]["round_scores"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+        assert!(scores.iter().any(|s| s.starts_with("1: ")) && scores.iter().any(|s| s.starts_with("2: ")), "{size}: {scores:?}");
+    }
+    let r = check("standin-vs-house-sheet.html", "412x915", "sheet-412");
+    assert_eq!(r["kind"], "no playback");
+    assert_eq!((r["errors"].clone(), r["requests"].clone()), (json!([]), json!([])));
+    assert_eq!(r["layout"]["scrollW"], r["layout"]["innerW"]);
+    let files = r["screenshots"]["open"]["files"].as_array().unwrap();
+    assert!(!files.is_empty() && files.iter().all(|f| views.join("sheet-412").join(f.as_str().unwrap()).is_file()));
+}

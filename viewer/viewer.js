@@ -149,6 +149,10 @@
   const roundKnown = (n) => { const j = D.rounds.findLastIndex((r) => r.k === n); return j >= 0 && known(j); };
   const roundOf = (n) => D.rounds[D.rounds.findLastIndex((r) => r.k === n)];
   const pipCls = (w) => (w == null ? "d" : w ? "b" : "a");
+  // a round of several battles on points, side A first: "2–1", a draw "1½–1½" (r.rp is in halves: a win 2, a draw 1)
+  const ptxt = (h) => (h % 2 ? `${Math.floor(h / 2) || ""}½` : `${h / 2}`);
+  const rscore = (r) => (r && r.rp ? `${ptxt(r.rp[0])}–${ptxt(r.rp[1])}` : "");
+  const scored = D.rounds.some((r) => r.rp);
 
   function renderRounds() {
     const dotOf = (w) => (w != null ? `<span class="dot ${w ? "b" : "a"}"></span>` : `<span class="dot" style="background:var(--t3)"></span>`);
@@ -157,15 +161,20 @@
     const battles = nbOf(here) > 1 ? D.rounds.map((r, i) => [r, i]).filter(([r]) => r.k === here.k) : [];
     $("rounds").innerHTML = roundNos.map((n) => {
       const dot = roundKnown(n) ? dotOf(rwOf(roundOf(n))) : "";
-      return `<button class="pill${n === here.k ? " on" : ""}" data-r="${firstOf(n)}">Round ${n}${dot}</button>`;
+      const sc = roundKnown(n) ? rscore(roundOf(n)) : "";
+      return `<button class="pill${n === here.k ? " on" : ""}" data-r="${firstOf(n)}">Round ${n}${dot}${sc ? `<span class="rsc">${sc}</span>` : ""}</button>`;
     }).join("") + (battles.length ? `<span class="bsep" aria-hidden="true"></span>` + battles.map(([r, i]) =>
       `<button class="pill bat${i === k ? " on" : ""}" data-r="${i}">Battle ${r.b}${known(i) ? dotOf(r.winner) : ""}</button>`).join("") : "");
     $("pips").innerHTML = Array.from({ length: D.of }, (_, i) => {
       const n = i + 1, j = firstOf(n);
-      if (j < 0) return `<span class="pip" aria-hidden="true">${n}</span>`;
+      // with battles on points, each round's score sits under its pip once the round is known
+      const under = (sc) => (scored ? `<span class="psc">${sc}</span>` : "");
+      if (j < 0) return scored ? `<span class="pipw"><span class="pip" aria-hidden="true">${n}</span>${under("")}</span>` : `<span class="pip" aria-hidden="true">${n}</span>`;
       const w = roundKnown(n) ? pipCls(rwOf(roundOf(n))) : "";
       const cls = n === here.k ? `${w} live` : w;
-      return `<button class="pip ${cls}" data-r="${j}" aria-label="Round ${n}">${n}</button>`;
+      const sc = roundKnown(n) ? rscore(roundOf(n)) : "";
+      const pip = `<button class="pip ${cls}" data-r="${j}" aria-label="Round ${n}${sc ? `, ${sc} on battle points` : ""}">${n}</button>`;
+      return scored ? `<span class="pipw">${pip}${under(sc)}</span>` : pip;
     }).join("") + (battles.length ? `<span class="bsep" aria-hidden="true"></span>` + battles.map(([r, i]) =>
       `<button class="pip bat ${known(i) ? pipCls(r.winner) : ""}${i === k ? " live" : ""}" data-r="${i}" aria-label="Battle ${r.b} of round ${r.k}">B${r.b}</button>`).join("") : "");
     const sc = scoreBefore(k, ended());
