@@ -5,6 +5,7 @@ pub mod arena;
 pub mod arena_client;
 pub mod bots;
 pub mod boxes;
+pub mod breaks;
 pub mod calibrate;
 pub mod diag;
 pub mod engine;
