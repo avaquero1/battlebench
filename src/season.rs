@@ -15,32 +15,99 @@ use crate::viewer::{cell_key, html_escape, side_names};
 
 const CSS: &str = include_str!("../viewer/season.css");
 
+/// One cell (design 5.2: a lane's model at one effort, or a house bot) over every match it played.
 #[derive(Default)]
-struct Cell {
-    name: String,
-    effort: Option<String>,
-    how: String,
-    house: bool,
-    played: u32,
-    completed: u32,
-    failures: Vec<String>,
-    matches: [u32; 3], // won, lost, drawn (rated matches only)
-    rounds: [u32; 3],
-    usd: Vec<f64>,
-    first: [f64; 2],  // round 1: wins (draws half), rounds
-    later: [f64; 2],  // rounds 2-5
-    limits: BTreeMap<String, u32>,
+pub struct Cell {
+    pub name: String,
+    pub effort: Option<String>,
+    pub how: String,
+    pub lane: String,
+    pub house: bool,
+    pub played: u32,
+    pub completed: u32,
+    pub failures: Vec<String>,
+    pub matches: [u32; 3], // won, lost, drawn (rated matches only)
+    pub rounds: [u32; 3],
+    /// Dollars at list price of each completed side, and of each build and break (design 5.3).
+    pub usd: Vec<f64>,
+    pub build_usd: Vec<f64>,
+    pub break_usd: Vec<f64>,
+    /// Wall time of each build and break, and the time paused (the deal's pauses) and held (our caps).
+    pub build_s: Vec<f64>,
+    pub break_s: Vec<f64>,
+    pub paused_s: f64,
+    pub held_s: f64,
+    /// Practice battles the side ran (from its arena's log); `practice_floor` is set when only the records kept in
+    /// `work/practice` could be counted (an arena from before the log said so: a lower bound).
+    pub practice: u32,
+    pub practice_floor: bool,
+    pub first: [f64; 2], // round 1: wins (draws half), rounds
+    pub later: [f64; 2], // rounds 2-5
+    pub bounce: [f64; 2], // the round after a lost round
+    pub limits: BTreeMap<String, u32>,
+    /// Every flag of every side: (match id, flag).
+    pub flags: Vec<(String, String)>,
+    /// The largest ops in one tick, and ticks that were not `ok`, over every round played.
+    pub ops_max: u64,
+    pub errors: u64,
+    pub rounds_played: u32,
+    /// The first and the last script each side handed in (for the gauntlet's Build and General).
+    pub scripts: Vec<(PathBuf, PathBuf)>,
 }
 
-struct Played {
-    id: String,
-    page: String,
-    names: [String; 2],
-    score: [i64; 2],
-    label: String,
-    winners: Vec<Option<usize>>,
-    ended: String,
-    test: bool,
+impl Cell {
+    pub fn mean(v: &[f64]) -> Option<f64> {
+        (!v.is_empty()).then(|| v.iter().sum::<f64>() / v.len() as f64)
+    }
+
+    /// Mean dollars per completed side at list price.
+    pub fn usd_per_side(&self) -> Option<f64> {
+        Cell::mean(&self.usd)
+    }
+
+    /// Round win rate in rounds 2-5 minus round 1, in points.
+    pub fn adapt(&self) -> Option<f64> {
+        (self.first[1] > 0.0 && self.later[1] > 0.0).then(|| 100.0 * (self.later[0] / self.later[1] - self.first[0] / self.first[1]))
+    }
+
+    pub fn bounce_back(&self) -> Option<f64> {
+        (self.bounce[1] > 0.0).then(|| self.bounce[0] / self.bounce[1])
+    }
+
+    /// The real charge (design 5.3): API credit, a plan, or nothing (a test lane, a house bot).
+    pub fn charge(&self) -> String {
+        if self.house {
+            "—".into()
+        } else if self.lane.starts_with("api-key/") {
+            format!("API credit {}", money(self.usd.iter().sum()))
+        } else if self.lane.starts_with("plan/") {
+            "plan".into()
+        } else if self.lane.starts_with("test/") {
+            "none (test lane)".into()
+        } else {
+            self.lane.clone()
+        }
+    }
+
+    pub fn display_name(&self) -> String {
+        match &self.effort {
+            Some(e) => format!("{} · {e}", self.name),
+            None => self.name.clone(),
+        }
+    }
+}
+
+pub struct Played {
+    pub id: String,
+    pub page: String,
+    pub names: [String; 2],
+    pub keys: [String; 2],
+    pub score: [i64; 2],
+    pub label: String,
+    /// Each round's winner (0 = A, 1 = B, None = a draw).
+    pub winners: Vec<Option<usize>>,
+    pub ended: String,
+    pub test: bool,
 }
 
 /// The match folders under `dir` (each with a result.json), oldest first.
@@ -58,16 +125,16 @@ pub fn match_dirs(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// A flag such as `break-3: money` names a limit (one word); others (`kept the previous script…`) are notes.
-fn limit_of(flag: &str) -> Option<String> {
+pub(crate) fn limit_of(flag: &str) -> Option<String> {
     let (_, what) = flag.split_once(": ")?;
     (!what.contains(' ')).then(|| what.to_string())
 }
 
-fn wld(v: [u32; 3]) -> String {
+pub(crate) fn wld(v: [u32; 3]) -> String {
     format!("{}-{}-{}", v[0], v[1], v[2])
 }
 
-fn money(v: f64) -> String {
+pub(crate) fn money(v: f64) -> String {
     if v >= 10.0 {
         format!("${v:.1}")
     } else {
@@ -75,7 +142,7 @@ fn money(v: f64) -> String {
     }
 }
 
-fn thousands(v: f64) -> String {
+pub(crate) fn thousands(v: f64) -> String {
     let n = v.round() as i64;
     let s = n.abs().to_string();
     let mut out = String::new();
@@ -92,20 +159,37 @@ fn thousands(v: f64) -> String {
     }
 }
 
-/// The page.
-pub fn page(dirs: &[PathBuf], ratings: Option<&Value>, title: &str) -> Result<String, String> {
+/// Practice battles from a side's arena log (`arena: played N`), else the records kept in its `work/practice` (a
+/// lower bound: series keep none).
+fn practice(side: &Path) -> (u32, bool) {
+    let log = std::fs::read_to_string(side.join("logs/arena.log")).unwrap_or_default();
+    let counted: Vec<u32> = log.lines().filter_map(|l| l.strip_prefix("arena: played ")?.split(' ').next()?.parse().ok()).collect();
+    if !counted.is_empty() || log.contains("counts practice battles") {
+        return (counted.iter().sum(), false);
+    }
+    let kept = std::fs::read_dir(side.join("work/practice")).map(|d| d.count() as u32).unwrap_or(0);
+    (kept, kept > 0)
+}
+
+/// Every cell and every match of the folders (oldest first), counted from result.json, match.json, the rounds'
+/// summary.json and the sides' arena logs.
+pub fn count(dirs: &[PathBuf]) -> Result<(BTreeMap<String, Cell>, Vec<Played>), String> {
     let mut cells: BTreeMap<String, Cell> = BTreeMap::new();
     let mut played = vec![];
     for dir in dirs {
         let res = read_json(&dir.join("result.json")).map_err(|e| format!("{}: {e}", dir.display()))?;
         let m = read_json(&dir.join("match.json")).unwrap_or(Value::Null);
         let rated = res["label"].as_str() == Some("rated");
+        let id = res["id"].as_str().unwrap_or("match").to_string();
         let winner = match res["winner"].as_str() {
             Some("A") => Some(0),
             Some("B") => Some(1),
             _ => None,
         };
+        let rounds: Vec<Value> = res["rounds"].as_array().cloned().unwrap_or_default();
+        let summaries: Vec<Value> = rounds.iter().map(|r| read_json(&dir.join(format!("rounds/{}/summary.json", r["round"].as_i64().unwrap_or(0)))).unwrap_or(Value::Null)).collect();
         let mut names = [String::new(), String::new()];
+        let mut keys = [String::new(), String::new()];
         for (i, slot) in ["A", "B"].iter().enumerate() {
             let s = &res["sides"][*slot];
             let spec = s.get("spec").or_else(|| m["sides"].get(*slot)).cloned().unwrap_or(Value::Null);
@@ -114,10 +198,12 @@ pub fn page(dirs: &[PathBuf], ratings: Option<&Value>, title: &str) -> Result<St
                 Some(e) => format!("{name} · {e}"),
                 None => name.clone(),
             };
-            let c = cells.entry(cell_key(&spec)).or_default();
+            keys[i] = cell_key(&spec);
+            let c = cells.entry(keys[i].clone()).or_default();
             c.name = name;
             c.effort = effort;
             c.how = how;
+            c.lane = spec["lane"].as_str().unwrap_or("").to_string();
             c.house = spec["kind"].as_str() == Some("house");
             c.played += 1;
             let label = s["label"].as_str().unwrap_or("");
@@ -130,9 +216,39 @@ pub fn page(dirs: &[PathBuf], ratings: Option<&Value>, title: &str) -> Result<St
                 c.failures.push(label.to_string());
             }
             for f in s["flags"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                c.flags.push((id.clone(), f.to_string()));
                 if let Some(l) = limit_of(f) {
                     *c.limits.entry(l).or_default() += 1;
                 }
+            }
+            if !c.house {
+                for p in s["phases"].as_array().into_iter().flatten() {
+                    let usd = p["ledger"]["usd"].as_f64().unwrap_or(0.0);
+                    let t = p["time_s"].as_f64().unwrap_or(0.0);
+                    if p["phase"].as_str() == Some("build") {
+                        c.build_usd.push(usd);
+                        c.build_s.push(t);
+                    } else {
+                        c.break_usd.push(usd);
+                        c.break_s.push(t);
+                    }
+                    c.paused_s += p["paused_s"].as_f64().unwrap_or(0.0);
+                    c.held_s += p["held_s"].as_f64().unwrap_or(0.0);
+                }
+                let (n, floor) = practice(&dir.join("sides").join(slot));
+                c.practice += n;
+                c.practice_floor |= floor;
+                let scripts: Vec<PathBuf> = s["scripts"].as_array().into_iter().flatten().filter_map(|x| x["script"].as_str()).filter(|p| !p.starts_with("house:")).map(|p| dir.join(p)).collect();
+                if let (Some(first), Some(last)) = (scripts.first(), scripts.last()) {
+                    c.scripts.push((first.clone(), last.clone()));
+                }
+            }
+            for (r, sum) in rounds.iter().zip(&summaries) {
+                let at = if r["west"].as_str() == Some(*slot) { "west" } else { "east" };
+                let t = &sum["tanks"][at];
+                c.ops_max = c.ops_max.max(t["ops_max"].as_u64().unwrap_or(0));
+                c.errors += t["errors"].as_u64().unwrap_or(0);
+                c.rounds_played += 1;
             }
             if !rated {
                 continue;
@@ -142,9 +258,9 @@ pub fn page(dirs: &[PathBuf], ratings: Option<&Value>, title: &str) -> Result<St
                 Some(_) => 1,
                 None => 2,
             }] += 1;
-            for r in res["rounds"].as_array().into_iter().flatten() {
-                let w = r["winner"].as_str();
-                let (idx, pts) = match w {
+            let mut lost_before = false;
+            for r in &rounds {
+                let (idx, pts) = match r["winner"].as_str() {
                     Some(x) if x == *slot => (0, 1.0),
                     Some(_) => (1, 0.0),
                     None => (2, 0.5),
@@ -153,20 +269,23 @@ pub fn page(dirs: &[PathBuf], ratings: Option<&Value>, title: &str) -> Result<St
                 let bucket = if r["round"].as_i64() == Some(1) { &mut c.first } else { &mut c.later };
                 bucket[0] += pts;
                 bucket[1] += 1.0;
+                if lost_before {
+                    c.bounce[0] += pts;
+                    c.bounce[1] += 1.0;
+                }
+                lost_before = idx == 1;
             }
         }
-        let id = res["id"].as_str().unwrap_or("match").to_string();
         let d = serde_json::json!({"id": id});
         played.push(Played {
             page: crate::viewer::page_name(&d, dir),
             id,
             names,
+            keys,
             score: [res["score"]["A"].as_i64().unwrap_or(0), res["score"]["B"].as_i64().unwrap_or(0)],
             label: res["label"].as_str().unwrap_or("").to_string(),
-            winners: res["rounds"]
-                .as_array()
-                .into_iter()
-                .flatten()
+            winners: rounds
+                .iter()
                 .map(|r| match r["winner"].as_str() {
                     Some("A") => Some(0),
                     Some("B") => Some(1),
@@ -177,6 +296,40 @@ pub fn page(dirs: &[PathBuf], ratings: Option<&Value>, title: &str) -> Result<St
             test: m["deal"]["test"].as_bool().unwrap_or(false),
         });
     }
+    Ok((cells, played))
+}
+
+/// Limits hit by two or more runs in the season: the test is too big (design 5.6).
+pub fn limits_too_big(cells: &BTreeMap<String, Cell>) -> Vec<(String, u32)> {
+    let mut all: BTreeMap<String, u32> = BTreeMap::new();
+    for c in cells.values() {
+        for (k, n) in &c.limits {
+            *all.entry(k.clone()).or_default() += n;
+        }
+    }
+    all.into_iter().filter(|(_, n)| *n >= 2).collect()
+}
+
+pub(crate) fn pct_or_dash(v: Option<f64>) -> String {
+    v.map(|b| format!("{:.0}%", b * 100.0)).unwrap_or("—".into())
+}
+
+pub(crate) fn signed(d: f64) -> String {
+    let r = d.round();
+    format!("{}{}", if r > 0.0 { "+" } else if r < 0.0 { "−" } else { "" }, r.abs())
+}
+
+pub(crate) fn minutes(s: f64) -> String {
+    if s >= 90.0 {
+        format!("{:.0} min", s / 60.0)
+    } else {
+        format!("{s:.0} s")
+    }
+}
+
+/// The page.
+pub fn page(dirs: &[PathBuf], ratings: Option<&Value>, title: &str) -> Result<String, String> {
+    let (cells, played) = count(dirs)?;
     let rating = |key: &str, k: &str| ratings.and_then(|r| r["cells"][key][k].as_f64());
     let made_up = ratings.is_some_and(|r| r["made_up"].as_bool() == Some(true));
 
@@ -198,13 +351,33 @@ pub fn page(dirs: &[PathBuf], ratings: Option<&Value>, title: &str) -> Result<St
         fonts = fonts_css(),
     )
     .unwrap();
-    if made_up {
-        h.push_str("<p class=\"note\">The ratings, their intervals and the Build column are <b>made-up numbers</b>, to show the page's shape. The other columns are counted from the match folders below.</p>");
-    } else if ratings.is_none() {
-        h.push_str("<p class=\"note\">No ratings file: the rating columns are empty until the ladder has been fitted.</p>");
+    match ratings {
+        Some(_) if made_up => h.push_str("<p class=\"note\">The ratings, their intervals and the Build column are <b>made-up numbers</b>, to show the page's shape. The other columns are counted from the match folders below.</p>"),
+        Some(r) => {
+            let zero = match r["zero"].as_str() {
+                Some("still") => "0 is the house bot <i>still</i>",
+                Some("house") => "the house bots' ratings are fixed (still = 0)",
+                _ => "0 is the players' mean (no <i>still</i> in these matches)",
+            };
+            write!(
+                h,
+                "<p class=\"note\">Ratings fitted {} from {} rounds of {} rated matches; 95% intervals from {} resamples of the matches; {zero}.</p>",
+                html_escape(r["fitted"].as_str().unwrap_or("")),
+                r["rounds"].as_u64().unwrap_or(0),
+                r["matches"].as_u64().unwrap_or(0),
+                r["resamples"].as_u64().unwrap_or(0),
+            )
+            .unwrap();
+        }
+        None => h.push_str("<p class=\"note\">No ratings file: the rating columns are empty until the ladder has been fitted.</p>"),
     }
     if played.iter().any(|p| p.test) {
         h.push_str("<p class=\"note\">Matches on a test deal (stand-ins and house bots) play the real rules with limits in seconds; their dollars are made-up test prices.</p>");
+    }
+    let too_big = limits_too_big(&cells);
+    if !too_big.is_empty() {
+        let list: Vec<String> = too_big.iter().map(|(k, n)| format!("<b>{}</b> ({n} runs)", html_escape(k))).collect();
+        write!(h, "<p class=\"note warn\">Limits hit by two or more runs: {}. By the limits rule (design 5.6) the test is too big: the next version makes it smaller.</p>", list.join(", ")).unwrap();
     }
 
     // The table (5.8).
@@ -213,17 +386,12 @@ pub fn page(dirs: &[PathBuf], ratings: Option<&Value>, title: &str) -> Result<St
     for (key, c) in &rows {
         let r = rating(key, "rating");
         let (lo, hi) = (rating(key, "lo"), rating(key, "hi"));
-        let usd = if c.usd.is_empty() { None } else { Some(c.usd.iter().sum::<f64>() / c.usd.len() as f64) };
+        let usd = c.usd_per_side();
         let per = match (r, usd) {
             (Some(r), Some(u)) if u > 0.0 => thousands(r / u),
             _ => "—".into(),
         };
-        let adapt = if c.first[1] > 0.0 && c.later[1] > 0.0 {
-            let d = 100.0 * (c.later[0] / c.later[1] - c.first[0] / c.first[1]);
-            format!("{}{:.0}", if d > 0.0 { "+" } else if d < 0.0 { "−" } else { "" }, d.abs())
-        } else {
-            "—".into()
-        };
+        let adapt = c.adapt().map(signed).unwrap_or("—".into());
         let fails = if c.failures.is_empty() { String::new() } else { format!(" <span class=\"t3\">({})</span>", html_escape(&c.failures.join(", "))) };
         let limits = if c.limits.is_empty() { "—".into() } else { c.limits.iter().map(|(k, n)| if *n > 1 { format!("{k} ×{n}") } else { k.clone() }).collect::<Vec<_>>().join(", ") };
         let name = match &c.effort {
@@ -236,12 +404,13 @@ pub fn page(dirs: &[PathBuf], ratings: Option<&Value>, title: &str) -> Result<St
             wld(c.matches),
             wld(c.rounds),
             usd.map(money).unwrap_or("—".into()),
-            rating(key, "build").map(|b| format!("{:.0}%", b * 100.0)).unwrap_or("—".into()),
+            pct_or_dash(rating(key, "build")),
             c.completed,
             c.played,
             html_escape(&limits),
             how = html_escape(&c.how),
             rt = match (r, lo, hi) {
+                (Some(r), _, _) if ratings.is_some_and(|x| x["cells"][key.as_str()]["fixed"].as_bool() == Some(true)) => format!("{} <span class=\"t3\">(fixed)</span>", thousands(r)),
                 (Some(r), Some(lo), Some(hi)) if lo != hi => format!("{} <span class=\"t3\">({}–{})</span>", thousands(r), thousands(lo), thousands(hi)),
                 (Some(r), _, _) => thousands(r),
                 _ => "—".into(),
@@ -254,7 +423,15 @@ pub fn page(dirs: &[PathBuf], ratings: Option<&Value>, title: &str) -> Result<St
             }
         }
     }
-    h.push_str("</tbody></table></div><p class=\"foot\">Rating: Bradley–Terry on the Elo scale over every round of every rated match; 0 is the house bot <i>still</i>. Points per $ = rating ÷ mean dollars per side. Adapt = round win rate in rounds 2–5 minus round 1, in points. Completed counts failed sides (refused, no-script, stalled, void) out of the averages; their labels are in brackets. The table is bb1 only.</p></section>");
+    h.push_str("</tbody></table></div><p class=\"foot\">Rating: Bradley–Terry on the Elo scale over every round of every rated match; 0 is the house bot <i>still</i>. Points per $ = rating ÷ mean dollars per side. Build = the gauntlet score of the round-1 script. Adapt = round win rate in rounds 2–5 minus round 1, in points. Completed counts failed sides (refused, no-script, stalled, void) out of the averages; their labels are in brackets. The table is bb1 only.</p></section>");
+
+    // Raw performance and performance per dollar, side by side (5.4).
+    if rows.iter().any(|(k, _)| rating(k, "rating").is_some()) {
+        h.push_str("<section><h2 class=\"cap\">Raw and per dollar, side by side</h2><div class=\"pair\">");
+        h.push_str(&ranks_raw(&rows, &rating));
+        h.push_str(&ranks_per_dollar(&rows, &rating));
+        h.push_str("</div><p class=\"foot\">Left: the rating with its 95% interval (house bots are the fixed yardstick). Right: rating points per dollar of the cell's own side; house bots cost nothing and are left out. Cost is never folded into the rating.</p></section>");
+    }
 
     // The chart (5.4): rating against dollars per side, log scale, the cells nothing beats on both axes marked.
     h.push_str("<section><h2 class=\"cap\">Rating against dollars per side</h2>");
@@ -266,6 +443,62 @@ pub fn page(dirs: &[PathBuf], ratings: Option<&Value>, title: &str) -> Result<St
         h.push_str(&chart(&points, ratings, 360.0, 300.0, "narrow"));
     }
     h.push_str("</section>");
+
+    // Cost and time (5.3), model sides only.
+    let models: Vec<&(&String, &Cell)> = rows.iter().filter(|(_, c)| !c.house).collect();
+    if !models.is_empty() {
+        h.push_str("<section><h2 class=\"cap\">Cost and time per side</h2><div class=\"scroll\"><table><thead><tr><th>Cell</th><th>$ per side</th><th>Build $</th><th>Break $</th><th>Real charge</th><th>Build time</th><th>Break time</th><th>Paused · held</th><th>Practice battles</th></tr></thead><tbody>");
+        for (_, c) in &models {
+            let sides = c.completed.max(1) as f64;
+            write!(
+                h,
+                "<tr><td><b>{}</b></td><td class=\"num\" data-l=\"$ per side\">{}</td><td class=\"num\" data-l=\"Build $\">{}</td><td class=\"num\" data-l=\"Break $\">{}</td><td data-l=\"Real charge\">{}</td><td class=\"num\" data-l=\"Build time\">{}</td><td class=\"num\" data-l=\"Break time\">{}</td><td class=\"num\" data-l=\"Paused · held\">{} · {}</td><td class=\"num\" data-l=\"Practice battles\">{}{}</td></tr>",
+                html_escape(&c.display_name()),
+                c.usd_per_side().map(money).unwrap_or("—".into()),
+                Cell::mean(&c.build_usd).map(money).unwrap_or("—".into()),
+                Cell::mean(&c.break_usd).map(money).unwrap_or("—".into()),
+                html_escape(&c.charge()),
+                Cell::mean(&c.build_s).map(minutes).unwrap_or("—".into()),
+                Cell::mean(&c.break_s).map(minutes).unwrap_or("—".into()),
+                minutes(c.paused_s / sides),
+                minutes(c.held_s / sides),
+                if c.practice_floor { "≥ " } else { "" },
+                thousands(c.practice as f64 / c.played.max(1) as f64),
+            )
+            .unwrap();
+        }
+        h.push_str("</tbody></table></div><p class=\"foot\">Dollars at list price from the gateway's token counts and the dated price file, never the CLI's own figure; a plan is priced the same way, on paper. Build $ and time: the mean build; Break: the mean break. Paused and held: per side (held = our own cap stopped both clocks). Practice battles: per side, from the arena's log (≥: only the records kept could be counted). The three numbers are never added together.</p></section>");
+    }
+
+    // Diagnostics (5.7), beside the rating, never in it.
+    h.push_str("<section><h2 class=\"cap\">Diagnostics</h2><div class=\"scroll\"><table><thead><tr><th>Cell</th><th>Build</th><th>General</th><th>Adapt</th><th>Bounce-back</th><th>Errors a round</th><th>Largest ops a tick</th></tr></thead><tbody>");
+    for (key, c) in &rows {
+        write!(
+            h,
+            "<tr><td><b>{}</b></td><td class=\"num\" data-l=\"Build\">{}</td><td class=\"num\" data-l=\"General\">{}</td><td class=\"num\" data-l=\"Adapt\">{}</td><td class=\"num\" data-l=\"Bounce-back\">{}</td><td class=\"num\" data-l=\"Errors a round\">{}</td><td class=\"num\" data-l=\"Largest ops a tick\">{}</td></tr>",
+            html_escape(&c.display_name()),
+            pct_or_dash(rating(key, "build")),
+            rating(key, "general").map(|g| signed(g * 100.0)).unwrap_or("—".into()),
+            c.adapt().map(signed).unwrap_or("—".into()),
+            pct_or_dash(c.bounce_back()),
+            if c.rounds_played == 0 { "—".into() } else { format!("{:.1}", c.errors as f64 / c.rounds_played as f64) },
+            if c.rounds_played == 0 { "—".into() } else { format!("{:.1} M ({:.0}%)", c.ops_max as f64 / 1e6, c.ops_max as f64 * 100.0 / crate::sandbox::Limits::BB1.tick_ops as f64) },
+        )
+        .unwrap();
+    }
+    h.push_str("</tbody></table></div><p class=\"foot\">Build: the gauntlet score of the first script (240 battles against the six house bots on the 20 gauntlet maps, draws half). General: the last script's gauntlet score minus the first's, in points. Bounce-back: the win rate in the round after a lost round. Errors: ticks a script did not answer ok. Largest ops: in one tick, against the 100 M budget.</p></section>");
+
+    // Failures and flags (5.5, 5.6).
+    let flagged: Vec<(&String, &Cell)> = rows.iter().filter(|(_, c)| !c.flags.is_empty()).map(|(k, c)| (*k, *c)).collect();
+    if !flagged.is_empty() {
+        h.push_str("<section><h2 class=\"cap\">Flags</h2><ul class=\"flags\">");
+        for (_, c) in &flagged {
+            for (id, f) in &c.flags {
+                write!(h, "<li><b>{}</b> <span class=\"t3\">{}</span> {}</li>", html_escape(&c.display_name()), html_escape(id), html_escape(f)).unwrap();
+            }
+        }
+        h.push_str("</ul><p class=\"foot\">A limit's name (time, money, window-out) means the run used all of it: not a failure, its script played. Held: our own cap stopped both clocks. Kept the previous script: a break whose hand-in did not count.</p></section>");
+    }
 
     // The matches.
     h.push_str("<section><h2 class=\"cap\">Matches</h2><ul class=\"matches\">");
@@ -295,6 +528,70 @@ pub fn page(dirs: &[PathBuf], ratings: Option<&Value>, title: &str) -> Result<St
     }
     h.push_str("</ul></section></main></body></html>\n");
     Ok(h)
+}
+
+type RatingOf<'a> = dyn Fn(&str, &str) -> Option<f64> + 'a;
+
+/// The cells by rating: a dot on its interval, on one scale from the lowest end to the highest.
+fn ranks_raw(rows: &[(&String, &Cell)], rating: &RatingOf) -> String {
+    let rated: Vec<(&String, &Cell, f64, f64, f64)> = rows
+        .iter()
+        .filter_map(|(k, c)| {
+            let r = rating(k, "rating")?;
+            Some((*k, *c, r, rating(k, "lo").unwrap_or(r), rating(k, "hi").unwrap_or(r)))
+        })
+        .collect();
+    let lo = rated.iter().map(|x| x.3).fold(0.0, f64::min);
+    let hi = rated.iter().map(|x| x.4).fold(0.0, f64::max).max(lo + 1.0);
+    let at = |v: f64| (v - lo) / (hi - lo) * 100.0;
+    let mut s = String::from("<div><h3>Rating (95%)</h3><ol class=\"bars\">");
+    for (_, c, r, l, u) in &rated {
+        write!(
+            s,
+            "<li><span class=\"nm\">{}</span><span class=\"track\"><i class=\"zero\" style=\"left:{:.1}%\"></i><i class=\"iv\" style=\"left:{:.1}%;width:{:.1}%\"></i><i class=\"pt{}\" style=\"left:{:.1}%\"></i></span><span class=\"v num\">{}</span></li>",
+            html_escape(&c.display_name()),
+            at(0.0),
+            at(*l),
+            (at(*u) - at(*l)).max(0.0),
+            if c.house { " house" } else { "" },
+            at(*r),
+            thousands(*r),
+        )
+        .unwrap();
+    }
+    s.push_str("</ol></div>");
+    s
+}
+
+/// The model cells by rating points per dollar: a bar from 0.
+fn ranks_per_dollar(rows: &[(&String, &Cell)], rating: &RatingOf) -> String {
+    let mut per: Vec<(&Cell, f64)> = rows
+        .iter()
+        .filter(|(_, c)| !c.house)
+        .filter_map(|(k, c)| {
+            let u = c.usd_per_side().filter(|u| *u > 0.0)?;
+            Some((*c, rating(k, "rating")? / u))
+        })
+        .collect();
+    per.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let top = per.iter().map(|x| x.1.abs()).fold(0.0, f64::max).max(1e-9);
+    let mut s = String::from("<div><h3>Points per $</h3><ol class=\"bars\">");
+    if per.is_empty() {
+        s.push_str("<li class=\"t3\">No cell has both a rating and a cost yet.</li>");
+    }
+    for (c, v) in &per {
+        write!(
+            s,
+            "<li><span class=\"nm\">{}</span><span class=\"track\"><i class=\"bar{}\" style=\"width:{:.1}%\"></i></span><span class=\"v num\">{}</span></li>",
+            html_escape(&c.display_name()),
+            if *v < 0.0 { " neg" } else { "" },
+            v.abs() / top * 100.0,
+            thousands(*v),
+        )
+        .unwrap();
+    }
+    s.push_str("</ol></div>");
+    s
 }
 
 fn fonts_css() -> String {
@@ -397,7 +694,8 @@ fn chart(points: &[(String, Option<String>, f64, f64, f64, f64)], ratings: Optio
 
 const USAGE: &str = "battlebench season [MATCH_DIR...] [--matches DIR] [--ratings FILE] [--title T] [--name FILE.html] [--out DIR]
     The season page (design 5.4, 5.8): the match folders given, else every match folder under DIR (default: the
-    settings' \"matches\"). Ratings come from FILE (bb1-ratings/1); without it the rating columns are empty. Written
+    settings' \"matches\"). Ratings come from FILE (bb1-ratings/1), else from NAME-ratings.json beside the page
+    (`battlebench report` writes it); without one the rating columns are empty. Written
     to --out (default: the settings' \"views\") as FILE.html (default season.html).";
 
 pub fn main(args: &[String]) -> Result<(), String> {
@@ -431,9 +729,11 @@ pub fn main(args: &[String]) -> Result<(), String> {
         };
         dirs = match_dirs(&dir);
     }
+    let out = crate::viewer::out_dir(out)?;
+    // Without --ratings, the ratings file `battlebench report` wrote beside the page, if there is one.
+    let ratings = ratings.or_else(|| Some(out.join(format!("{}-ratings.json", name.trim_end_matches(".html")))).filter(|p| p.is_file()));
     let ratings = ratings.map(|p| read_json(&p)).transpose()?;
     let page = page(&dirs, ratings.as_ref(), &title)?;
-    let out = crate::viewer::out_dir(out)?;
     let file = crate::viewer::write_page(&out, &name, &page)?;
     println!("{} ({} matches, {} KB)", file.display(), dirs.len(), page.len().div_ceil(1024));
     Ok(())

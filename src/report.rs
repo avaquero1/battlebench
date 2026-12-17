@@ -1,0 +1,456 @@
+//! `battlebench report`: the season report from a folder of matches (design 5): the Bradley–Terry ratings with their
+//! bootstrap intervals, the gauntlet's Build and General, the ratings file (`bb1-ratings/1`), the season page and a
+//! plain report in Markdown. `battlebench ladder` fits ratings alone, from matches or from house-bot series.
+
+use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use crate::gauntlet::{self, Cache};
+use crate::ladder::{bootstrap, linked, too_close, Game, Rated};
+use crate::load::read_json;
+use crate::season::{self, money, pct_or_dash, signed, thousands, wld, Cell, Played};
+
+/// The bootstrap's seed: fixed, so the same matches always give the same intervals.
+pub const SEED: u64 = 0x6262_315f_6c61_6464; // "bb1_ladd"
+
+/// The rated games of the matches: every round of every rated match, grouped by match. Returns the players (cell
+/// keys, in order of first appearance), the games and the number of rated matches.
+pub fn games(played: &[Played]) -> (Vec<String>, Vec<Game>, usize) {
+    let mut players: Vec<String> = vec![];
+    let idx = |k: &str, players: &mut Vec<String>| match players.iter().position(|p| p == k) {
+        Some(i) => i,
+        None => {
+            players.push(k.to_string());
+            players.len() - 1
+        }
+    };
+    let mut games = vec![];
+    let mut rated = 0;
+    for (m, p) in played.iter().enumerate() {
+        if p.label != "rated" {
+            continue;
+        }
+        rated += 1;
+        let (a, b) = (idx(&p.keys[0], &mut players), idx(&p.keys[1], &mut players));
+        for w in &p.winners {
+            let score = match w {
+                Some(0) => 1.0,
+                Some(_) => 0.0,
+                None => 0.5,
+            };
+            games.push(Game { a, b, score, group: m });
+        }
+    }
+    (players, games, rated)
+}
+
+/// Fixed ratings from a ratings file (its `house:` cells), or `still` = 0 when it plays, else none. Returns the fixed
+/// values and what the zero is.
+pub fn fixed(players: &[String], house: Option<&Value>) -> (Vec<Option<f64>>, &'static str) {
+    if let Some(h) = house {
+        let f: Vec<Option<f64>> = players.iter().map(|p| if p.starts_with("house:") { h["cells"][p]["rating"].as_f64() } else { None }).collect();
+        if f.iter().any(Option::is_some) {
+            return (f, "house");
+        }
+    }
+    if players.iter().any(|p| p == "house:still") {
+        return (players.iter().map(|p| (p == "house:still").then_some(0.0)).collect(), "still");
+    }
+    (vec![None; players.len()], "mean")
+}
+
+fn round1(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+/// The ratings file (bb1-ratings/1). A player with no chain of games to the zero gets no rating (`unlinked`).
+pub fn ratings_file(players: &[String], games: &[Game], fixed: &[Option<f64>], r: &Rated, zero: &str, matches: usize, extra: &BTreeMap<String, Map<String, Value>>) -> Value {
+    let link = linked(players.len(), games, fixed);
+    let mut cells = Map::new();
+    let mut unlinked = vec![];
+    for (i, p) in players.iter().enumerate() {
+        let mut groups: Vec<usize> = games.iter().filter(|g| g.a == i || g.b == i).map(|g| g.group).collect();
+        groups.dedup();
+        let mut c = Map::new();
+        if link[i] {
+            c.insert("rating".into(), json!(round1(r.rating[i])));
+            c.insert("lo".into(), json!(round1(r.lo[i])));
+            c.insert("hi".into(), json!(round1(r.hi[i])));
+        } else {
+            unlinked.push(p.clone());
+        }
+        if fixed[i].is_some() {
+            c.insert("fixed".into(), json!(true));
+        }
+        c.insert("groups".into(), json!(groups.len()));
+        cells.insert(p.clone(), Value::Object(c));
+    }
+    for (k, e) in extra {
+        let c = cells.entry(k.clone()).or_insert_with(|| json!({}));
+        for (f, v) in e {
+            c[f] = v.clone();
+        }
+    }
+    json!({
+        "format": "bb1-ratings/1",
+        "made_up": false,
+        "fitted": crate::runner::iso_now(),
+        "method": "Bradley-Terry maximum likelihood on the Elo scale (400 points = 10 to 1), every round of every rated match, a draw half a win; a normal prior with SD 1,000 points around still keeps perfect records finite; 95% intervals from a bootstrap over matches",
+        "zero": zero,
+        "resamples": r.resamples,
+        "matches": matches,
+        "rounds": games.len(),
+        "unlinked": unlinked,
+        "cells": cells,
+    })
+}
+
+const USAGE: &str = "battlebench report [MATCH_DIR...] [--matches DIR] [--out DIR] [--name NAME] [--title T] [--house FILE]
+                  [--gauntlet FILE|none] [--resamples 1000] [--threads 3]
+    The season report from the match folders given, else from every match folder under DIR (default: the settings'
+    \"matches\"): the ratings (design 5.2) with bootstrap intervals, the gauntlet's Build and General (5.7) for every
+    model side's first and last script, cost per side (5.3), the failure and limit flags (5.5, 5.6), the table (5.8)
+    and the chart (5.4). Writes NAME-ratings.json (bb1-ratings/1), NAME.md and NAME.html (default NAME: season) to
+    --out (default: the settings' \"views\"); gauntlet results are kept in NAME-gauntlet.jsonl there. --house fixes the
+    house bots' ratings from a ratings file (`battlebench ladder --series`); without it `still` is 0. The gauntlet set
+    is FILE (default: the settings' \"gauntlet\"); none, or no set, leaves Build and General empty.";
+
+pub fn main(args: &[String]) -> Result<(), String> {
+    let mut dirs: Vec<PathBuf> = vec![];
+    let mut opt: BTreeMap<&str, String> = BTreeMap::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            o @ ("--matches" | "--out" | "--name" | "--title" | "--house" | "--gauntlet" | "--resamples" | "--threads") => {
+                opt.insert(&o[2..], args.get(i + 1).cloned().ok_or(USAGE)?);
+                i += 2;
+                continue;
+            }
+            "-h" | "--help" => return Err(USAGE.into()),
+            a if a.starts_with("--") => return Err(format!("report: unknown option {a}\n{USAGE}")),
+            a => dirs.push(PathBuf::from(a)),
+        }
+        i += 1;
+    }
+    let root = crate::boxes::root();
+    let cfg = crate::boxes::Config::load(&root)?;
+    if dirs.is_empty() {
+        let dir = opt.get("matches").map(PathBuf::from).or_else(|| cfg.path("/matches")).unwrap_or(root.join("matches"));
+        dirs = season::match_dirs(&dir);
+    }
+    if dirs.is_empty() {
+        return Err("report: no match folders".into());
+    }
+    let resamples: usize = opt.get("resamples").map(|s| s.parse().map_err(|_| "--resamples N")).transpose()?.unwrap_or(1000);
+    let threads: usize = opt.get("threads").map(|s| s.parse().map_err(|_| "--threads N")).transpose()?.unwrap_or(3);
+    if threads > 3 {
+        return Err("at most 3 battles at once".into());
+    }
+    let name = opt.get("name").cloned().unwrap_or("season".into());
+    let title = opt.get("title").cloned().unwrap_or("bb1 · season".into());
+    let out = crate::viewer::out_dir(opt.get("out").map(PathBuf::from))?;
+    let house = match opt.get("house").map(PathBuf::from).or_else(|| cfg.path("/house_ratings")) {
+        Some(p) => Some(read_json(&p).map_err(|e| format!("{}: {e}", p.display()))?),
+        None => None,
+    };
+    let set = match opt.get("gauntlet").map(String::as_str) {
+        Some("none") => None,
+        Some(f) => Some(PathBuf::from(f)),
+        None => gauntlet::configured().filter(|p| p.is_file()),
+    };
+    std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+
+    let (cells, played) = season::count(&dirs)?;
+    let (players, games, rated) = games(&played);
+    let (fixed, zero) = fixed(&players, house.as_ref());
+    let r = bootstrap(players.len(), &games, &fixed, resamples, SEED);
+
+    // The gauntlet: Build (the first script's score) and General (the last's minus the first's), means over sides.
+    let mut extra: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
+    let mut gauntlet_note = None;
+    if let Some(set) = &set {
+        let mut cache = Cache::open(&out.join(format!("{name}-gauntlet.jsonl")), set)?;
+        let t0 = std::time::Instant::now();
+        for (key, c) in &cells {
+            if c.house || c.scripts.is_empty() {
+                continue;
+            }
+            let (mut first, mut diff) = (vec![], vec![]);
+            for (a, b) in &c.scripts {
+                let sa = cache.score(a, threads)?;
+                let sb = cache.score(b, threads)?;
+                first.push(sa.share);
+                diff.push(sb.share - sa.share);
+            }
+            let e = extra.entry(key.clone()).or_default();
+            e.insert("build".into(), json!((Cell::mean(&first).unwrap_or(0.0) * 10000.0).round() / 10000.0));
+            e.insert("general".into(), json!((Cell::mean(&diff).unwrap_or(0.0) * 10000.0).round() / 10000.0));
+            e.insert("gauntlet_sides".into(), json!(first.len()));
+        }
+        gauntlet_note = Some(format!("{} maps; {} scripts played now, the rest kept ({:.0} s)", cache.maps(), cache.played, t0.elapsed().as_secs_f64()));
+    }
+    let mut ratings = ratings_file(&players, &games, &fixed, &r, zero, rated, &extra);
+    if let Some(set) = &set {
+        let (maps, sha) = gauntlet::read_set(set)?;
+        ratings["gauntlet"] = json!({"maps": maps.len(), "set_sha256": sha});
+    }
+    let rfile = out.join(format!("{name}-ratings.json"));
+    std::fs::write(&rfile, serde_json::to_string_pretty(&ratings).unwrap() + "\n").map_err(|e| format!("{}: {e}", rfile.display()))?;
+    let page = season::page(&dirs, Some(&ratings), &title)?;
+    let html = crate::viewer::write_page(&out, &format!("{name}.html"), &page)?;
+    let md = markdown(&title, &cells, &played, &ratings);
+    let mdfile = out.join(format!("{name}.md"));
+    std::fs::write(&mdfile, &md).map_err(|e| format!("{}: {e}", mdfile.display()))?;
+    println!("{} matches ({rated} rated, {} rounds), {} players, {resamples} resamples", dirs.len(), games.len(), players.len());
+    if let Some(n) = gauntlet_note {
+        println!("gauntlet: {n}");
+    }
+    for f in [&rfile, &mdfile, &html] {
+        println!("{}", f.display());
+    }
+    Ok(())
+}
+
+/// The report in Markdown: the table, the too-close pairs, cost, diagnostics, limits, flags and the matches.
+pub fn markdown(title: &str, cells: &BTreeMap<String, Cell>, played: &[Played], ratings: &Value) -> String {
+    let get = |k: &str, f: &str| ratings["cells"][k][f].as_f64();
+    let mut rows: Vec<(&String, &Cell)> = cells.iter().collect();
+    rows.sort_by(|a, b| get(b.0, "rating").unwrap_or(f64::NEG_INFINITY).total_cmp(&get(a.0, "rating").unwrap_or(f64::NEG_INFINITY)).then(a.0.cmp(b.0)));
+    let mut s = String::new();
+    writeln!(s, "# Battle Bench: {title}\n").unwrap();
+    let zero = match ratings["zero"].as_str() {
+        Some("still") => "0 is the house bot still",
+        Some("house") => "the house bots' ratings are fixed (still = 0)",
+        _ => "0 is the players' mean (no still in these matches)",
+    };
+    writeln!(
+        s,
+        "Ratings fitted {} from {} rounds of {} rated matches ({} match folders); 95% intervals from {} resamples of the matches; {zero}. Bradley–Terry on the Elo scale (400 points = odds of 10 to 1), a draw half a win (design 5.2).\n",
+        ratings["fitted"].as_str().unwrap_or(""),
+        ratings["rounds"],
+        ratings["matches"],
+        played.len(),
+        ratings["resamples"],
+    )
+    .unwrap();
+    if played.iter().any(|p| p.test) {
+        writeln!(s, "Matches on a test deal (stand-ins and house bots) have limits in seconds and made-up test prices.\n").unwrap();
+    }
+    writeln!(s, "## The table (design 5.8)\n").unwrap();
+    writeln!(s, "| Cell | Rating (95%) | Matches W-L-D | Rounds W-L-D | $ per side | Points per $ | Build | Adapt | Completed | Limits hit |\n|---|---|---|---|---|---|---|---|---|---|").unwrap();
+    for (k, c) in &rows {
+        let fixed = ratings["cells"][k]["fixed"].as_bool() == Some(true);
+        let rt = match (get(k, "rating"), get(k, "lo"), get(k, "hi")) {
+            (Some(r), _, _) if fixed => format!("{} (fixed)", thousands(r)),
+            (Some(r), Some(lo), Some(hi)) if lo != hi => format!("{} ({}–{})", thousands(r), thousands(lo), thousands(hi)),
+            (Some(r), _, _) => format!("{} (one match: no interval)", thousands(r)),
+            _ => "—".into(),
+        };
+        let per = match (get(k, "rating"), c.usd_per_side()) {
+            (Some(r), Some(u)) if u > 0.0 => thousands(r / u),
+            _ => "—".into(),
+        };
+        let fails = if c.failures.is_empty() { String::new() } else { format!(" ({})", c.failures.join(", ")) };
+        let limits = if c.limits.is_empty() { "—".into() } else { c.limits.iter().map(|(k, n)| if *n > 1 { format!("{k} ×{n}") } else { k.clone() }).collect::<Vec<_>>().join(", ") };
+        writeln!(
+            s,
+            "| {} | {rt} | {} | {} | {} | {per} | {} | {} | {} of {}{fails} | {limits} |",
+            c.display_name(),
+            wld(c.matches),
+            wld(c.rounds),
+            c.usd_per_side().map(money).unwrap_or("—".into()),
+            pct_or_dash(get(k, "build")),
+            c.adapt().map(signed).unwrap_or("—".into()),
+            c.completed,
+            c.played,
+        )
+        .unwrap();
+    }
+    let rated: Vec<(&String, &Cell, f64, f64)> = rows.iter().filter_map(|(k, c)| Some((*k, *c, get(k, "lo")?, get(k, "hi")?))).collect();
+    let close: Vec<String> = rated
+        .windows(2)
+        .filter(|w| w[0].2 != w[0].3 || w[1].2 != w[1].3)
+        .filter(|w| too_close((w[0].2, w[0].3), (w[1].2, w[1].3)))
+        .map(|w| format!("{} and {}", w[0].1.display_name(), w[1].1.display_name()))
+        .collect();
+    let unlinked: Vec<String> = ratings["unlinked"].as_array().into_iter().flatten().filter_map(Value::as_str).filter_map(|k| cells.get(k)).map(Cell::display_name).collect();
+    if !unlinked.is_empty() {
+        writeln!(s, "\nNot rated: {} played no chain of rated matches to the scale's zero (each cell's anchor match against hunter makes that chain, design 5.2).", unlinked.join(", ")).unwrap();
+    }
+    writeln!(s, "\n{}\n", if close.is_empty() { "No two neighbours in the table are too close to call.".to_string() } else { format!("Too close to call (intervals overlap by more than half): {}.", close.join("; ")) }).unwrap();
+    writeln!(s, "The chart of design 5.4 (rating against dollars per side, log scale, the cells nothing beats on both axes marked) and the two rankings side by side are on the season page.\n").unwrap();
+
+    let models: Vec<&(&String, &Cell)> = rows.iter().filter(|(_, c)| !c.house).collect();
+    if !models.is_empty() {
+        writeln!(s, "## Raw and per dollar (design 5.4)\n\n| Cell | Rating | $ per side | Points per $ |\n|---|---|---|---|").unwrap();
+        let mut per: Vec<(String, f64, f64, f64)> = models.iter().filter_map(|(k, c)| Some((c.display_name(), get(k, "rating")?, c.usd_per_side()?, 0.0))).filter(|x| x.2 > 0.0).map(|(n, r, u, _)| (n, r, u, r / u)).collect();
+        per.sort_by(|a, b| b.3.total_cmp(&a.3));
+        for (n, r, u, p) in &per {
+            writeln!(s, "| {n} | {} | {} | {} |", thousands(*r), money(*u), thousands(*p)).unwrap();
+        }
+        writeln!(s, "\n## Cost and time per side (design 5.3)\n\n| Cell | $ per side | Build $ | Break $ | Real charge | Build time | Break time | Paused · held | Practice battles |\n|---|---|---|---|---|---|---|---|---|").unwrap();
+        for (_, c) in &models {
+            let sides = c.completed.max(1) as f64;
+            writeln!(
+                s,
+                "| {} | {} | {} | {} | {} | {} | {} | {} · {} | {}{} |",
+                c.display_name(),
+                c.usd_per_side().map(money).unwrap_or("—".into()),
+                Cell::mean(&c.build_usd).map(money).unwrap_or("—".into()),
+                Cell::mean(&c.break_usd).map(money).unwrap_or("—".into()),
+                c.charge(),
+                Cell::mean(&c.build_s).map(season::minutes).unwrap_or("—".into()),
+                Cell::mean(&c.break_s).map(season::minutes).unwrap_or("—".into()),
+                season::minutes(c.paused_s / sides),
+                season::minutes(c.held_s / sides),
+                if c.practice_floor { "≥ " } else { "" },
+                thousands(c.practice as f64 / c.played.max(1) as f64),
+            )
+            .unwrap();
+        }
+        writeln!(s).unwrap();
+    }
+    writeln!(s, "## Diagnostics (design 5.7)\n\n| Cell | Build | General | Adapt | Bounce-back | Errors a round | Largest ops a tick |\n|---|---|---|---|---|---|---|").unwrap();
+    for (k, c) in &rows {
+        writeln!(
+            s,
+            "| {} | {} | {} | {} | {} | {} | {} |",
+            c.display_name(),
+            pct_or_dash(get(k, "build")),
+            get(k, "general").map(|g| signed(g * 100.0)).unwrap_or("—".into()),
+            c.adapt().map(signed).unwrap_or("—".into()),
+            pct_or_dash(c.bounce_back()),
+            if c.rounds_played == 0 { "—".into() } else { format!("{:.1}", c.errors as f64 / c.rounds_played as f64) },
+            if c.rounds_played == 0 { "—".into() } else { format!("{:.1} M", c.ops_max as f64 / 1e6) },
+        )
+        .unwrap();
+    }
+    if let Some(g) = ratings.get("gauntlet") {
+        writeln!(s, "\nThe gauntlet: {} maps, every house bot, both sides (set sha256 {}).", g["maps"], &g["set_sha256"].as_str().unwrap_or("")[..12.min(g["set_sha256"].as_str().unwrap_or("").len())]).unwrap();
+    } else {
+        writeln!(s, "\nNo gauntlet set was given: Build and General are empty.").unwrap();
+    }
+    writeln!(s, "\n## Limits (design 5.6)\n").unwrap();
+    let too_big = season::limits_too_big(cells);
+    if too_big.is_empty() {
+        writeln!(s, "No limit was hit by two or more runs.").unwrap();
+    } else {
+        for (k, n) in &too_big {
+            writeln!(s, "- **{k}** was hit by {n} runs: by the limits rule the test is too big; the next version makes it smaller.").unwrap();
+        }
+    }
+    writeln!(s, "\n## Failures and flags (design 5.5, 5.6)\n").unwrap();
+    let mut any = false;
+    for (_, c) in &rows {
+        if !c.failures.is_empty() {
+            writeln!(s, "- {}: completed {} of {} ({}); not rated in those matches.", c.display_name(), c.completed, c.played, c.failures.join(", ")).unwrap();
+            any = true;
+        }
+        for (id, f) in &c.flags {
+            writeln!(s, "- {} in {id}: {f}", c.display_name()).unwrap();
+            any = true;
+        }
+    }
+    if !any {
+        writeln!(s, "None.").unwrap();
+    }
+    writeln!(s, "\n## Matches\n").unwrap();
+    for p in played {
+        writeln!(s, "- {} ({}, {}): {} {} : {} {}", p.id, p.label, p.ended, p.names[0], p.score[0], p.score[1], p.names[1]).unwrap();
+    }
+    s
+}
+
+const LADDER_USAGE: &str = "battlebench ladder [MATCH_DIR...] [--matches DIR] [--series FILE.jsonl,..] [--house FILE] [--resamples 1000]
+                  [--out FILE]
+    Fits the ratings alone (design 5.2) and prints them. From match folders (every round of every rated match,
+    bootstrap over matches), or from house-bot battles (`battlebench series --jsonl`: every battle a game, bootstrap
+    over each pair's maps): the house bots' fixed ratings, still = 0. --out writes the bb1-ratings/1 file.";
+
+/// Games from `series --jsonl` lines: each battle is a game between `house:a` and `house:b`, grouped by pair and map.
+pub fn series_games(files: &[PathBuf]) -> Result<(Vec<String>, Vec<Game>), String> {
+    let mut players: Vec<String> = vec![];
+    let mut groups: BTreeMap<(String, String, u64), usize> = BTreeMap::new();
+    let mut games = vec![];
+    for f in files {
+        let text = std::fs::read_to_string(f).map_err(|e| format!("{}: {e}", f.display()))?;
+        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+            let v: Value = serde_json::from_str(line).map_err(|e| format!("{}: {e}", f.display()))?;
+            let (a, b) = (format!("house:{}", v["a"].as_str().unwrap_or("")), format!("house:{}", v["b"].as_str().unwrap_or("")));
+            let mut idx = |k: &str| match players.iter().position(|p| p == k) {
+                Some(i) => i,
+                None => {
+                    players.push(k.to_string());
+                    players.len() - 1
+                }
+            };
+            let (ia, ib) = (idx(&a), idx(&b));
+            let n = groups.len();
+            let group = *groups.entry((a, b, v["map"].as_u64().unwrap_or(0))).or_insert(n);
+            let score = match v["winner"].as_i64() {
+                Some(1) => 1.0,
+                Some(0) => 0.5,
+                _ => 0.0,
+            };
+            games.push(Game { a: ia, b: ib, score, group });
+        }
+    }
+    Ok((players, games))
+}
+
+pub fn ladder_main(args: &[String]) -> Result<(), String> {
+    let mut dirs: Vec<PathBuf> = vec![];
+    let mut opt: BTreeMap<&str, String> = BTreeMap::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            o @ ("--matches" | "--series" | "--house" | "--resamples" | "--out") => {
+                opt.insert(&o[2..], args.get(i + 1).cloned().ok_or(LADDER_USAGE)?);
+                i += 2;
+                continue;
+            }
+            "-h" | "--help" => return Err(LADDER_USAGE.into()),
+            a if a.starts_with("--") => return Err(format!("ladder: unknown option {a}\n{LADDER_USAGE}")),
+            a => dirs.push(PathBuf::from(a)),
+        }
+        i += 1;
+    }
+    let resamples: usize = opt.get("resamples").map(|s| s.parse().map_err(|_| "--resamples N")).transpose()?.unwrap_or(1000);
+    let house = opt.get("house").map(|p| read_json(Path::new(p))).transpose()?;
+    let (players, games, matches) = if let Some(s) = opt.get("series") {
+        let files: Vec<PathBuf> = s.split(',').map(PathBuf::from).collect();
+        let (p, g) = series_games(&files)?;
+        (p, g, 0)
+    } else {
+        if dirs.is_empty() {
+            let root = crate::boxes::root();
+            let dir = opt.get("matches").map(PathBuf::from).or_else(|| crate::boxes::Config::load(&root).ok()?.path("/matches")).unwrap_or(root.join("matches"));
+            dirs = season::match_dirs(&dir);
+        }
+        let (_, played) = season::count(&dirs)?;
+        games(&played)
+    };
+    if games.is_empty() {
+        return Err("ladder: no rated rounds".into());
+    }
+    let (fixed, zero) = fixed(&players, house.as_ref());
+    let r = bootstrap(players.len(), &games, &fixed, resamples, SEED);
+    let mut order: Vec<usize> = (0..players.len()).collect();
+    order.sort_by(|&a, &b| r.rating[b].total_cmp(&r.rating[a]));
+    println!("{} games, {} players, {resamples} resamples; zero: {zero}", games.len(), players.len());
+    let link = linked(players.len(), &games, &fixed);
+    for i in order.into_iter().filter(|&i| link[i]) {
+        println!("{:<32} {:>7} ({} to {}){}", players[i], thousands(r.rating[i]), thousands(r.lo[i]), thousands(r.hi[i]), if fixed[i].is_some() { " fixed" } else { "" });
+    }
+    if let Some(out) = opt.get("out") {
+        let mut v = ratings_file(&players, &games, &fixed, &r, zero, matches, &BTreeMap::new());
+        if opt.contains_key("series") {
+            v["source"] = json!("house-bot battles (series); every battle a game, bootstrap over each pair's maps");
+        }
+        std::fs::write(out, serde_json::to_string_pretty(&v).unwrap() + "\n").map_err(|e| format!("{out}: {e}"))?;
+        println!("{out}");
+    }
+    Ok(())
+}

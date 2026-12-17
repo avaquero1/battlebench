@@ -120,7 +120,7 @@ fn now_unix() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
 }
 
-fn iso_now() -> String {
+pub(crate) fn iso_now() -> String {
     // UTC, seconds; no date crate: days from the epoch to y-m-d (the civil-from-days algorithm).
     let s = now_unix() as i64;
     let (days, rem) = (s.div_euclid(86_400), s.rem_euclid(86_400));

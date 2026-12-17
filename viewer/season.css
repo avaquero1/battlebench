@@ -64,6 +64,26 @@ figcaption { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font
 .pips i { width: 8px; height: 8px; border-radius: 50%; background: var(--fill-3); }
 .pips i.a { background: var(--pearl); }
 .pips i.b { background: var(--lilac); }
+.note.warn { color: var(--t1); border-left: 2px solid var(--pearl); padding-left: 10px; }
+h3 { font: 500 12px/16px var(--ui); color: var(--t2); margin: 0 0 8px; }
+/* Raw and per dollar, side by side: two ranked lists. */
+.pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px 28px; }
+.bars { list-style: none; }
+.bars li { display: grid; grid-template-columns: minmax(96px, 38%) 1fr 56px; align-items: center; gap: 10px; padding: 5px 0; font: 400 13px/18px var(--ui); color: var(--t2); }
+.bars .nm { color: var(--t1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bars .v { text-align: right; color: var(--t1); }
+.track { position: relative; height: 12px; }
+.track i { position: absolute; top: 0; height: 100%; }
+.track .zero { width: 1px; background: rgba(244, 242, 249, .25); }
+.track .iv { top: 5px; height: 2px; background: rgba(244, 242, 249, .3); border-radius: 1px; }
+.track .pt { width: 10px; margin-left: -5px; border-radius: 50%; background: var(--t1); }
+.track .pt.house { background: var(--bg); border: 1.5px solid var(--t2); }
+.track .bar { left: 0; border-radius: 6px; background: var(--iris); }
+.track .bar.neg { background: var(--fill-3); }
+.flags { list-style: none; font: 400 13px/19px var(--ui); color: var(--t2); }
+.flags li { padding: 5px 0; border-top: 1px solid var(--hair); }
+.flags li:first-child { border-top: 0; }
+.flags b { color: var(--t1); font-weight: 600; }
 @media (max-width: 640px) {
   main { padding: 14px 16px 32px; }
   section { padding: 14px 16px; }

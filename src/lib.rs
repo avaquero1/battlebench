@@ -20,6 +20,7 @@ pub mod pack;
 pub mod prices;
 pub mod record;
 pub mod replay;
+pub mod report;
 pub mod rng;
 pub mod runner;
 pub mod rules;

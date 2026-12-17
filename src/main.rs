@@ -38,6 +38,11 @@ battlebench (bb1): the engine core and the script sandbox
       folder (default views/). --open opens it in the browser.
   battlebench season [MATCH_DIR...] [--matches DIR] [--ratings FILE] [--title T] [--name FILE.html] [--out DIR]
       The season page: the matches, the table and the chart of rating against dollars per side.
+  battlebench report [MATCH_DIR...] [--matches DIR] [--out DIR] [--name NAME] [--house FILE] [--gauntlet FILE|none]
+      The season report from a folder of matches (design 5): ratings with bootstrap intervals, the gauntlet's Build
+      and General, cost, flags; writes NAME-ratings.json (bb1-ratings/1), NAME.md and the season page NAME.html.
+  battlebench ladder [MATCH_DIR...] [--series FILE.jsonl] [--house FILE] [--resamples N] [--out FILE]
+      The Bradley-Terry ratings alone, from matches or from house-bot battles (series --jsonl).
   battlebench gauntlet SCRIPT.js|BOT... [--set FILE] [--threads 3] [--json]
       A script against the six house bots on every gauntlet map, both sides: its share of battles won (design 5.7).
   battlebench replay DIR                 Plays a record again and checks every file is byte-identical.
@@ -167,6 +172,12 @@ fn run(args: Vec<String>) -> Result<(), String> {
     }
     if args.first().map(String::as_str) == Some("season") {
         return battlebench::season::main(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("report") {
+        return battlebench::report::main(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("ladder") {
+        return battlebench::report::ladder_main(&args[1..]);
     }
     if args.first().map(String::as_str) == Some("gauntlet") {
         return battlebench::gauntlet::main(&args[1..]);
