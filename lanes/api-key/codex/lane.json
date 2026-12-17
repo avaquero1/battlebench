@@ -1,0 +1,14 @@
+{
+ "format": "bb1-lane/1",
+ "kind": "api-key",
+ "name": "codex",
+ "note": "OpenAI's models through Codex CLI, unmodified, on the user's own OpenAI API key (OPENAI_API_KEY at run time), behind the per-turn proxy (lanes/lib/proxy.js --protocol responses). The box has no network and never holds the key. The harness differences from Claude Code are in README.md.",
+ "launch": "launch.sh",
+ "models": ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6-luna"],
+ "secret_env": ["OPENAI_API_KEY"],
+ "cli": { "version": "0.178.0", "sha256": "fd1a66f8a2b9da897fab5da8918ed8fa34c821e16ab15c1ecf3dc82dce89d3f4" },
+ "tools": ["exec", "wait", "exec_command", "write_stdin", "apply_patch", "functions", "request_user_input_async", "send_message_to_user_async", "message_user"],
+ "effort_map": { "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max" },
+ "bridgePort": 8377,
+ "upstream": "https://api.openai.com/v1"
+}

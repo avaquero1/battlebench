@@ -45,8 +45,13 @@ before it runs it: `{"type":"tool_use","name":"Bash","input":{"command":"…"}}`
 
 - **`api-key/`** (public): the CLI unmodified, on the user's own key from the environment (`ANTHROPIC_API_KEY`). The
   key goes to the lane's proxy alone; the box gets a placeholder.
+- **`api-key/codex`** (public): OpenAI's Codex CLI, unmodified, on the user's own key (`OPENAI_API_KEY`), through the
+  same proxy speaking the Responses API (`lib/proxy.js --protocol responses`, `lib/responses.js`). The box has no network
+  and gets a placeholder bearer; `lib/codex-turn.js` runs the turn. How Codex's harness differs from Claude Code's:
+  `api-key/codex/README.md`.
 - **`plan/`** (private): a subscription. The token proxy's login scheme (`plan/claude/auth.js`), the token's making
-  (`claude setup-token`) and the plan's usage window live here. `plan/minimax` runs MiniMax's models through Claude
+  (`claude setup-token`) and the plan's usage window live here. `plan/codex` runs OpenAI's models through Codex CLI on a ChatGPT plan, with a sign-in made once for the benchmark in a
+  folder of its own and read only by its proxy (`plan/codex/README.md`). `plan/minimax` runs MiniMax's models through Claude
   Code against MiniMax's Anthropic-compatible API on a plan's key, with its own hook (`plan/minimax/hook/`). Its hook (`plan/hook/`, set as the runner's `hook`)
   keeps the night window, the nightly cap and a quiet machine.
 - **`test/`**: `standin`, a scripted stand-in for the runner's tests, and `metered`, the same stand-in as a lane the

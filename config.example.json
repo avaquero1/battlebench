@@ -27,6 +27,15 @@
    "cli": null,
    "token_file": null,
    "upstream": "https://api.anthropic.com"
+  },
+  "api-key/codex": {
+   "cli": null,
+   "upstream": "https://api.openai.com/v1"
+  },
+  "plan/codex": {
+   "cli": null,
+   "login_dir": null,
+   "upstream": "https://chatgpt.com/backend-api/codex"
   }
  }
 }
