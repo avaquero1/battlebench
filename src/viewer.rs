@@ -5,6 +5,7 @@
 //! armour per tick as small integer steps, written as text of 6-bit digits.
 
 use serde_json::{json, Map as JMap, Value};
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 use crate::load::{milli, read_json};
@@ -12,6 +13,8 @@ use crate::load::{milli, read_json};
 const TEMPLATE: &str = include_str!("../viewer/match.html");
 const CSS: &str = include_str!("../viewer/viewer.css");
 const JS: &str = include_str!("../viewer/viewer.js");
+/// Added after `JS` on the page of a match that is still being played.
+const LIVE_JS: &str = include_str!("../viewer/live.js");
 const GEIST: &[u8] = include_bytes!("../viewer/fonts/Geist.woff2");
 const GEIST_MONO: &[u8] = include_bytes!("../viewer/fonts/GeistMono.woff2");
 /// Geist's licence, written beside the pages that embed it.
@@ -351,7 +354,11 @@ fn round_data(dir: &Path, west: usize) -> Result<Value, String> {
 /// The whole match, for the page.
 pub fn match_data(dir: &Path) -> Result<Value, String> {
     let m = read_json(&dir.join("match.json"))?;
-    let res = read_json(&dir.join("result.json"))?;
+    // A match still being played has no result.json yet: its page is made from what the runner has recorded so far.
+    let (res, live) = match read_json(&dir.join("result.json")) {
+        Ok(res) => (res, None),
+        Err(e) => live_result(dir, &m).ok_or(e).map(|(res, live)| (res, Some(live)))?,
+    };
     let mut sides = vec![];
     let mut names = vec![];
     for slot in ["A", "B"] {
@@ -433,7 +440,7 @@ pub fn match_data(dir: &Path) -> Result<Value, String> {
         Some("B") => json!(1),
         _ => Value::Null,
     };
-    Ok(json!({
+    let mut d = json!({
         "format": "bb1-view/1",
         "id": res.get("id").or(m.get("id")).cloned().unwrap_or(Value::Null),
         "created": m.get("created").cloned().unwrap_or(Value::Null),
@@ -447,7 +454,112 @@ pub fn match_data(dir: &Path) -> Result<Value, String> {
         "winner": winner,
         "sides": sides,
         "rounds": rounds,
-    }))
+    });
+    if let Some(mut live) = live {
+        live["played"] = json!(d["rounds"].as_array().map_or(0, Vec::len));
+        live["of"] = d["of"].clone();
+        d["live"] = live;
+    }
+    Ok(d)
+}
+
+/// The runner's records of a match that has no result.json yet, in the shape of a result.json, and what the page says
+/// of the match's state. A round is finished when the runner's log has its line (the runner writes it after the round's
+/// record is complete); a hold or a pause is open from its log line until the line that ends it. None when the folder
+/// has no log: it is not a match being played.
+fn live_result(dir: &Path, m: &Value) -> Option<(Value, Value)> {
+    let log = std::fs::read_to_string(dir.join("runner.log")).ok()?;
+    let mut played: Vec<(i64, usize)> = vec![];
+    let (mut held, mut paused): (Option<(String, String)>, Option<(String, String)>) = (None, None);
+    let mut last = "";
+    for line in log.lines() {
+        let Some((at, msg)) = line.split_once(' ') else { continue };
+        last = at;
+        let at = at.to_string();
+        if let Some(rest) = msg.strip_prefix("round ") {
+            // "round 2: side A won (west B, map 2)"
+            let k = rest.split(':').next().and_then(|k| k.parse::<i64>().ok());
+            let west = rest.split("(west ").nth(1).map(|w| w.starts_with('B') as usize);
+            if let (Some(k), Some(west)) = (k, west) {
+                played.push((k, west));
+            }
+        } else if let Some(rest) = msg.strip_prefix("hold (") {
+            let why = rest.split("): the match waits").next().unwrap_or(rest);
+            held = Some((at, why.to_string()));
+        } else if let Some(rest) = msg.strip_prefix("held: ") {
+            // the hook's own words for why the match still waits
+            if let Some(h) = &mut held {
+                h.1 = rest.rsplit_once(" (asking again").map_or(rest, |r| r.0).to_string();
+            }
+        } else if msg.starts_with("hold over after") {
+            held = None;
+        } else if let Some(rest) = msg.strip_prefix("side ").and_then(|r| r.split_once(": pause (")) {
+            let why = rest.1.strip_suffix(')').unwrap_or(rest.1);
+            if !why.starts_with("hold:") && !why.starts_with("the other side's pause") {
+                paused = Some((at, why.to_string()));
+            }
+        } else if msg.starts_with("side ") && msg.contains(": resumed after a pause") {
+            paused = None;
+        }
+    }
+    // only the rounds whose record is on disk, in order
+    let mut rounds = vec![];
+    let mut score = [0i64; 2];
+    for (k, west) in played {
+        let Ok(summary) = read_json(&dir.join("rounds").join(k.to_string()).join("summary.json")) else { break };
+        let slot = |i: usize| ["A", "B"][i];
+        match summary["result"]["winner"].as_str() {
+            Some("west") => score[west] += 1,
+            Some("east") => score[1 - west] += 1,
+            _ => {}
+        }
+        rounds.push(json!({"round": k, "west": slot(west)}));
+    }
+    let mut sides = JMap::new();
+    for slot in ["A", "B"] {
+        let spec = m["sides"].get(slot).cloned().unwrap_or(Value::Null);
+        let house = spec.get("kind").and_then(Value::as_str) == Some("house");
+        // a finished phase leaves its row in phases/<phase>/phase.json
+        let mut phases: Vec<(i64, Value)> = vec![];
+        for e in std::fs::read_dir(dir.join("sides").join(slot).join("phases")).into_iter().flatten().flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            let no = if name == "build" { 0 } else { name.strip_prefix("break-").and_then(|n| n.parse().ok()).unwrap_or(-1) };
+            if let (true, Ok(row)) = (no >= 0, read_json(&e.path().join("phase.json"))) {
+                phases.push((no, row));
+            }
+        }
+        phases.sort_by_key(|p| p.0);
+        let (mut usd, mut secs, mut flags) = (0.0, 0.0, vec![]);
+        for (_, p) in &phases {
+            let name = p["phase"].as_str().unwrap_or("");
+            usd += p["ledger"]["usd"].as_f64().unwrap_or(0.0);
+            secs += p["time_s"].as_f64().unwrap_or(0.0);
+            if name != "build" && p["check"]["ok"] == false {
+                let why = if p["turn"] == "retry" { "the hand-in failed the check twice".to_string() } else { p["ended"].as_str().unwrap_or("").to_string() };
+                flags.push(format!("{name}: kept the previous script ({why})"));
+            }
+            flags.extend(p["limits_hit"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|l| format!("{name}: {l}")));
+        }
+        // the script a round played is the one in its record
+        let scripts: Vec<Value> = rounds
+            .iter()
+            .filter_map(|r| {
+                let k = r["round"].as_i64()?;
+                let side = if r["west"] == slot { "west" } else { "east" };
+                let rel = format!("rounds/{k}/scripts/{side}.js");
+                let sha = std::fs::read(dir.join(&rel)).ok().map(|b| Sha256::digest(&b).iter().map(|x| format!("{x:02x}")).collect::<String>())?;
+                Some(json!({"round": k, "script": rel, "sha256": sha}))
+            })
+            .collect();
+        sides.insert(slot.into(), json!({
+            "spec": spec, "label": if house { json!("house") } else { Value::Null },
+            "usd": (usd * 1e4_f64).round() / 1e4, "time_s": (secs * 10.0_f64).round() / 10.0, "flags": flags, "scripts": scripts,
+        }));
+    }
+    let res = json!({"id": m["id"], "sides": sides, "rounds": rounds, "score": {"A": score[0], "B": score[1]}});
+    let state = |s: Option<(String, String)>| s.map(|(since, why)| json!({"since": since, "why": why}));
+    let live = json!({"paused": state(held.or(paused)), "last": last});
+    Some((res, live))
 }
 
 fn fonts_css() -> String {
@@ -477,7 +589,21 @@ fn plain_summary(d: &Value) -> String {
         };
         s.push_str(&format!("<li>Round {}: {who} ({}, {} ticks)</li>", r["k"], html_escape(r["how"].as_str().unwrap_or("")), r["ticks"]));
     }
-    s.push_str("</ul><p>The replay needs JavaScript.</p>");
+    s.push_str("</ul>");
+    if d.get("live").is_some() {
+        s.push_str(&format!("<p>{}</p>", html_escape(&live_line(&d["live"]))));
+    }
+    s.push_str("<p>The replay needs JavaScript.</p>");
+    s
+}
+
+/// What a page of a match in progress says first: how many rounds are played, and a hold or pause with its reason.
+fn live_line(l: &Value) -> String {
+    let played = l["played"].as_u64().unwrap_or(0);
+    let mut s = if played == 0 { format!("In progress: no round of {} played yet", l["of"]) } else { format!("In progress: round {played} of {} played", l["of"]) };
+    if let Some(p) = l["paused"].as_object() {
+        s += &format!(" · paused since {}: {}", p["since"].as_str().unwrap_or(""), p["why"].as_str().unwrap_or(""));
+    }
     s
 }
 
@@ -498,6 +624,11 @@ pub fn match_page(dir: &Path) -> Result<(String, Value), String> {
         .replace("{{NOSCRIPT}}", &plain_summary(&d))
         .replace("{{DATA}}", &data)
         .replace("{{JS}}", JS);
+    // A match in progress gets one more script, after the page's own; a finished match's page has none of it.
+    let page = match (d.get("live"), page.rfind("</body>")) {
+        (Some(_), Some(at)) => format!("{}<script>{LIVE_JS}</script>\n{}", &page[..at], &page[at..]),
+        _ => page,
+    };
     Ok((page, d))
 }
 

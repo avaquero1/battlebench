@@ -152,6 +152,152 @@ fn the_page_holds_the_record_exactly() {
     assert_eq!(d["sides"][0]["how"], "stand-in lane (no model)");
 }
 
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap().flatten() {
+        let (src, dst) = (e.path(), to.join(e.file_name()));
+        if e.file_type().unwrap().is_dir() {
+            copy_tree(&src, &dst);
+        } else if e.file_type().unwrap().is_file() {
+            std::fs::copy(&src, &dst).unwrap();
+        }
+    }
+}
+
+/// The folder of the stand-in match as the runner leaves it after `played` rounds: no result.json, the log up to that
+/// round's line, and none of the later rounds or breaks.
+fn in_progress(name: &str, played: u32) -> PathBuf {
+    let (a, _) = matches();
+    let dir = repo().join("target/test-view").join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    copy_tree(a, &dir);
+    for f in ["result.json", "summary.md"] {
+        std::fs::remove_file(dir.join(f)).unwrap();
+    }
+    let log = std::fs::read_to_string(dir.join("runner.log")).unwrap();
+    let cut = log.lines().position(|l| l.contains(&format!(" round {}:", played + 1))).unwrap();
+    std::fs::write(dir.join("runner.log"), log.lines().take(cut).collect::<Vec<_>>().join("\n") + "\n").unwrap();
+    for k in played + 1..=5 {
+        let _ = std::fs::remove_dir_all(dir.join("rounds").join(k.to_string()));
+    }
+    for slot in ["A", "B"] {
+        for k in played.max(1)..5 {
+            let _ = std::fs::remove_dir_all(dir.join("sides").join(slot).join("phases").join(format!("break-{k}")));
+        }
+        if played == 0 {
+            let _ = std::fs::remove_dir_all(dir.join("sides").join(slot).join("phases"));
+        }
+    }
+    dir
+}
+
+/// The page of a finished match, as it was before pages of matches in progress existed, for the stand-in against the
+/// house bot `still` (seed 7, a fixed start and end time and one clock for each side). A change to the page itself
+/// (viewer/*) changes this on purpose; then take the new hash from the failure message.
+const FINISHED_PAGE_SHA256: &str = "8d085d703522d07ad5267b71cbef3851027d6d3cd2f4aca96d6d6f45253469fb";
+
+#[test]
+fn the_page_of_a_finished_match_is_as_it_was() {
+    use sha2::{Digest, Sha256};
+    let dir = repo().join("target/test-view/finished-fixed");
+    let _ = std::fs::remove_dir_all(&dir);
+    run(&["match", "--a", "test/standin:ok", "--b", "house:still", "--deal", "test", "--id", "golden", "--seed", "7", "--out", dir.to_str().unwrap()], &repo().join("config.example.json"));
+    let edit = |file: &str, f: &dyn Fn(&mut Value)| {
+        let path = dir.join(file);
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        f(&mut v);
+        std::fs::write(&path, v.to_string()).unwrap();
+    };
+    edit("match.json", &|m| m["created"] = "2026-01-01T00:00:00Z".into());
+    edit("result.json", &|r| {
+        r["ended"] = "2026-01-01T01:00:00Z".into();
+        for slot in ["A", "B"] {
+            r["sides"][slot]["time_s"] = 1.0.into();
+        }
+    });
+    let (page, d) = battlebench::viewer::match_page(&dir).unwrap();
+    assert!(d.get("live").is_none() && !page.contains("latest record"), "a finished match's page is not a live page");
+    let sha: String = Sha256::digest(page.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(sha, FINISHED_PAGE_SHA256, "the page of a finished match changed");
+}
+
+fn append_log(dir: &Path, line: &str) {
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new().append(true).open(dir.join("runner.log")).unwrap();
+    writeln!(f, "{line}").unwrap();
+}
+
+#[test]
+fn a_match_in_progress_has_a_page_with_the_rounds_played_and_no_final_score() {
+    let (a, _) = matches();
+    let dir = in_progress("live-2", 2);
+    let before = std::fs::read_to_string(dir.join("runner.log")).unwrap();
+    let (page, d) = battlebench::viewer::match_page(&dir).unwrap();
+    // The record is read, not written.
+    assert_eq!(before, std::fs::read_to_string(dir.join("runner.log")).unwrap());
+    assert!(!dir.join("result.json").exists());
+    assert_eq!(page_data(&page), d);
+    let live = &d["live"];
+    assert_eq!((live["played"].as_u64(), live["of"].as_u64()), (Some(2), Some(5)));
+    assert!(live["paused"].is_null() && live["last"].as_str().unwrap().ends_with('Z'), "{live}");
+    assert!(d["label"].is_null() && d["winner"].is_null() && d["ended"].is_null());
+    assert!(page.contains("In progress: round 2 of 5 played"));
+    assert!(page.contains("latest record ${L.last}"));
+    // Each round played is what the finished match's page shows for it, and the score is what those rounds make.
+    let (_, done) = battlebench::viewer::match_page(a).unwrap();
+    assert_eq!(d["rounds"].as_array().unwrap().len(), 2);
+    for k in 0..2 {
+        assert_eq!(d["rounds"][k], done["rounds"][k], "round {}", k + 1);
+    }
+    let won = |who: u64| done["rounds"].as_array().unwrap()[..2].iter().filter(|r| r["winner"].as_u64() == Some(who)).count() as i64;
+    assert_eq!(d["score"], serde_json::json!([won(0), won(1)]));
+    assert_eq!(d["sides"][0]["name"], done["sides"][0]["name"]);
+    assert_eq!(d["sides"][1]["label"], "house");
+    // A model side's money and time are the sum of its finished phases.
+    let paid: f64 = ["build", "break-1"].iter().map(|p| {
+        let row: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("sides/A/phases").join(p).join("phase.json")).unwrap()).unwrap();
+        row["ledger"]["usd"].as_f64().unwrap()
+    }).sum();
+    assert!((d["sides"][0]["usd"].as_f64().unwrap() - paid).abs() < 1e-3, "{} against {paid}", d["sides"][0]["usd"]);
+}
+
+#[test]
+fn a_page_of_a_held_match_says_paused_and_why() {
+    let dir = in_progress("live-held", 1);
+    append_log(&dir, "2026-12-17T08:00:00Z hold (the plan window has 8% left): the match waits, both clocks stopped");
+    append_log(&dir, "2026-12-17T08:01:00Z held: the plan window has 8% left, back at 50% (asking again in 60.0 s)");
+    let (page, d) = battlebench::viewer::match_page(&dir).unwrap();
+    assert_eq!(d["live"]["played"], 1);
+    assert_eq!(d["live"]["paused"]["since"], "2026-12-17T08:00:00Z");
+    assert_eq!(d["live"]["paused"]["why"], "the plan window has 8% left, back at 50%");
+    assert_eq!(d["live"]["last"], "2026-12-17T08:01:00Z");
+    assert!(page.contains("In progress: round 1 of 5 played · paused since 2026-12-17T08:00:00Z: the plan window has 8% left, back at 50%"));
+    // Once the hold is over the page says nothing of it.
+    append_log(&dir, "2026-12-17T09:00:00Z hold over after 1 h: the match goes on");
+    let (page, d) = battlebench::viewer::match_page(&dir).unwrap();
+    assert!(d["live"]["paused"].is_null() && !page.contains("paused since"));
+    // A pause of a side (a provider's limit) counts too, until the sides resume.
+    append_log(&dir, "2026-12-17T09:10:00Z side A break-1: pause (provider usage limit)");
+    assert_eq!(battlebench::viewer::match_page(&dir).unwrap().1["live"]["paused"]["why"], "provider usage limit");
+    append_log(&dir, "2026-12-17T09:11:00Z side A break-1: resumed after a pause (provider usage limit, 60.0 s)");
+    assert!(battlebench::viewer::match_page(&dir).unwrap().1["live"]["paused"].is_null());
+}
+
+#[test]
+fn a_match_with_no_round_played_yet_still_has_a_page() {
+    let dir = in_progress("live-0", 0);
+    let (page, d) = battlebench::viewer::match_page(&dir).unwrap();
+    assert_eq!(d["rounds"].as_array().unwrap().len(), 0);
+    assert_eq!(d["live"]["played"], 0);
+    assert!(page.contains("In progress: no round of 5 played yet"));
+    // A folder with no log and no result is no match being played: the error is still about result.json.
+    let none = repo().join("target/test-view/live-none");
+    let _ = std::fs::remove_dir_all(&none);
+    std::fs::create_dir_all(&none).unwrap();
+    std::fs::copy(dir.join("match.json"), none.join("match.json")).unwrap();
+    assert!(battlebench::viewer::match_page(&none).unwrap_err().contains("result.json"));
+}
+
 #[test]
 fn the_season_page_lists_the_matches_with_the_table_and_the_chart() {
     let (a, b) = matches();
