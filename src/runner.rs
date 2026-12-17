@@ -1370,6 +1370,15 @@ impl Runner {
         let mut rounds = vec![];
         let mut score = [0u32; 2];
         if self.sides.iter().any(|s| s.script.is_none()) {
+            // A side that handed in a playable script did its part: it completed, and the match is unrated because
+            // of the other side. Without a label it would read as `void`, an infrastructure fault that voids the match.
+            let other_failed = self.sides.iter().any(|s| s.script.is_none() && s.label.as_deref() != Some("void"));
+            for s in self.sides.iter_mut().filter(|s| s.script.is_some() && s.label.is_none()) {
+                s.label = Some("completed".into());
+                if other_failed {
+                    s.flags.push("not played: the other side had no playable script".into());
+                }
+            }
             let v = self.result(&rounds, score, None);
             return self.write_result(v);
         }

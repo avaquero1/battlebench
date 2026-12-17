@@ -139,6 +139,27 @@ fn a_side_without_a_playable_script_is_labelled_and_the_match_unrated() {
 }
 
 #[test]
+fn a_side_that_built_a_script_is_not_voided_by_the_other_side_failing() {
+    // Both sides are models (not a house bot, which already has a label): A has no playable script, B built a good one.
+    // B did its part, so B is `completed` and the match is `unrated` because of A. It is not `void`, which would hide
+    // A's failure as an infrastructure fault. Each failure once, and one with the failing side in slot B
+    for (plan, label, a_fails) in [("no-script", "no-script", true), ("refuse", "refused", true), ("stall", "stalled", false)] {
+        let (a, b) = (format!("test/standin:{plan}"), "test/standin:ok".to_string());
+        let (a, b) = if a_fails { (a, b) } else { (b, a) };
+        let (_, r) = play(&a, &b, &format!("one-fails-{plan}-{a_fails}"));
+        let (failed, kept) = if a_fails { ("A", "B") } else { ("B", "A") };
+        assert_eq!(r["sides"][failed]["label"], label, "{r:#}");
+        assert_eq!(r["sides"][failed]["failed"], true, "{r:#}");
+        assert_eq!(r["sides"][kept]["label"], "completed", "{r:#}");
+        assert_eq!(r["sides"][kept]["failed"], false, "{r:#}");
+        assert_eq!(r["label"], "unrated", "{r:#}");
+        assert!(r["rounds"].as_array().unwrap().is_empty());
+        let flags = r["sides"][kept]["flags"].to_string();
+        assert!(flags.contains("not played"), "{flags}");
+    }
+}
+
+#[test]
 fn a_pause_stops_both_sides_clocks() {
     // Design 4.2: A's lane meets a provider usage limit in break 1 (a plan-limit line that resets 2 s later) while B is
     // busy until its time limit. Both turns pause, both clocks stop, and both resume together with the fixed message.
