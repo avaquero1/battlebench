@@ -1,16 +1,18 @@
 //! The neutral harness's dry run (step N5): whole matches of three rounds (two breaks) between two scripted models, each side
 //! on its own FAKE upstream (lanes/lib/test/fake-anthropic.js, fake-responses.js, on unix sockets). No model is called, no
-//! network is used, and the logins are random test secrets. Two matches:
+//! network is used, and the logins are random test secrets. Three matches (and a fourth with a trim, below):
 //!
 //!   1. neutral against neutral on both protocols: `api-key/neutral-claude` (Messages) against `api-key/neutral-openai`
 //!      (Responses), each with its own scripted model and its own tank;
 //!   2. native against neutral, the shape of the first experiment (design 9): the same model and effort on `api-key/claude`
-//!      (the real Claude Code CLI in the box) and on `api-key/neutral-claude`.
+//!      (the real Claude Code CLI in the box) and on `api-key/neutral-claude`;
+//!   3. native against neutral on OpenAI: the same model and effort on `api-key/codex` (the real pinned Codex CLI in the box)
+//!      and on `api-key/neutral-openai`, both on the Responses protocol, every reply with a reasoning item.
 //!
 //! Each match must come out as a real one: rated, both sides completed, a replay page and a stat sheet, the harness of each
 //! side on every page, one cell per harness, and a break story that names what each side did in each break (practice
 //! battles, self-play, edits). The folders stay in `target/test-neutral-dry/<name>/match` for the dry-run notes.
-//! Without node or bwrap (and, for the second, the Claude Code CLI) the tests say so and pass
+//! Without node or bwrap (and, for the second, the Claude Code CLI; for the third, the Codex CLI) the tests say so and pass
 //! without running.
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -76,12 +78,25 @@ impl Drop for Fake {
     }
 }
 
-/// How a model's calls are written: the neutral harness's five tools (Messages or Responses), or Claude Code's.
+/// The pinned Codex CLI to test with (BB_CODEX_CLI, or the settings' lanes["api-key/codex"].cli or lanes["plan/codex"].cli,
+/// one binary for both lanes), or None (the test is skipped and says why).
+fn codex_cli() -> Option<PathBuf> {
+    let from_settings = || -> Option<PathBuf> {
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(repo().join("battlebench.local.json")).ok()?).ok()?;
+        ["/lanes/api-key~1codex/cli", "/lanes/plan~1codex/cli"].iter().find_map(|k| v.pointer(k).and_then(Value::as_str)).map(expand)
+    };
+    let p = std::env::var_os("BB_CODEX_CLI").map(PathBuf::from).or_else(from_settings)?;
+    p.is_file().then_some(p)
+}
+
+/// How a model's calls are written: the neutral harness's five tools (Messages or Responses), Claude Code's, or Codex's
+/// (its one `exec` tool running a shell command or apply_patch; it has no read tool, so a read is `cat`).
 #[derive(Clone, Copy, PartialEq)]
 enum Dialect {
     Neutral,
     NeutralResponses,
     ClaudeCode,
+    Codex,
 }
 
 
@@ -153,15 +168,25 @@ impl Model {
 
     fn sh(&self, i: usize, command: &str) -> Value {
         let command = if self.bulk > 0 { format!("{command}; seq 1 4000 | tr '\\n' ' ' | head -c {}", self.bulk) } else { command.to_string() };
+        if self.dialect == Dialect::Codex {
+            return json!({"tool": "Bash", "input": {"command": command}});
+        }
         self.call(i, "shell", json!({"command": command}))
     }
 
     fn read(&self, i: usize, path: &str) -> Value {
+        if self.dialect == Dialect::Codex {
+            return json!({"tool": "Bash", "input": {"command": format!("cat {path}")}});
+        }
         let key = if self.dialect == Dialect::ClaudeCode { "file_path" } else { "path" };
         self.call(i, "read", json!({ key: path }))
     }
 
     fn write_tank(&self, i: usize) -> Value {
+        if self.dialect == Dialect::Codex {
+            let lines: String = self.tank.lines().map(|l| format!("+{l}\n")).collect();
+            return json!({"patch": format!("*** Begin Patch\n*** Add File: tank.js\n{lines}*** End Patch\n")});
+        }
         let key = if self.dialect == Dialect::ClaudeCode { "file_path" } else { "path" };
         self.call(i, "write", json!({ key: "/work/tank.js", "content": self.tank }))
     }
@@ -169,6 +194,9 @@ impl Model {
     /// Changes the tank's `DRIVE`.
     fn edit(&self, i: usize, old: &str, new: &str) -> Value {
         let (old, new) = (format!("const DRIVE = {old};"), format!("const DRIVE = {new};"));
+        if self.dialect == Dialect::Codex {
+            return json!({"patch": format!("*** Begin Patch\n*** Update File: tank.js\n@@\n-{old}\n+{new}\n*** End Patch\n")});
+        }
         if self.dialect == Dialect::ClaudeCode {
             self.call(i, "edit", json!({"file_path": "/work/tank.js", "old_string": old, "new_string": new}))
         } else {
@@ -176,9 +204,9 @@ impl Model {
         }
     }
 
-    /// The end of a turn: `end_turn` for the neutral harness, a plain answer for Claude Code.
+    /// The end of a turn: `end_turn` for the neutral harness, a plain answer for Claude Code and Codex.
     fn end(&self, i: usize) -> Value {
-        if self.dialect == Dialect::ClaudeCode {
+        if matches!(self.dialect, Dialect::ClaudeCode | Dialect::Codex) {
             json!({"text": "Done."})
         } else {
             self.call(i, "end_turn", json!({}))
@@ -215,7 +243,15 @@ impl Model {
         s.push(Box::new(move |i| self.edit(i, d[1], d[2])));
         s.push(Box::new(|i| self.sh(i, "arena check")));
         s.push(Box::new(|i| self.end(i)));
-        Value::Array(s.iter().enumerate().map(|(i, f)| f(i)).collect())
+        let step = |i: usize, f: &Box<dyn Fn(usize) -> Value + '_>| {
+            let mut v = f(i);
+            if self.dialect == Dialect::Codex {
+                // every Codex reply starts with a reasoning item, as on the neutral side (fake-responses.js `encrypted`)
+                v["encrypted"] = json!(format!("ENC-{i}"));
+            }
+            v
+        };
+        Value::Array(s.iter().enumerate().map(|(i, f)| step(i, f)).collect())
     }
 }
 
@@ -288,6 +324,15 @@ fn play_with(name: &str, a: &Side, b: &Side, o: &Opts) -> Option<Dry> {
     } else {
         None
     };
+    let codex = if a.lane == "api-key/codex" || b.lane == "api-key/codex" {
+        let Some(c) = codex_cli() else {
+            eprintln!("no Codex CLI (BB_CODEX_CLI, or lanes[\"api-key/codex\"].cli or lanes[\"plan/codex\"].cli in battlebench.local.json): skipped");
+            return None;
+        };
+        Some(c)
+    } else {
+        None
+    };
     let dir = repo().join("target/test-neutral-dry").join(name);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -300,6 +345,9 @@ fn play_with(name: &str, a: &Side, b: &Side, o: &Opts) -> Option<Dry> {
     cfg["workbench"] = json!(dir.join("no-workbench"));
     if let Some(c) = &cli {
         cfg["lanes"]["api-key/claude"]["cli"] = json!(c);
+    }
+    if let Some(c) = &codex {
+        cfg["lanes"]["api-key/codex"]["cli"] = json!(c);
     }
     cfg["lanes"][a.lane]["upstream"] = json!(format!("unix:{}", sock_a.display()));
     cfg["lanes"][b.lane]["upstream"] = json!(format!("unix:{}", sock_b.display()));
@@ -428,6 +476,75 @@ fn a_dry_match_between_claude_code_and_the_neutral_harness() {
         ["claude-code:claude-opus-5-5:medium", "bbn-1:claude-opus-5-5:medium"],
     );
     dry_ready("claude-code-vs-neutral");
+}
+
+#[test]
+fn a_dry_match_between_codex_and_the_neutral_harness() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let a = Side {
+        lane: "api-key/codex", model: "gpt-6.3-astra", responses: true, key_env: "OPENAI_API_KEY",
+        script: Model { dialect: Dialect::Codex, tank: CHARGER, drive: ["0.7", "0.8", "0.85"], bulk: 0, extra: 0 },
+    };
+    let b = Side {
+        lane: "api-key/neutral-openai", model: "gpt-6.3-astra", responses: true, key_env: "OPENAI_API_KEY",
+        script: Model { dialect: Dialect::NeutralResponses, tank: CAMPER, drive: ["0.4", "0.5", "0.55"], bulk: 0, extra: 0 },
+    };
+    let Some(r) = play("codex-vs-neutral", &a, &b) else { return };
+    common(&r, ["Codex 0.178.0", "Battle Bench harness 1"], ["codex:gpt-6.3-astra:medium", "bbn-1:gpt-6.3-astra:medium"]);
+    let phases = ["build", "break-1", "break-2"];
+    // the same scripted turns: as many requests on each side, at the same cost, and no compaction on either
+    assert_eq!(r.fakes[0].len(), r.fakes[1].len(), "the two sides made a different number of requests");
+    assert!(r.fakes.iter().flatten().all(|x| x["main"] == true && x["compaction"] != true), "a request that is not the model's turn");
+    let usd = |s: &str| r.result["sides"][s]["usd"].as_f64().unwrap();
+    assert!((usd("A") - usd("B")).abs() < 1e-9, "A ${} against B ${}", usd("A"), usd("B"));
+    for side in ["A", "B"] {
+        assert!(r.result["sides"][side]["phases"].as_array().unwrap().iter().all(|p| p["compactions"] == 0), "{side}");
+    }
+    // both harnesses send back every reasoning item, in order, also after a break (Codex through `exec resume`)
+    for (k, side) in ["A", "B"].iter().enumerate() {
+        for (n, x) in r.fakes[k].iter().enumerate() {
+            let back: Vec<String> = x["body"]["input"].as_array().unwrap().iter().filter(|i| i["type"] == "reasoning").map(|i| i["encrypted_content"].as_str().unwrap_or("").to_string()).collect();
+            let want: Vec<String> = (0..n).map(|i| format!("ENC-{i}")).collect();
+            assert_eq!(back, want, "{side}: request {n}");
+        }
+    }
+    // Codex: the breaks resumed the build's thread, and every tool line has its start and end
+    let codex = r.out.join("sides/A/phases");
+    let thread = |p: &str| -> Option<String> {
+        let log = std::fs::read_to_string(codex.join(p).join("lane.log")).unwrap();
+        log.lines().find_map(|l| l.split(" codex resume ").nth(1)).map(|t| t.split_whitespace().next().unwrap().to_string())
+    };
+    let t1 = thread("break-1").expect("break 1 is not a resume");
+    assert_eq!(thread("break-2").as_deref(), Some(t1.as_str()), "break 2 resumed another thread");
+    assert!(r.fakes[0][0]["body"]["prompt_cache_key"] == t1.as_str(), "Codex's cache key is its thread");
+    for p in phases {
+        let lines: Vec<Value> = jsonl(&codex.join(p).join("lane.out")).into_iter().filter(|x| x["type"] == "tool_use").collect();
+        assert!(!lines.is_empty(), "{p}: no tool line");
+        for x in &lines {
+            let (st, en) = (x["s"].as_str().unwrap_or(""), x["t"].as_str().unwrap_or(""));
+            assert!(!st.is_empty() && st <= en, "{p}: {x}");
+        }
+    }
+    // the edits landed (apply_patch on the Codex side, edit_file on the neutral side)
+    for (side, drive) in [("A", "0.85"), ("B", "0.55")] {
+        let tank = std::fs::read_to_string(r.out.join(format!("sides/{side}/work/tank.js"))).unwrap();
+        assert!(tank.contains(&format!("const DRIVE = {drive};")), "{side}: {tank}");
+    }
+    // the break story tells the same work on both sides: per phase, the same kinds of work, calls, battles and edits
+    let sheet = read_json(&r.out.join("sheet.json"));
+    for (n, p) in phases.iter().enumerate() {
+        let of = |s: &str| {
+            let b = &sheet["sides"][s]["breaks"][n];
+            let kinds: Vec<(String, u64)> = b["kinds"].as_array().unwrap().iter().map(|k| (k["kind"].as_str().unwrap().to_string(), k["calls"].as_u64().unwrap())).collect();
+            (kinds, b["calls"].clone(), b["battles"].clone(), b["edits"].clone())
+        };
+        assert_eq!(of("A"), of("B"), "{p}");
+    }
+    let kinds_1: Vec<&str> = sheet["sides"]["A"]["breaks"][1]["kinds"].as_array().unwrap().iter().filter_map(|k| k["kind"].as_str()).collect();
+    for k in ["selfplay", "practice", "edit", "record"] {
+        assert!(kinds_1.contains(&k), "break 1 does not name {k}: {kinds_1:?}");
+    }
+    dry_ready("codex-vs-neutral");
 }
 
 /// The context a main request reported: input and the cached parts.

@@ -17,6 +17,7 @@
 //                                                          "cut" has half its arguments and no "done" event, as an output cap
 //                                                          would leave it); "incomplete": "max_output_tokens" ends the response
 //                                                          as response.incomplete with that reason
+//   a tool, patch, js or text step may add "encrypted": "..." (a reasoning item with that encrypted content comes first)
 //   any step may add "delayMs", "usage": {...}, "reasoning": N (reasoning tokens), "model": "…" (the model the response
 //   reports), "window": true (a plan's usage window: the first time, the fake meter's window empties and the answer is
 //   the 429 the ChatGPT backend gives, `usage_limit_reached`; while the meter has nothing left it stays so, and the
@@ -79,8 +80,10 @@ function outputItems(step) {
         });
     }
     if (step.fn) return [{ type: 'function_call', id: `fc_fake_${served}`, call_id: `call_bbn_${served}`, name: step.fn, arguments: JSON.stringify(step.input || {}), status: 'completed' }];
-    if (step.tool || step.patch || step.js) return [{ type: 'custom_tool_call', call_id: `call_fake_${served}`, name: 'exec', input: jsOf(step), status: 'completed' }];
-    return [{ type: 'message', id: `msg_fake_${served}`, role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: step.text || 'ok', annotations: [] }] }];
+    // step.encrypted: the reply starts with a reasoning item with that encrypted content, as a reasoning model's does
+    const before = step.encrypted ? [{ type: 'reasoning', id: `rs_fake_${served}`, summary: [], encrypted_content: step.encrypted }] : [];
+    if (step.tool || step.patch || step.js) return before.concat([{ type: 'custom_tool_call', call_id: `call_fake_${served}`, name: 'exec', input: jsOf(step), status: 'completed' }]);
+    return before.concat([{ type: 'message', id: `msg_fake_${served}`, role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: step.text || 'ok', annotations: [] }] }]);
 }
 
 function sse(res, model, reportModel, step, u) {
