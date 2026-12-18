@@ -204,7 +204,13 @@ pub fn main(args: &[String]) -> Result<(), String> {
     // Build = the first version's score, General = the last's minus the first's, means over sides.
     let mut extra: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
     for (key, c) in &cells {
-        extra.entry(key.clone()).or_default().insert("diagnostics".into(), diagnostics(c));
+        let e = extra.entry(key.clone()).or_default();
+        e.insert("diagnostics".into(), diagnostics(c));
+        if !c.house {
+            // the harness is a variable of the cell (neutral-harness design 7.2): which one, the versions its matches
+            // recorded, and the lanes (login routes) it was played through
+            e.insert("harness".into(), json!({"name": c.harness, "versions": c.harness_versions, "lanes": c.lanes}));
+        }
     }
     let mut gauntlet_note = None;
     let r4 = |v: f64| (v * 10000.0).round() / 10000.0;
@@ -282,7 +288,7 @@ pub fn markdown(title: &str, cells: &BTreeMap<String, Cell>, played: &[Played], 
         writeln!(s, "Matches on a test deal (stand-ins and house bots) have limits in seconds and made-up test prices.\n").unwrap();
     }
     writeln!(s, "## The table (design 5.8)\n").unwrap();
-    writeln!(s, "| Cell | Rating (interval) | Matches W-L-D | Rounds W-L-D | $ per side | Points per $ (above still) | Build | Adapt | Completed | Limits hit |\n|---|---|---|---|---|---|---|---|---|---|").unwrap();
+    writeln!(s, "| Cell | Harness | Rating (interval) | Matches W-L-D | Rounds W-L-D | $ per side | Points per $ (above still) | Build | Adapt | Completed | Limits hit |\n|---|---|---|---|---|---|---|---|---|---|---|").unwrap();
     for (k, c) in &rows {
         let fixed = ratings["cells"][k]["fixed"].as_bool() == Some(true);
         let rt = rating_text(get(k, "rating"), get(k, "lo"), get(k, "hi"), fixed, get(k, "groups").map(|n| n as u64));
@@ -291,8 +297,9 @@ pub fn markdown(title: &str, cells: &BTreeMap<String, Cell>, played: &[Played], 
         let limits = if c.limits.is_empty() { "—".into() } else { c.limits.iter().map(|(k, n)| if *n > 1 { format!("{k} ×{n}") } else { k.clone() }).collect::<Vec<_>>().join(", ") };
         writeln!(
             s,
-            "| {} | {rt} | {} | {} | {} | {per} | {} | {} | {} of {}{fails} | {limits} |",
+            "| {} | {} | {rt} | {} | {} | {} | {per} | {} | {} | {} of {}{fails} | {limits} |",
             c.display_name(),
+            c.harness_text(),
             wld(c.matches),
             wld(c.rounds),
             c.usd_per_side().map(money).unwrap_or("—".into()),

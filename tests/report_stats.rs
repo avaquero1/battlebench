@@ -111,7 +111,7 @@ fn a_report_can_name_one_experiment_or_say_it_mixes() {
     assert_eq!((r["matches"].as_u64(), r["mixed"].as_bool()), (Some(1), Some(false)));
     assert_eq!(r["experiments"], json!({ key_of(&ms[1]): 1 }));
     assert_eq!(r["left_out"].as_array().map(Vec::len), Some(2), "{r}");
-    assert!(r["cells"].get("api-key/claude:claude-x:high").is_none(), "the other experiment's cell is not here: {r}");
+    assert!(r["cells"].get("claude-code:claude-x:high").is_none(), "the other experiment's cell is not here: {r}");
     let md = std::fs::read_to_string(out.join("season.md")).unwrap();
     assert!(md.contains(&format!("Experiment {}: 1 match.", key_of(&ms[1]))) && md.contains("Left out of the ratings: bb1-a"), "{md}");
     assert!(!md.contains("| X · high") && !md.contains("- test-a (rated"), "{md}");
@@ -156,7 +156,7 @@ fn a_retry_is_counted_once_in_the_phase_averages() {
     ];
     let m = fake_match(&dir, "m1", "bb1", false, "p1", [model("claude-x"), house("still")], &["A", "B", "A"], phases);
     let (cells, _) = season::count(&[m]).unwrap();
-    let c = &cells["api-key/claude:claude-x:high"];
+    let c = &cells["claude-code:claude-x:high"];
     assert_eq!(c.build_usd, vec![0.08], "one build, its total");
     assert_eq!(c.build_s, vec![16.0], "the build's two turns, added");
     assert_eq!(c.break_usd, vec![0.50, 0.30], "two breaks; break-2's total is its last row");
@@ -177,8 +177,8 @@ fn the_report_says_what_the_numbers_rest_on() {
     assert!(o.status.success(), "{}", text(&o));
     let md = std::fs::read_to_string(out.join("season.md")).unwrap();
     // The cell with two matches shows how many its interval rests on; the cell with one shows no interval.
-    assert!(md.contains("| X · high | ") && md.contains("; 2 matches)"), "{md}");
-    assert!(md.contains("| Y · high | ") && md.contains("(one match: no interval)"), "{md}");
+    assert!(md.contains("| X · high · Claude Code | ") && md.contains("; 2 matches)"), "{md}");
+    assert!(md.contains("| Y · high · Claude Code | ") && md.contains("(one match: no interval)"), "{md}");
     assert!(md.contains("A rule of thumb for reading the table, not a test of significance."), "{md}");
     assert!(md.contains("The 95% is the aim, not a promise") && md.contains("44%, 86%, 89%, 93% and 95%"), "{md}");
     assert!(md.contains("Points per $ (above still)"), "{md}");
@@ -350,7 +350,7 @@ fn the_practice_count_does_not_follow_a_link_out_of_the_match() {
         std::fs::write(work.join("practice").join(f), "x").unwrap();
     }
     let (cells, _) = season::count(&[m.clone()]).unwrap();
-    let c = &cells["api-key/claude:claude-x:high"];
+    let c = &cells["claude-code:claude-x:high"];
     assert_eq!((c.practice, c.practice_floor), (2, true));
     // The model's own `work/practice` is a link to a folder elsewhere: the host doesn't count what is in it.
     let elsewhere = dir.join("elsewhere");
@@ -361,7 +361,7 @@ fn the_practice_count_does_not_follow_a_link_out_of_the_match() {
     std::fs::remove_dir_all(work.join("practice")).unwrap();
     std::os::unix::fs::symlink(&elsewhere, work.join("practice")).unwrap();
     let (cells, _) = season::count(&[m]).unwrap();
-    let c = &cells["api-key/claude:claude-x:high"];
+    let c = &cells["claude-code:claude-x:high"];
     assert_eq!((c.practice, c.practice_floor), (0, false));
 }
 
@@ -418,7 +418,7 @@ fn a_failed_side_is_out_of_the_means_and_in_the_real_charge() {
     std::fs::write(&p, r.to_string()).unwrap();
 
     let (cells, _) = season::count(&[a.clone(), b.clone()]).unwrap();
-    let c = &cells["api-key/claude:claude-x:high"];
+    let c = &cells["claude-code:claude-x:high"];
     assert_eq!((c.played, c.completed, c.failures.clone()), (2, 1, vec!["void".to_string()]));
     assert_eq!(c.usd, vec![1.0], "the mean is over the completed side");
     assert_eq!((c.build_usd.clone(), c.build_s.clone(), c.break_s.clone(), c.paused_s, c.held_s), (vec![0.5], vec![10.0], vec![20.0], 4.0, 0.0));
@@ -430,8 +430,8 @@ fn a_failed_side_is_out_of_the_means_and_in_the_real_charge() {
     assert!(o.status.success(), "{}", text(&o));
     let md = std::fs::read_to_string(out.join("season.md")).unwrap();
     let cost = md.split("## Cost and time per side").nth(1).unwrap();
-    let row = cost.lines().find(|l| l.starts_with("| X · high |")).unwrap();
-    assert_eq!(row, "| X · high | $1.00 | $0.50 | $0.50 | API credit $3.00 | 10 s | 20 s | 4 s · 0 s | 0 |", "{cost}");
+    let row = cost.lines().find(|l| l.starts_with("| X · high · Claude Code |")).unwrap();
+    assert_eq!(row, "| X · high · Claude Code | $1.00 | $0.50 | $0.50 | API credit $3.00 | 10 s | 20 s | 4 s · 0 s | 0 |", "{cost}");
     assert!(cost.contains("means over the cell's completed sides") && cost.contains("Real charge is what all the cell's sides spent"), "{cost}");
     let page = std::fs::read_to_string(out.join("season.html")).unwrap();
     assert!(page.contains("API credit $3.00") && page.contains("means over the cell's completed sides"), "the page says it too");
@@ -440,6 +440,6 @@ fn a_failed_side_is_out_of_the_means_and_in_the_real_charge() {
     r["sides"]["A"]["label"] = json!("refused");
     std::fs::write(a.join("result.json"), r.to_string()).unwrap();
     let (cells, _) = season::count(&[a]).unwrap();
-    let t = season::cost_text(&cells["api-key/claude:claude-x:high"]);
+    let t = season::cost_text(&cells["claude-code:claude-x:high"]);
     assert_eq!((t.usd.as_str(), t.paused.as_str(), t.practice.as_str(), t.charge.as_str()), ("—", "—", "—", "API credit $1.00"));
 }

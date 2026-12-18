@@ -1,0 +1,11 @@
+{
+ "format": "bb1-lane/1",
+ "kind": "test",
+ "name": "standin-b",
+ "note": "The stand-in (lanes/test/standin, the same plans) as a lane with another harness: it declares standin-b 2 and says it ran 2.0.1, so the runner's tests can play two sides with two different harness fields. It calls no model and plays only on a test deal.",
+ "harness": {"name": "standin-b", "version": "2"},
+ "launch": "launch.sh",
+ "models": null,
+ "secret_env": [],
+ "test_price": { "input": 10, "output": 50 }
+}

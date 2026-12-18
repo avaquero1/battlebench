@@ -246,8 +246,8 @@ fn nothing_is_fetched_and_the_page_is_small() {
 /// The sheet of a fixed match, as it was made when this test was written: the stand-in against `still` (seed 7), with a
 /// fixed start and end time, one clock for each side and one machine description. A change to the sheet (src/sheet.rs,
 /// viewer/sheet.*) changes this on purpose; then take the new hashes from the failure message.
-const FIXTURE_JSON_SHA256: &str = "769709317b9e7481380165fc132f42e43dc14f49c961b3feac6b78dacf6ad1b3";
-const FIXTURE_PAGE_SHA256: &str = "e3f8a556b50b9750d8f0a41ec69da324a172b7c30a21e56f84f4c116e0e2ead4";
+const FIXTURE_JSON_SHA256: &str = "07188bff79dd80281ac8a98315d78ae510251d492e7f7095b6dfab0b0b6b4edd";
+const FIXTURE_PAGE_SHA256: &str = "c0c2905168f75c8f6163882eee4010c10f5ad0a441d5a61a3d64c35b5725ea52";
 
 #[test]
 fn the_sheet_of_a_fixed_match_is_as_it_was() {

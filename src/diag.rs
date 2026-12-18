@@ -388,13 +388,18 @@ pub fn running(orders_csv: &str, tank: &str) -> Running {
     r
 }
 
+/// The context of one `request` ledger line: the input tokens, cached or not.
+pub fn request_context(v: &Value) -> u64 {
+    ["input", "cacheRead", "cacheWrite_5m", "cacheWrite_1h"].iter().map(|k| v["tokens"][*k].as_u64().unwrap_or(0)).sum()
+}
+
 /// The largest context (input tokens, cached or not) of one request in a ledger.
 pub fn context(ledger: &str) -> Option<u64> {
     ledger
         .lines()
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
         .filter(|v| v["type"] == "request")
-        .map(|v| ["input", "cacheRead", "cacheWrite_5m", "cacheWrite_1h"].iter().map(|k| v["tokens"][*k].as_u64().unwrap_or(0)).sum())
+        .map(|v| request_context(&v))
         .max()
 }
 

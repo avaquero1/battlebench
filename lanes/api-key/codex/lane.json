@@ -3,6 +3,7 @@
  "kind": "api-key",
  "name": "codex",
  "note": "OpenAI's models through Codex CLI, unmodified, on the user's own OpenAI API key (OPENAI_API_KEY at run time), behind the per-turn proxy (lanes/lib/proxy.js --protocol responses). The box has no network and never holds the key. The harness differences from Claude Code are in README.md.",
+ "harness": {"name": "codex", "version": "0.178.0"},
  "launch": "launch.sh",
  "models": ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6-luna"],
  "secret_env": ["OPENAI_API_KEY"],

@@ -3,6 +3,7 @@
  "kind": "test",
  "name": "metered",
  "note": "The stand-in (lanes/test/standin, the same launch file and plans) as a lane on a plan with a usage window: the runner's hook meter watches it, as it does a plan lane. For the test of the runner's hook interface (tests/hook.rs). It calls no model and plays only on a test deal.",
+ "harness": {"name": "standin", "version": "1"},
  "launch": "../standin/launch.sh",
  "models": null,
  "secret_env": [],

@@ -41,6 +41,10 @@ pub const GLOSSARY: &[(&str, &str, &str)] = &[
      "The share of the plan's usage window this side used during the match, as result.json recorded it: the rise of the plan's used percentage between meter readings, split between the two sides by output tokens times the lane's window weight. Not shown for a side without a plan meter."),
     ("window_match", "Plan window, the match",
      "The whole rise of the plan's used percentage during the match (result.json: window.match_pct), before it is split between the sides. Over 100% means the window reset during the match."),
+    ("harness", "Harness",
+     "The program that ran the model's turns: Claude Code, Codex, the Battle Bench harness (bbn) or a stand-in. It is a variable of the result, like the model and its effort, so two sides with one model and one effort in two harnesses are two players. The name and version come from the lane's lane.json; when the lane wrote the version it really ran (lane-info.json), that version is shown, and a difference is flagged. A match made before lane.json named its harness shows the harness its lane meant (api-key/claude and plan/minimax are Claude Code, codex lanes are Codex, test lanes are the stand-in), marked as worked out."),
+    ("context", "Context",
+     "The size of the conversation sent with a request: input tokens, cached or not, as the proxy counted them in the ledger. Shown for the first and the last request of the build and of each break, with the number of requests. Compactions: Claude Code's or Codex's own summaries of the conversation, counted from their output. Trims: the neutral harness's rule that cuts old tool results to a stub (the ledger's trim lines). A side that was neither compacted nor trimmed saw its whole conversation every time."),
     ("shots", "Shots",
      "Shells the tank fired (rows of shells.csv with that owner)."),
     ("hits", "Hits",
@@ -649,6 +653,7 @@ fn tape(slot: &str, res: &Value, spec: &Value, names: &(String, Option<String>, 
         "model": spec["model"],
         "lane": if house { json!("house bot") } else { spec["lane"].clone() },
         "how": names.2,
+        "harness": if house { Value::Null } else { crate::harness::Harness::of_spec(spec).map(|h| h.json()).unwrap_or(Value::Null) },
         "effort": names.1,
         "house": house,
         "label": s["label"],
@@ -670,7 +675,7 @@ pub fn sheet_data(dir: &Path) -> Result<Value, String> {
     let mut specs = vec![];
     let mut names = vec![];
     for slot in ["A", "B"] {
-        let spec = res["sides"][slot].get("spec").or_else(|| m["sides"].get(slot)).cloned().unwrap_or(Value::Null);
+        let spec = crate::harness::side_spec(&res["sides"][slot], &m["sides"][slot]);
         names.push(side_names(&spec));
         specs.push(spec);
     }
@@ -986,6 +991,23 @@ fn tape_html(d: &Value) -> String {
     let ef = |x: &Value| x["effort"].as_str().map_or("—".to_string(), html_escape);
     let simple = |label: &str, va: String, vb: String| format!("<div class=\"row\"><div class=\"cap\">{label}</div><div class=\"vals\"><div class=\"va\"><span class=\"v\">{va}</span></div><div class=\"vb\"><span class=\"v\">{vb}</span></div></div></div>\n");
     o.push_str(&simple("Model", html_escape(a["model"].as_str().unwrap_or(a["name"].as_str().unwrap_or(""))), html_escape(b["model"].as_str().unwrap_or(b["name"].as_str().unwrap_or("")))));
+    let hn = |x: &Value| -> String {
+        let h = &x["harness"];
+        if h.is_null() {
+            return "—".to_string();
+        }
+        let mut t = html_escape(h["label"].as_str().unwrap_or(""));
+        if let (Some(seen), Some(v)) = (h["seen"].as_str(), h["version"].as_str()) {
+            if !v.is_empty() && seen != v {
+                t += &format!("<small>the lane declares {}</small>", html_escape(v));
+            }
+        }
+        if h["inferred"] == true {
+            t += "<small>worked out from the lane</small>";
+        }
+        t
+    };
+    o.push_str(&row2("harness", hn(a), hn(b)));
     o.push_str(&simple("Lane", html_escape(&la), html_escape(&lb)));
     o.push_str(&simple("Effort", ef(a), ef(b)));
     let secs = |x: &Value| if x["house"] == true { "—".to_string() } else { let v = x["time_s"].as_f64().unwrap_or(0.0); format!("{}:{:02} ({} s)", (v / 60.0) as i64, (v as i64) % 60, num(v.round() as i64)) };
@@ -1063,6 +1085,24 @@ fn kind_short(key: &str) -> &'static str {
     }
 }
 
+/// "Context: 6,512 → 77,020 tokens over 46 requests · no compactions · no trims": what the side's conversation grew to
+/// (the neutral harness design 5.3), or None when the ledger had no request with tokens.
+fn context_line(ph: &Value) -> Option<String> {
+    let c = &ph["context"];
+    let (first, last) = (c["first"].as_u64()?, c["last"].as_u64()?);
+    let count = |n: i64, what: &str| if n == 0 { format!("no {what}s") } else { format!("{n} {what}{}", if n == 1 { "" } else { "s" }) };
+    Some(format!(
+        "{}: {} → {} tokens over {} request{} · {} · {}",
+        gloss("context"),
+        num(first as i64),
+        num(last as i64),
+        i(&c["requests"]),
+        if i(&c["requests"]) == 1 { "" } else { "s" },
+        count(i(&ph["compactions"]), "compaction"),
+        count(i(&ph["trims"]), "trim")
+    ))
+}
+
 /// One side's entry of one phase in the Breaks card.
 fn story_html(d: &Value, slot: &str, n: usize, ph: &Value, change: Option<&Value>) -> String {
     let mut o = String::new();
@@ -1085,6 +1125,9 @@ fn story_html(d: &Value, slot: &str, n: usize, ph: &Value, change: Option<&Value
         c = ["a", "b"][n]
     ));
     o.push_str(&format!("<p class=\"story\">{}</p>\n", html_escape(ph["story"].as_str().unwrap_or(""))));
+    if let Some(ctx) = context_line(ph) {
+        o.push_str(&format!("<p class=\"small t3\">{ctx}</p>\n"));
+    }
     if ph["round_before"].is_i64() && ph["turn"] != "retry" {
         let nt = &ph["note"];
         if nt.is_null() {

@@ -97,7 +97,7 @@ fn the_hook_holds_the_start_and_pauses_and_resumes_a_metered_side() {
     let ev = |e: &str| log.iter().filter(|x| x["event"] == e).cloned().collect::<Vec<_>>();
     let pre = ev("precheck");
     assert_eq!(pre.len(), 2);
-    assert_eq!(pre[0]["input"]["sides"][0], json!({"kind": "lane", "lane": "test/metered", "model": "held", "effort": null, "metered": true}));
+    assert_eq!(pre[0]["input"]["sides"][0], json!({"kind": "lane", "lane": "test/metered", "model": "held", "effort": null, "metered": true, "harness": {"name": "standin", "version": "1", "key": "standin", "label": "stand-in 1"}}));
     assert_eq!(pre[0]["input"]["sides"][1]["metered"], false);
     assert_eq!(pre[0]["input"]["deal"]["rounds"], 1);
     // meter: paused or not, since when; every answer kept in the match folder

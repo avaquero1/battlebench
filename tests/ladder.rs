@@ -111,14 +111,14 @@ fn one_command_makes_the_season_report_from_a_folder_of_matches() {
     assert_eq!((r["format"].as_str(), r["made_up"].as_bool(), r["zero"].as_str()), (Some("bb1-ratings/1"), Some(false), Some("still")));
     assert_eq!((r["matches"].as_u64(), r["rounds"].as_u64(), r["resamples"].as_u64()), (Some(3), Some(15), Some(200)));
     let cells = r["cells"].as_object().unwrap();
-    for k in ["house:still", "house:wander", "house:rush", "test/standin:ok"] {
+    for k in ["house:still", "house:wander", "house:rush", "standin:ok"] {
         let c = &cells[k];
         assert!(c["lo"].as_f64().unwrap() <= c["rating"].as_f64().unwrap() && c["rating"].as_f64().unwrap() <= c["hi"].as_f64().unwrap(), "{k}: {c}");
     }
     assert_eq!(cells["house:still"]["rating"].as_f64(), Some(0.0));
     // The refusing side plays no rated round: no rating. The stand-in's scripts played the gauntlet: Build, General.
-    assert!(cells.get("test/standin:refuse").is_none_or(|c| c.get("rating").is_none()));
-    let ok = &cells["test/standin:ok"];
+    assert!(cells.get("standin:refuse").is_none_or(|c| c.get("rating").is_none()));
+    let ok = &cells["standin:ok"];
     assert!((0.0..=1.0).contains(&ok["build"].as_f64().unwrap()) && ok["general"].is_number(), "{ok}");
     assert_eq!(ok["gauntlet_versions"][0].as_array().map(Vec::len), Some(5), "{ok}");
     assert_eq!(r["gauntlet"]["maps"], 1);

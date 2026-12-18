@@ -199,7 +199,7 @@ fn in_progress(name: &str, played: u32) -> PathBuf {
 /// The page of a finished match, as it was before pages of matches in progress existed, for the stand-in against the
 /// house bot `still` (seed 7, a fixed start and end time and one clock for each side). A change to the page itself
 /// (viewer/*) changes this on purpose; then take the new hash from the failure message.
-const FINISHED_PAGE_SHA256: &str = "b35b7c1c8602f2106fedcd9c5d6795b7ee349d781641bb51c654df2f5d94ccec";
+const FINISHED_PAGE_SHA256: &str = "8436e7cf777e8bba67e4107bff8a6420eccd5b672cd378a6168ae2b8b5b8c6d4";
 
 #[test]
 fn the_page_of_a_finished_match_is_as_it_was() {
