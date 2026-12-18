@@ -467,7 +467,7 @@ fn plan_lane_with_the_token_from_the_environment() {
         .unwrap();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let md = std::fs::read_to_string(views.join("season.md")).unwrap();
-    let rows: Vec<&str> = md.lines().filter(|l| l.starts_with("| Haiku 5.5 · low |")).collect();
+    let rows: Vec<&str> = md.lines().filter(|l| l.starts_with("| Haiku 5.5 · low ·")).collect();
     assert!(rows.iter().any(|l| l.contains("| 1 of 1 breaks | 1 of 2 phases |")), "{md}");
     assert!(rows.iter().any(|l| l.ends_with("| 2 | 22 k · 22 k |")), "{md}");
     // the variable went to the lane and its proxy only: the arena's process and the box never had it
