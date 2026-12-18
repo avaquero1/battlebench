@@ -1,0 +1,408 @@
+'use strict';
+// The neutral harness (lanes/lib/neutral): its five tools, its loop, how a turn ends, a resume, a cut, a provider that
+// fails. Against a FAKE Anthropic upstream (fake-anthropic.js) behind the real proxy: no model is called, no network is
+// used. `bbn.js` runs as its own process, as in the box, with the proxy's socket as its base.
+// Run: node --test lanes/lib/test/neutral.test.js
+const test = require('node:test');
+const assert = require('node:assert');
+const cp = require('child_process');
+const fs = require('fs');
+const path = require('path');
+const { NODE, ROOT, TMP, startFake, startProxy, readJsonl } = require('./helpers');
+const texts = require('../neutral/texts');
+const { Tools, cutMiddle } = require('../neutral/tools');
+const version = require('../neutral/version');
+const anthropic = require('../neutral/anthropic');
+
+const BBN = path.join(__dirname, '..', 'neutral', 'bbn.js');
+const TOOLS = texts.TOOL_NAMES.join(',');
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return false; } };
+const waitFor = async (f, ms = 8000) => { const t0 = Date.now(); for (;;) { const v = f(); if (v) return v; if (Date.now() - t0 > ms) throw new Error('timed out'); await sleep(50); } };
+
+const tc = (name, input) => ({ type: 'tool_use', name, input });
+const sh = (command, extra = {}) => tc('shell', Object.assign({ command }, extra));
+const step = (...blocks) => ({ blocks });
+
+/**
+ * Plays one bbn turn against the fake, through the proxy. `steps` are the fake's replies, one per request (byCall).
+ * Returns the process (`child`), a promise for its end (`done`), and what it left: stdout lines, the fake's log, the ledger.
+ */
+async function start(name, steps, o = {}) {
+    const fake = await startFake(name, Object.assign({ steps, byCall: true, logBodies: true }, o.script || {}));
+    const px = await startProxy(name, fake, { tools: TOOLS, model: 'claude-haiku-5-5', usd: o.usd || 1 });
+    const work = path.join(TMP, name, 'work');
+    fs.mkdirSync(work, { recursive: true });
+    for (const [f, c] of Object.entries(o.files || {})) fs.writeFileSync(path.join(work, f), c);
+    const session = path.join(TMP, name, 'session.json');
+    if (o.session) fs.writeFileSync(session, JSON.stringify({ format: 'bbn-session/1', messages: o.session }));
+    if (o.sessionRaw) fs.writeFileSync(session, o.sessionRaw);
+    const env = Object.assign({}, process.env, {
+        BB_MODEL: 'claude-haiku-5-5', BB_BBN_BASE: `unix:${px.sock}`, BB_BBN_WORK: work, BB_BBN_SESSION: session, BB_BBN_RETRY_S: '0.01',
+        BB_RESUME: o.session ? '1' : '0', TMPDIR: path.join(TMP, name),
+    }, o.effort === null ? {} : { BB_EFFORT: o.effort || 'medium' }, o.env || {});
+    const child = cp.spawn(NODE, [BBN], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+    child.stdin.end(o.prompt || 'Do the task.');
+    let out = '', err = '';
+    child.stdout.on('data', (d) => { out += d; });
+    child.stderr.on('data', (d) => { err += d; });
+    const lines = () => out.split('\n').filter(Boolean).map((l) => JSON.parse(l));
+    const done = new Promise((r) => child.on('exit', (code, sig) => r({ code, sig })));
+    const t0 = Date.now();
+    const finish = async () => {
+        const r = await done;
+        const all = lines();
+        const messages = []; // the session, as the lane builds it from the message lines
+        for (const l of all) if (l.type === 'bbn' && l.event === 'message') messages[l.i] = l.message;
+        const tool = all.filter((l) => l.type === 'tool_use');
+        const end = all.find((l) => l.type === 'bbn' && l.event === 'turn-end');
+        const res = Object.assign(r, { ms: Date.now() - t0, lines: all, messages, tool, end, err, work, session, fake: fake.log(), ledger: px.ledger() });
+        px.stop(); fake.stop();
+        return res;
+    };
+    return { child, done, lines, finish, work, px, fake, session };
+}
+const run = async (name, steps, o) => (await start(name, steps, o)).finish();
+const mainReqs = (r) => r.fake.filter((x) => x.main);
+
+test('the harness is the pinned one: lane.json holds the hash of lanes/lib/neutral (change the harness, change the pin)', () => {
+    const lane = JSON.parse(fs.readFileSync(path.join(ROOT, 'lanes/api-key/neutral-claude/lane.json'), 'utf8'));
+    assert.strictEqual(lane.harness.name, version.NAME);
+    assert.strictEqual(lane.harness.version, version.VERSION);
+    assert.strictEqual(lane.harness.sha256, version.sha256(), 'run: node lanes/lib/neutral/version.js --pin lanes/api-key/neutral-claude/lane.json');
+    assert.deepStrictEqual(lane.tools, texts.TOOL_NAMES, 'the proxy lets through exactly the harness\'s five tools');
+    // the folder is only code and texts: nothing else is hashed or mounted in the box
+    assert.ok(fs.readdirSync(path.join(__dirname, '..', 'neutral')).every((f) => f.endsWith('.js')));
+});
+
+test('the tools: read_file, write_file and edit_file, with their errors', async () => {
+    const work = path.join(TMP, 'tools-files');
+    fs.mkdirSync(work, { recursive: true });
+    const t = new Tools({ work, tmp: work });
+    let r = await t.run('write_file', { path: 'a/b/c.txt', content: 'one\ntwo\nthree\nfour\n' }); // makes the folders
+    assert.strictEqual(r.isError, false);
+    assert.strictEqual(fs.readFileSync(path.join(work, 'a/b/c.txt'), 'utf8'), 'one\ntwo\nthree\nfour\n');
+    r = await t.run('read_file', { path: 'a/b/c.txt' });
+    assert.strictEqual(r.text, '     1\tone\n     2\ttwo\n     3\tthree\n     4\tfour');
+    r = await t.run('read_file', { path: path.join(work, 'a/b/c.txt'), offset: 2, limit: 2 }); // an absolute path works
+    assert.strictEqual(r.text, '     2\ttwo\n     3\tthree');
+    assert.strictEqual((await t.run('read_file', { path: 'a/b/c.txt', offset: 9 })).text, texts.NO_LINES);
+    r = await t.run('read_file', { path: 'nope.txt' });
+    assert.deepStrictEqual([r.text, r.isError], ['No file at nope.txt.', true]);
+    r = await t.run('read_file', { path: 'a' });
+    assert.match(r.text, /^The arguments are not valid: a is a folder, not a file\.$/);
+
+    r = await t.run('edit_file', { path: 'a/b/c.txt', old_text: 'two', new_text: '2' });
+    assert.deepStrictEqual([r.isError, fs.readFileSync(path.join(work, 'a/b/c.txt'), 'utf8')], [false, 'one\n2\nthree\nfour\n']);
+    r = await t.run('edit_file', { path: 'a/b/c.txt', old_text: 'zzz', new_text: 'x' });
+    assert.deepStrictEqual([r.text, r.isError], ['old_text was not found in a/b/c.txt.', true]);
+    fs.writeFileSync(path.join(work, 'm.txt'), 'x y x z x');
+    r = await t.run('edit_file', { path: 'm.txt', old_text: 'x', new_text: '$&' });
+    assert.deepStrictEqual([r.text, r.isError], ['old_text was found 3 times in m.txt. Give more context, or set replace_all.', true]);
+    assert.strictEqual(fs.readFileSync(path.join(work, 'm.txt'), 'utf8'), 'x y x z x', 'an edit that is refused changes nothing');
+    r = await t.run('edit_file', { path: 'm.txt', old_text: 'x', new_text: '$&', replace_all: true }); // $ is not a pattern here
+    assert.strictEqual(r.isError, false);
+    assert.strictEqual(fs.readFileSync(path.join(work, 'm.txt'), 'utf8'), '$& y $& z $&');
+    r = await t.run('edit_file', { path: 'gone.txt', old_text: 'a', new_text: 'b' });
+    assert.strictEqual(r.text, 'No file at gone.txt.');
+
+    // unknown tool, and arguments of the wrong shape
+    r = await t.run('web_search', { q: 1 });
+    assert.deepStrictEqual([r.text, r.isError], ['There is no tool named web_search. The tools are shell, read_file, write_file, edit_file and end_turn.', true]);
+    for (const [name, args, why] of [['shell', {}, 'command must be a string'], ['shell', { command: 'ls', timeout_s: 'x' }, 'timeout_s must be a number'], ['shell', { command: 'ls', timeout_s: 0 }, 'timeout_s must be more than 0'],
+        ['read_file', { path: 'a', offset: 0 }, 'offset must be 1 or more'], ['write_file', { path: 'a' }, 'content must be a string'], ['edit_file', { path: 'a', old_text: '', new_text: 'b' }, 'old_text is empty'],
+        ['edit_file', { path: 'a', old_text: 'b', new_text: 'b' }, 'old_text and new_text are the same'], ['shell', 'ls', 'the arguments are not an object']]) {
+        r = await t.run(name, args);
+        assert.deepStrictEqual([r.text, r.isError], [`The arguments are not valid: ${why}.`, true], `${name} ${JSON.stringify(args)}`);
+    }
+    // the tool log: the names the sheet's classifiers know, the paths as /work-style absolute
+    assert.deepStrictEqual(t.logLine('shell', { command: 'ls' }), { name: 'Bash', input: { command: 'ls' } });
+    assert.deepStrictEqual(t.logLine('edit_file', { path: 'tank.js' }), { name: 'Edit', input: { file_path: path.join(work, 'tank.js') } });
+    assert.strictEqual(t.logLine('end_turn', {}), null);
+});
+
+test('the tools: shell returns the exit code and both streams, cuts the middle of 30,000+ characters, and stops a long command with its children', async () => {
+    const work = path.join(TMP, 'tools-shell');
+    fs.mkdirSync(work, { recursive: true });
+    const t = new Tools({ work, tmp: work, env: Object.assign({}, process.env, { BB_BBN_SECRET: 'x', BB_MODEL: 'm', BB_ARENA_SOCKET: '/run/arena/arena.sock' }) });
+    let r = await t.run('shell', { command: 'echo out; echo err >&2; pwd' });
+    assert.strictEqual(r.text, `exit code: 0\nout\nerr\n${fs.realpathSync(work)}\n`, 'runs in the work folder');
+    assert.strictEqual(r.isError, false);
+    r = await t.run('shell', { command: 'echo bad; exit 3' });
+    assert.deepStrictEqual([r.text, r.isError], ['exit code: 3\nbad\n', true]);
+    r = await t.run('shell', { command: 'echo "[$BB_BBN_SECRET$BB_MODEL] $BB_ARENA_SOCKET"' });
+    assert.match(r.text, /\[\] \/run\/arena\/arena\.sock/, 'the harness\'s and the lane\'s settings are not in a command\'s environment, the arena\'s socket is');
+
+    // a 30k cut: the first and the last 15,000 characters, and the mark between
+    r = await t.run('shell', { command: 'head -c 100000 /dev/zero | tr "\\0" a; printf END' });
+    const body = r.text.slice('exit code: 0\n'.length);
+    assert.match(body, /^a{15000}\n\[\.\.\. \d+ characters cut \.\.\.\]\na+END$/);
+    const n = +/\[\.\.\. (\d+) characters cut/.exec(body)[1];
+    assert.strictEqual(n, 100003 - 30000, 'the mark counts the characters cut');
+    assert.strictEqual(cutMiddle('x'.repeat(30000)), 'x'.repeat(30000), 'exactly the cap is not cut');
+    assert.match(cutMiddle('x'.repeat(30001)), /\[\.\.\. 1 characters cut \.\.\.\]/);
+
+    // a command past its time: SIGTERM to its whole process group, the output so far, an error
+    const pidFile = path.join(work, 'pids');
+    const t0 = Date.now();
+    r = await t.run('shell', { command: `echo before; sleep 300 & echo $! > ${pidFile}; sleep 300`, timeout_s: 1 });
+    assert.ok(Date.now() - t0 < 4000, `stopped at its time (${Date.now() - t0} ms)`);
+    assert.deepStrictEqual([r.text, r.isError], ['The command ran for 1 s and was stopped.\nbefore\n', true]);
+    const child = +fs.readFileSync(pidFile, 'utf8');
+    await waitFor(() => !alive(child), 3000); // the child of the command is gone too
+
+    // a command that ignores SIGTERM is killed 5 s later (SIGKILL)
+    const t1 = Date.now();
+    r = await t.run('shell', { command: 'trap "" TERM; while :; do sleep 0.1; done', timeout_s: 1 });
+    assert.ok(Date.now() - t1 >= 1000 && r.isError, 'stopped');
+    await t.killAll();
+});
+
+test('the tools: `cmd > f 2>&1 &` returns at once, the job goes on, and the end of the turn stops it', async () => {
+    const work = path.join(TMP, 'tools-bg');
+    fs.mkdirSync(work, { recursive: true });
+    const t = new Tools({ work, tmp: work });
+    const t0 = Date.now();
+    const r = await t.run('shell', { command: '(sleep 0.8; echo late) > job.txt 2>&1 & echo started', timeout_s: 30 });
+    assert.ok(Date.now() - t0 < 700, `returned at once (${Date.now() - t0} ms)`);
+    assert.strictEqual(r.text, 'exit code: 0\nstarted\n');
+    await waitFor(() => fs.existsSync(path.join(work, 'job.txt')) && fs.readFileSync(path.join(work, 'job.txt'), 'utf8') === 'late\n', 3000); // it kept running
+    // a job still running at the end is stopped with the turn
+    await t.run('shell', { command: 'sleep 300 > /dev/null 2>&1 & echo $! > job.pid' });
+    const pid = +fs.readFileSync(path.join(work, 'job.pid'), 'utf8');
+    assert.ok(alive(pid));
+    await t.killAll();
+    await waitFor(() => !alive(pid), 2000);
+});
+
+test('the loop: every tool is called, end_turn ends the turn at once, and the request is the harness\'s own', async () => {
+    const r = await run('loop-all', [
+        { blocks: [{ type: 'thinking', thinking: 'plan', signature: 'SIG-1' }, { type: 'text', text: 'Start.' },
+            tc('write_file', { path: 'tank.js', content: 'let n = 1;\nlet m = 2;\n' }), sh('echo hi'), tc('read_file', { path: 'tank.js' }),
+            tc('edit_file', { path: 'tank.js', old_text: 'n = 1', new_text: 'n = 5' }), tc('edit_file', { path: 'tank.js', old_text: 'zzz', new_text: 'q' }), sh('false')] },
+        { blocks: [tc('end_turn', {}), sh('echo not-run > after.txt')] },
+    ], { files: { 'keep.txt': 'kept' } });
+    assert.strictEqual(r.code, 0, r.err);
+    assert.strictEqual(fs.readFileSync(path.join(r.work, 'tank.js'), 'utf8'), 'let n = 5;\nlet m = 2;\n');
+    assert.ok(!fs.existsSync(path.join(r.work, 'after.txt')), 'a call after end_turn in the same reply is not run');
+    assert.strictEqual(fs.readFileSync(path.join(r.work, 'keep.txt'), 'utf8'), 'kept');
+    assert.strictEqual(r.end.ended, 'end_turn');
+    assert.strictEqual(r.end.requests, 2);
+    assert.strictEqual(mainReqs(r).length, 2);
+    // the ledger: one request line per call, at the model and effort asked, with the thinking the harness sent
+    const reqs = r.ledger.filter((x) => x.type === 'request');
+    assert.strictEqual(reqs.length, 2);
+    assert.ok(reqs.every((x) => x.model === 'claude-haiku-5-5' && x.effort === 'medium' && x.thinkingSent === 'adaptive' && x.maxTokens === 64000));
+    assert.deepStrictEqual(r.ledger.filter((x) => x.type !== 'request'), []);
+    // the results of the first reply, as the second request carries them
+    const second = mainReqs(r)[1].body.messages;
+    assert.deepStrictEqual(second.map((m) => m.role), ['user', 'assistant', 'user']);
+    const results = second[2].content;
+    assert.deepStrictEqual(results.map((x) => x.type), Array(6).fill('tool_result'));
+    assert.deepStrictEqual(results.map((x) => !!x.is_error), [false, false, false, false, true, true]);
+    assert.match(results[0].content, /^Wrote tank\.js/);
+    assert.strictEqual(results[1].content, 'exit code: 0\nhi\n');
+    assert.strictEqual(results[2].content, '     1\tlet n = 1;\n     2\tlet m = 2;');
+    assert.match(results[3].content, /^Edited tank\.js \(1 replacement\)/);
+    assert.strictEqual(results[4].content, 'old_text was not found in tank.js.');
+    assert.strictEqual(results[5].content, 'exit code: 1');
+    assert.deepStrictEqual(results.map((x) => x.tool_use_id), second[1].content.filter((b) => b.type === 'tool_use').map((b) => b.id));
+    // the tool log: one line per call, after it ran, in the names the classifiers know; end_turn has none
+    assert.deepStrictEqual(r.tool.map((l) => [l.name, !!l.is_error]), [['Write', false], ['Bash', false], ['Read', false], ['Edit', false], ['Edit', true], ['Bash', true]]);
+    assert.strictEqual(r.tool[0].input.file_path, path.join(r.work, 'tank.js'));
+    assert.deepStrictEqual(r.tool[1].input, { command: 'echo hi' });
+});
+
+test('the request: the fixed texts, five plain tools, adaptive thinking and the effort, cache points on the system prompt and the last message', async () => {
+    const r = await run('req-shape', [{ tool: 'end_turn', input: {} }], { prompt: 'THE TASK TEXT' });
+    const body = mainReqs(r)[0].body;
+    assert.deepStrictEqual(body.system, [{ type: 'text', text: texts.SYSTEM, cache_control: { type: 'ephemeral' } }]);
+    assert.deepStrictEqual(body.tools.map((t) => t.name), texts.TOOL_NAMES);
+    assert.deepStrictEqual(body.tools, texts.TOOLS.map((t) => ({ name: t.name, description: t.description, input_schema: t.parameters })), 'one text for every provider: the adapter changes only the format');
+    assert.deepStrictEqual(body.thinking, { type: 'adaptive' });
+    assert.deepStrictEqual(body.output_config, { effort: 'medium' });
+    assert.strictEqual(body.max_tokens, 64000);
+    assert.strictEqual(body.stream, true);
+    for (const k of ['temperature', 'top_p', 'top_k']) assert.ok(!(k in body), `no ${k}`);
+    assert.deepStrictEqual(body.messages, [{ role: 'user', content: [{ type: 'text', text: 'THE TASK TEXT', cache_control: { type: 'ephemeral' } }] }]);
+    assert.strictEqual(mainReqs(r)[0].betaHeader, anthropic.BETAS.join(','));
+    assert.strictEqual(mainReqs(r)[0].authOk, true);
+    // the session itself holds no cache point
+    assert.deepStrictEqual(r.messages[0], { role: 'user', content: 'THE TASK TEXT' });
+    // no model name, vendor, date or scoring word in any text the harness adds
+    const all = [texts.SYSTEM, texts.NUDGE, texts.CONTINUE, texts.NOT_RUN, texts.ENDED, texts.NO_LINES, JSON.stringify(texts.TOOLS), JSON.stringify(texts.ERRORS.unknownTool('x'))].join('\n');
+    assert.strictEqual(/claude|anthropic|openai|gpt|opus|sonnet|haiku|fable|minimax|battle|bench|score|rating|2026|2027/i.exec(all), null);
+    // without an effort, none is sent
+    const r2 = await run('req-no-effort', [{ tool: 'end_turn', input: {} }], { effort: null });
+    assert.ok(!('output_config' in mainReqs(r2)[0].body));
+});
+
+test('a reply with no tool call gets one nudge; a second one in a row ends the turn, and a tool call in between starts the count again', async () => {
+    let r = await run('nudge-1', [{ text: 'Next I will run the series.' }, { text: 'Done.' }]);
+    assert.strictEqual(r.code, 0);
+    assert.strictEqual(r.end.ended, 'no-tool-reply');
+    assert.strictEqual(mainReqs(r).length, 2);
+    const last = mainReqs(r)[1].body.messages;
+    assert.deepStrictEqual(last.map((m) => m.role), ['user', 'assistant', 'user']);
+    assert.strictEqual(last[2].content[0].text, texts.NUDGE);
+    // text, nudge, a tool call, text, nudge again, text: ended
+    r = await run('nudge-2', [{ text: 'a' }, step(sh('echo x')), { text: 'b' }, { text: 'c' }]);
+    assert.strictEqual(r.end.ended, 'no-tool-reply');
+    assert.strictEqual(mainReqs(r).length, 4);
+    const users = mainReqs(r)[3].body.messages.filter((m) => m.role === 'user').map((m) => (typeof m.content === 'string' ? m.content : m.content.map((b) => b.text || '[result]').join('')));
+    assert.deepStrictEqual(users, ['Do the task.', texts.NUDGE, '[result]', texts.NUDGE]);
+});
+
+test('a reply cut by the output cap gets the fixed continue text, and a tool call cut in the middle is dropped', async () => {
+    const r = await run('max-tokens', [
+        { blocks: [{ type: 'text', text: 'Part of a long reply' }], stopReason: 'max_tokens' },
+        { blocks: [sh('echo ok'), { type: 'tool_use', name: 'write_file', input: { path: 'big.txt', content: 'x'.repeat(40) }, cut: true }], stopReason: 'max_tokens' },
+        { tool: 'end_turn', input: {} },
+    ]);
+    assert.strictEqual(r.end.ended, 'end_turn');
+    const q = mainReqs(r);
+    assert.strictEqual(q.length, 3);
+    assert.strictEqual(q[1].body.messages[2].content[0].text, texts.CONTINUE);
+    // the second reply: the complete call ran, the cut one is not in the session, and the continue text follows the result
+    const third = q[2].body.messages;
+    assert.deepStrictEqual(third[3].content.map((b) => b.type), ['tool_use']);
+    assert.deepStrictEqual(third[4].content.map((b) => b.type), ['tool_result', 'text']);
+    assert.strictEqual(third[4].content[1].text, texts.CONTINUE);
+    assert.ok(!fs.existsSync(path.join(r.work, 'big.txt')));
+    assert.strictEqual(r.ledger.filter((x) => x.type === 'max-tokens').length, 2, 'the proxy counted both');
+});
+
+test('SIGINT in the middle of a request ends the turn within 5 s, and the work stays', async () => {
+    const s = await start('sigint-request', [{ blocks: [tc('write_file', { path: 'tank.js', content: 'kept' })] }, { text: 'slow', delayMs: 60000 }]);
+    await waitFor(() => s.lines().some((l) => l.type === 'tool_use'));
+    await sleep(500); // the second request is on its way
+    const t0 = Date.now();
+    s.child.kill('SIGINT');
+    const r = await s.finish();
+    assert.ok(Date.now() - t0 < 5000, `ended ${Date.now() - t0} ms after SIGINT`);
+    assert.strictEqual(r.code, 0);
+    assert.strictEqual(r.end.ended, 'cut');
+    assert.strictEqual(fs.readFileSync(path.join(r.work, 'tank.js'), 'utf8'), 'kept');
+    // the session is closed: every tool call has its result
+    assert.deepStrictEqual(r.messages.map((m) => m.role), ['user', 'assistant', 'user']);
+});
+
+test('SIGINT in the middle of a command stops it and its children within 5 s, and the turn ends', async () => {
+    const work = path.join(TMP, 'sigint-command', 'work');
+    const s = await start('sigint-command', [{ blocks: [tc('write_file', { path: 'tank.js', content: 'kept' }), sh('sleep 300 & echo $! > child.pid; touch started; sleep 300')] }, { tool: 'end_turn', input: {} }]);
+    await waitFor(() => fs.existsSync(path.join(work, 'started')));
+    const t0 = Date.now();
+    s.child.kill('SIGINT');
+    const r = await s.finish();
+    assert.ok(Date.now() - t0 < 5000, `ended ${Date.now() - t0} ms after SIGINT`);
+    assert.strictEqual(r.end.ended, 'cut');
+    assert.strictEqual(mainReqs(r).length, 1, 'no new request after the cut');
+    assert.strictEqual(fs.readFileSync(path.join(r.work, 'tank.js'), 'utf8'), 'kept');
+    assert.ok(!alive(+fs.readFileSync(path.join(work, 'child.pid'), 'utf8')), 'the command\'s child is gone');
+    const res = r.messages[2].content;
+    assert.deepStrictEqual(res.map((x) => x.content.split('\n')[0]), [res[0].content.split('\n')[0], texts.ERRORS.stoppedAtEnd]);
+    assert.deepStrictEqual(r.tool.map((l) => [l.name, !!l.is_error]), [['Write', false], ['Bash', true]]);
+});
+
+test('a resume sends the old messages back as they were, thinking blocks with their signatures, then the new prompt', async () => {
+    const think = { type: 'thinking', thinking: 'let me think', signature: 'SIGNATURE-ABC' };
+    const first = await run('resume-1', [{ blocks: [think, { type: 'redacted_thinking', data: 'REDACTED-DATA' }, sh('echo one')] }, { blocks: [think, tc('end_turn', {})] }], { prompt: 'THE BUILD PROMPT' });
+    assert.strictEqual(first.end.ended, 'end_turn');
+    assert.deepStrictEqual(first.messages[1].content[0], think, 'the session keeps the thinking block as the provider sent it');
+    const second = await run('resume-2', [{ tool: 'end_turn', input: {} }], { session: first.messages, prompt: 'THE BREAK PROMPT' });
+    assert.strictEqual(second.code, 0);
+    assert.ok(second.lines.find((l) => l.event === 'start').resumed);
+    const sent = mainReqs(second)[0].body.messages;
+    // everything of the first turn, unchanged (the cache point is on the last message only), then the break message
+    assert.strictEqual(sent.length, first.messages.length + 1, 'the end_turn result closed the first turn; then the break message');
+    for (let i = 0; i < first.messages.length; i++) assert.deepStrictEqual(sent[i], first.messages[i], `message ${i}`);
+    assert.deepStrictEqual(sent[1].content[0], think);
+    assert.deepStrictEqual(sent[1].content[1], { type: 'redacted_thinking', data: 'REDACTED-DATA' });
+    assert.deepStrictEqual(sent[sent.length - 1].content, [{ type: 'text', text: 'THE BREAK PROMPT', cache_control: { type: 'ephemeral' } }]);
+    // the message lines of the second turn continue the numbering, so the lane can append them
+    const idx = second.lines.filter((l) => l.event === 'message').map((l) => l.i);
+    assert.strictEqual(idx[0], first.messages.length);
+    // a session that ends with a tool call nobody answered (a cut turn) is closed with the fixed text before the prompt
+    const open = first.messages.slice(0, 2);
+    const third = await run('resume-3', [{ tool: 'end_turn', input: {} }], { session: open, prompt: 'AGAIN' });
+    const s3 = mainReqs(third)[0].body.messages;
+    assert.strictEqual(s3.length, 4);
+    const fix = s3[2].content.filter((b) => b.type === 'tool_result');
+    assert.deepStrictEqual(fix.map((b) => [b.content, b.is_error]), [[texts.NOT_RUN, true]]);
+    assert.strictEqual(s3[3].content[0].text, 'AGAIN');
+    // a resume with no session file starts a new one; a file that isn't a session is our side failing
+    const none = await run('resume-4', [{ tool: 'end_turn', input: {} }], { env: { BB_RESUME: '1' }, prompt: 'FRESH' });
+    assert.strictEqual(none.code, 0);
+    assert.strictEqual(mainReqs(none)[0].body.messages.length, 1);
+    const bad = await run('resume-5', [{ tool: 'end_turn', input: {} }], { env: { BB_RESUME: '1' }, sessionRaw: '{"nope": 1}' });
+    assert.strictEqual(bad.code, 75);
+    assert.match(JSON.stringify(bad.lines), /the session can't be read/);
+    assert.strictEqual(mainReqs(bad).length, 0, 'nothing was asked of the model');
+});
+
+test('a provider that fails 5 times in a row is a retry each time, and one more ends the turn as our side failing (75)', async () => {
+    const fail = { status: 529, body: { type: 'error', error: { type: 'overloaded_error', message: 'busy' } } };
+    let r = await run('fail-6', Array(8).fill(fail));
+    assert.strictEqual(r.code, 75);
+    assert.strictEqual(r.end.ended, 'infra');
+    assert.strictEqual(mainReqs(r).length, 6, 'the first try and five retries');
+    assert.strictEqual(r.ledger.filter((x) => x.type === 'upstream-error').length, 6);
+    assert.strictEqual(r.lines.filter((l) => l.event === 'retry').length, 6);
+    // a provider that recovers: the turn goes on, and nothing is lost
+    r = await run('fail-recover', [fail, { status: 429 }, { tool: 'end_turn', input: {} }]);
+    assert.strictEqual(r.code, 0);
+    assert.strictEqual(r.end.ended, 'end_turn');
+    assert.strictEqual(r.ledger.filter((x) => x.type === 'request').length, 1);
+    assert.deepStrictEqual(r.messages.map((m) => m.role), ['user', 'assistant', 'user'], 'a failed request leaves nothing in the session');
+    // an error inside a 200 stream is the provider failing too (and a context that is too long is the request's own)
+    r = await run('fail-sse', [{ sseError: { type: 'overloaded_error', message: 'busy' } }, { tool: 'end_turn', input: {} }]);
+    assert.strictEqual(r.end.ended, 'end_turn');
+    assert.strictEqual(mainReqs(r).length, 2);
+    r = await run('fail-own', [{ sseError: { type: 'invalid_request_error', message: 'prompt is too long' } }, { tool: 'end_turn', input: {} }]);
+    assert.strictEqual(r.code, 0);
+    assert.strictEqual(r.end.ended, 'request-refused');
+    assert.strictEqual(mainReqs(r).length, 1);
+});
+
+test('the money limit and the proxy\'s refusals end the turn; a refused login is our side failing', async () => {
+    // a ledger whose limit is reached after the first request: the proxy refuses, and the turn ends (exit 0: the runner reads the ledger)
+    const r = await run('limit', [step(sh('echo a')), step(sh('echo b')), { tool: 'end_turn', input: {} }], { usd: 0.0001 });
+    assert.strictEqual(r.code, 0);
+    assert.strictEqual(r.end.ended, 'limit');
+    assert.deepStrictEqual(r.ledger.map((x) => x.type), ['request', 'limit']);
+    // the fake refusing the login: the proxy writes an infra line, and bbn ends with 75
+    const bad = await run('login', [{ tool: 'end_turn', input: {} }], { script: { tokenSha256: 'not-the-token' } });
+    assert.strictEqual(bad.code, 75);
+    assert.ok(bad.ledger.some((x) => x.type === 'infra'));
+});
+
+test('the proxy refuses anything but the harness\'s five tools: a request with another tool name never reaches the model', async () => {
+    const fake = await startFake('tools-off-list', { steps: [{ text: 'x' }], byCall: true });
+    const px = await startProxy('tools-off-list', fake, { tools: TOOLS, model: 'claude-haiku-5-5' });
+    const { call, msg, tool } = require('./helpers');
+    assert.strictEqual((await call(px.sock, msg({ tools: texts.TOOL_NAMES.map(tool) }))).status, 200);
+    assert.strictEqual((await call(px.sock, msg({ tools: [tool('shell'), tool('Bash')] }))).status, 400);
+    px.stop(); fake.stop();
+});
+
+test('the lane\'s session file: line i sets message i, a half-written last line is skipped', () => {
+    const dir = path.join(TMP, 'session-file');
+    fs.mkdirSync(path.join(dir, 'session'), { recursive: true });
+    process.env.BB_LANE_DIR = path.join(ROOT, 'lanes/api-key/neutral-claude');
+    process.env.BB_STATE = dir;
+    const nt = require('../neutral-turn');
+    fs.writeFileSync(path.join(dir, 'session', 'messages.jsonl'), [{ i: 0, message: { role: 'user', content: 'a' } }, { i: 1, message: { role: 'assistant', content: [] } }, { i: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'changed' }] } }]
+        .map((x) => JSON.stringify(x)).join('\n') + '\n{"i":2,"mess');
+    const m = nt.readMessages();
+    assert.strictEqual(m.length, 2);
+    assert.strictEqual(m[1].content[0].text, 'changed');
+    assert.strictEqual(JSON.parse(nt.sessionText(m)).format, 'bbn-session/1');
+});
+
+// the version of Claude Code's request and ours: the beta flags are copied from the request Claude Code 2.1.300 made (the
+// lane tests' fake log), the ones this harness needs: thinking between tool calls, the effort level, the thinking count
+test('the beta flags are a subset of the ones the pinned Claude Code sends', () => {
+    const known = ['interleaved-thinking-2025-05-14', 'thinking-token-count-2026-05-13', 'context-management-2025-06-27', 'prompt-caching-scope-2026-01-05', 'claude-code-20250219',
+        'per-turn-control-2026-07-01', 'mid-conversation-tool-changes-2026-07-01', 'effort-2025-11-24', 'thinking-display-updates-2026-08-18'];
+    assert.ok(anthropic.BETAS.every((b) => known.includes(b)));
+});

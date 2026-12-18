@@ -8,7 +8,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
-const { writeHostFile } = require('../hostfile');
+const { writeHostFile, readHostFile } = require('../hostfile');
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'bb-hostfile-'));
 
@@ -66,4 +66,24 @@ test('.claude swapped for a link between the check and the open: refused, and th
   } finally { hooks.beforeOpen = null; }
   writeHostFile(home, 'x/y.txt', 'fine');
   assert.strictEqual(fs.readFileSync(path.join(home, 'x/y.txt'), 'utf8'), 'fine');
+});
+
+test('a read takes a plain file only: a link, a FIFO or a path out of the folder is refused, and a missing file is null', () => {
+  const home = tmp();
+  const host = tmp();
+  fs.writeFileSync(path.join(host, 'secret.txt'), 'HOST FILE');
+  assert.strictEqual(readHostFile(home, '.bbn/session.json'), null);
+  writeHostFile(home, '.bbn/session.json', 'mine');
+  assert.strictEqual(readHostFile(home, '.bbn/session.json').toString(), 'mine');
+  fs.rmSync(path.join(home, '.bbn/session.json'));
+  fs.symlinkSync(path.join(host, 'secret.txt'), path.join(home, '.bbn/session.json'));
+  assert.throws(() => readHostFile(home, '.bbn/session.json'), /\.bbn\/session\.json: is a symbolic link/);
+  fs.rmSync(path.join(home, '.bbn/session.json'));
+  cp.execFileSync('mkfifo', [path.join(home, '.bbn/session.json')]);
+  assert.throws(() => readHostFile(home, '.bbn/session.json'), /is a FIFO/);
+  fs.rmSync(path.join(home, '.bbn'), { recursive: true });
+  fs.symlinkSync(host, path.join(home, '.bbn'));
+  assert.throws(() => readHostFile(home, '.bbn/secret.txt'), /symbolic link on the way/);
+  assert.throws(() => readHostFile(home, '../x'), /leaves the folder/);
+  assert.throws(() => readHostFile(home, '/etc/passwd'), /absolute/);
 });

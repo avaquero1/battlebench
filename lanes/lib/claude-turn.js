@@ -248,4 +248,4 @@ function run(login) {
     });
 }
 
-module.exports = { run, expand, laneCfg, modelEnv, loginBoxEnv, proxyModelArgs };
+module.exports = { run, expand, laneCfg, modelEnv, loginBoxEnv, proxyModelArgs, descendants };

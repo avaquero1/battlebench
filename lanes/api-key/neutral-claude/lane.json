@@ -1,0 +1,14 @@
+{
+ "format": "bb1-lane/1",
+ "kind": "api-key",
+ "name": "neutral-claude",
+ "note": "Claude models through the Battle Bench neutral harness (bbn, lanes/lib/neutral), on the user's own API key (ANTHROPIC_API_KEY at run time), behind the per-turn proxy (lanes/lib/proxy.js). The same loop, prompt and five tools for every model.",
+ "launch": "launch.sh",
+ "models": ["claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"],
+ "secret_env": ["ANTHROPIC_API_KEY"],
+ "harness": { "name": "bbn", "version": "1", "sha256": "976d65be8e4508cbdf05535a763585c4050e9fc139427149b823554ae08a8076" },
+ "protocol": "anthropic",
+ "tools": ["shell", "read_file", "write_file", "edit_file", "end_turn"],
+ "bridgePort": 8377,
+ "upstream": "https://api.anthropic.com"
+}

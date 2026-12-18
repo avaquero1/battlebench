@@ -23,6 +23,9 @@
    "cli": null,
    "upstream": "https://api.anthropic.com"
   },
+  "api-key/neutral-claude": {
+   "upstream": "https://api.anthropic.com"
+  },
   "plan/claude": {
    "cli": null,
    "token_file": null,
