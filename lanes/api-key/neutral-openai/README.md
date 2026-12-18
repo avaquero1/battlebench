@@ -27,9 +27,16 @@ Tokens, cost and the reported model are counted by the proxy as for Codex (`lib/
 
 ## Where bbn differs from Codex
 
-Codex's side is measured in `api-key/codex/README.md` (the real 0.178.0 against `lib/test/fake-responses.js`). bbn's side is
-measured by the dry run (`tests/neutral_dry.rs`, `a_dry_match_between_the_neutral_harness_on_both_protocols`): the first
-request's compact JSON body is 5,674 bytes, with `gpt-6.3-astra` at `medium`.
+Both sides are measured in one match: `tests/neutral_dry.rs`, `a_dry_match_between_codex_and_the_neutral_harness` (12-18),
+the real Codex 0.178.0 (`api-key/codex`) against bbn (`api-key/neutral-openai`), both `gpt-6.3-astra` at `medium`, each on
+its own `lib/test/fake-responses.js` playing the same scripted turns (every reply starts with a reasoning item). Codex's
+tools and prompt are also in `api-key/codex/README.md`. The fakes' request logs are in `evidence/codex-dry/`.
+
+| Request size (compact JSON body) | Codex 0.178.0 | bbn 1 |
+|---|---|---|
+| First request of the build | 38,354 bytes (prompt and tools 36,864) | 5,674 bytes (6.8 times less) |
+| Last request (break 2, request 19) | 55,891 bytes | 19,129 bytes |
+| Requests for the same 19 scripted replies | 19, every one a model turn: no request of its own (no model list, no compaction at this size) | 19 |
 
 | | Codex 0.178.0 (`api-key/codex`) | bbn 1 (`api-key/neutral-openai`) |
 |---|---|---|
@@ -38,14 +45,18 @@ request's compact JSON body is 5,674 bytes, with `gpt-6.3-astra` at `medium`.
 | Instructions | A long "You are Codex, an agent based on GPT-6" message (about 21 KB before the task) with a personality, a commentary rule and a writing style | `instructions` of 359 characters, the same five lines as on the Messages protocol |
 | Sandbox | Its own turned off (the box is the sandbox); its prompt says "Network access is enabled", which the box contradicts | The box only; the prompt says there is no network |
 | Transport | Streamed HTTP (`supports_websockets = false`) | Streamed HTTP |
-| Request | Codex's own: `reasoning.effort` from the lane's map | `store: false`, `include: ["reasoning.encrypted_content"]`, `reasoning: {effort, summary: "auto"}`, `max_output_tokens` 64,000, `tool_choice: "auto"`, no other field |
-| Reasoning | Codex's own handling (not measured here) | Every reasoning item of a reply goes back unchanged (also after a break) |
-| Headers | Codex's own (not measured here) | `authorization` and the plain ones only |
+| Request | `store: false`, `include: ["reasoning.encrypted_content"]`, `reasoning: {effort, context: "all_turns"}`, `text: {verbosity: "low"}`, `parallel_tool_calls: false`, `tool_choice: "auto"`, **`prompt_cache_key`** (its thread id, the same in every break), `client_metadata` (thread, turn and installation ids, the sandbox mode, the effort). No `instructions`, no `tools` field (its tools are an `additional_tools` input item) and no `max_output_tokens` | `store: false`, `include: ["reasoning.encrypted_content"]`, `reasoning: {effort, summary: "auto"}`, `max_output_tokens` 64,000, `tool_choice: "auto"`, no other field |
+| Reasoning | Every reasoning item of a reply goes back unchanged, in order, also after a break (`exec resume`) | Every reasoning item of a reply goes back unchanged (also after a break) |
+| Headers | `authorization`, the plain ones, and `originator`, `session-id`, `thread-id`, `x-client-request-id`, `x-codex-beta-features`, `x-codex-exclude`, `x-codex-exclude-stream-fields`, `x-codex-turn-metadata`, `x-codex-window-id`, `x-openai-internal-codex-responses-lite` | `authorization` and the plain ones only |
 | When the turn ends | When a reply has no tool call | `end_turn`; two replies with no call in a row (the first gets a fixed nudge) |
 | Long sessions | Codex compacts on its own: one more request with its compaction prompt, which the proxy marks in the ledger (`codex exec --json` prints no event for it) | The trim, past 160,000 tokens |
 | Resume | `codex exec resume <thread id>` | The conversation kept outside the box |
 
-The dry run's OpenAI side played the same scripted turns as the Messages side through the Responses adapter: 19 requests,
+**For a live run (not measurable on a fake):** Codex sends `prompt_cache_key` and bbn does not, so on the real API the two
+may get different cache hits for the same conversation, and so a different cost: a harness difference to name in the report,
+not a fault. Codex also asks for `verbosity: "low"`; bbn leaves the model's default.
+
+The N5 dry run's OpenAI side played the same scripted turns as the Messages side through the Responses adapter: 19 requests,
 every one with the test key as `authorization`, effort `medium`, the five tools and a reasoning item back in each later
 request.
 
