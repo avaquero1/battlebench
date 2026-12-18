@@ -246,8 +246,8 @@ fn nothing_is_fetched_and_the_page_is_small() {
 /// The sheet of a fixed match, as it was made when this test was written: the stand-in against `still` (seed 7), with a
 /// fixed start and end time, one clock for each side and one machine description. A change to the sheet (src/sheet.rs,
 /// viewer/sheet.*) changes this on purpose; then take the new hashes from the failure message.
-const FIXTURE_JSON_SHA256: &str = "07188bff79dd80281ac8a98315d78ae510251d492e7f7095b6dfab0b0b6b4edd";
-const FIXTURE_PAGE_SHA256: &str = "c0c2905168f75c8f6163882eee4010c10f5ad0a441d5a61a3d64c35b5725ea52";
+const FIXTURE_JSON_SHA256: &str = "4e1cea35d32f3127b71926801c8386795276d507761c54c1e432d3f400ecd96e";
+const FIXTURE_PAGE_SHA256: &str = "9cb3e7193a62c48c73485e320a61947afc3c5534d106e3f0850398bbec8e446e";
 
 #[test]
 fn the_sheet_of_a_fixed_match_is_as_it_was() {
@@ -398,6 +398,11 @@ fn a_note_over_the_cap_is_kept_and_flagged() {
     assert_eq!(n["text"], note.trim());
     let page = std::fs::read_to_string(views.join("long-note-sheet.html")).unwrap();
     assert!(page.contains("over 80 words") && page.contains("word90"));
+    // the tale of the tape prints each side's flags: the flagged side's line, "none" for the side with no flag (a house bot has none to show)
+    let tape = page.split("<h2>Tale of the tape</h2>").nth(1).unwrap().split("</section>").next().unwrap();
+    assert!(tape.contains("<span class=\"flag\">break-1: the note is over 80 words (90)</span>"), "{tape}");
+    assert_eq!(d["sides"]["A"]["flags"], res["sides"]["A"]["flags"], "the sheet's data carries the flags too");
+    assert!(tape.contains(">Flags<"), "the row has its glossary name");
 }
 
 #[test]
