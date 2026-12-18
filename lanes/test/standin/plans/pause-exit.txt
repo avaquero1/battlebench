@@ -1,0 +1,2 @@
+# Exits at once on a provider limit in the build, then works (tests/hook.rs).
+build main pause-exit

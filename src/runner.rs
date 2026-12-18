@@ -969,6 +969,35 @@ impl Runner {
                     return Ok(false);
                 }
             }
+            // a plan limit the lane exited on before a poll saw it while it ran (Codex ends its turn ~0.1 s after the
+            // 429, so a runner slowed by load can miss it): the same hold or pause, not the end of the turn
+            if cut.is_none() && t.sum.plan_limits > t.plan_limit_seen {
+                t.plan_limit_seen = t.sum.plan_limits;
+                let pl = t.sum.plan_limit.clone().unwrap_or_default();
+                if pl["hold"] == true {
+                    let why = format!("the plan's usage window ({})", pl["why"].as_str().unwrap_or("the lane's proxy saw it"));
+                    let _ = std::fs::OpenOptions::new().append(true).open(self.ledger_of(t)).and_then(|mut f| writeln!(f, "{}", json!({"type": "pause-start", "t": iso_now(), "why": format!("hold: {why}")})));
+                    self.log(&format!("side {} {}: pause (hold: the lane exited on the plan's window)", SIDE_NAMES[t.slot], t.phase));
+                    self.lane_hold.get_or_insert((why, pl["reset_unix"].as_f64()));
+                    t.paused = Some((Instant::now(), None, "hold".into()));
+                    return Ok(false);
+                }
+                self.pauses += 1;
+                if self.pauses > self.deal.max_pauses {
+                    t.ended = Some("window-out".into());
+                    t.limits_hit.push("window-out".into());
+                    self.hand_in(t);
+                    return self.finish(t);
+                }
+                let why = "a provider usage limit (the lane exited on it)";
+                let _ = std::fs::OpenOptions::new().append(true).open(self.ledger_of(t)).and_then(|mut f| writeln!(f, "{}", json!({"type": "pause-start", "t": iso_now(), "why": why})));
+                self.log(&format!("side {} {}: pause ({why})", SIDE_NAMES[t.slot], t.phase));
+                t.pause_follow = false;
+                let at = pl["reset_unix"].as_f64().or(Some(now_unix() + self.deal.meter_every_s));
+                let hookwait = self.hook.is_some() && self.sides[t.slot].lane.as_ref().is_some_and(Lane::plan);
+                t.paused = Some((Instant::now(), if hookwait { None } else { at }, "provider usage limit".into()));
+                return Ok(false);
+            }
             if let Some(what) = t.sum.host_refused.last().cloned() {
                 // the lane couldn't write the CLI's settings or session into home/ because of what the side left there:
                 // the side's own failure (review #2), not a void. Every later launch would meet it too: the turn ends here.

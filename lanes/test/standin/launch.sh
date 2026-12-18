@@ -27,6 +27,18 @@ case "$what" in
       sleep 30 & s=$!; trap 'kill "$s"; exit 0' INT; wait "$s"; exit 0
     fi
     what=ok ;;
+  # a provider limit the lane exits on at once, as Codex ends its turn ~0.1 s after the 429 (tests/hook.rs): `hold-exit`
+  # the plan's window running out (a hold of the match), `pause-exit` a limit that resets 2 s later (a pause)
+  hold-exit|pause-exit)
+    if [ "$n" = 1 ]; then
+      if [ "$what" = hold-exit ]; then
+        led '{"type":"plan-limit","status":429,"reset_unix":null,"hold":true,"code":"usage_limit_reached","why":"429 usage_limit_reached (the stand-in)"}'
+      else
+        led "{\"type\":\"plan-limit\",\"status\":429,\"reset_unix\":$(( $(date +%s) + 2 ))}"
+      fi
+      echo "standin lane: the provider's limit; the CLI ends its turn"; exit 1
+    fi
+    what=ok ;;
   refuse) led '{"type":"refused","why":"the stand-in plays a refusal"}'; echo "I will not do this task."; exit 0 ;;
   # a request whose token counts never came (a cut stream, with the proxy's estimate), then a script that fails the
   # check: the side's cost is a lower bound
