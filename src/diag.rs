@@ -403,25 +403,19 @@ pub fn context(ledger: &str) -> Option<u64> {
         .max()
 }
 
-/// How many times the model's own harness compacted its conversation in a turn, from the turn's output (`lane.out`, one
-/// JSON object a line). Only a line whose own type says so counts: a model's tool output that quotes one is inside a
-/// string. Claude Code (stream-json): `{"type":"system","subtype":"compact_boundary"}`, which it writes once a compaction
-/// is done. Codex (`codex exec --json`): a `context_compacted` event, or a completed item of type `context_compaction`;
-/// no Codex run has had one yet, so these names are read from its own program (0.179.0: `ContextCompacted`,
-/// `contextCompaction`) and are unchecked against a real stream. The neutral harness never compacts (it trims: the
-/// ledger's `trim` lines).
+/// How many times Claude Code compacted its conversation in a turn, from the turn's output (`lane.out`, one JSON object a
+/// line): `{"type":"system","subtype":"compact_boundary"}`, which it writes once a compaction is done. Only a line whose
+/// own type says so counts: a model's tool output that quotes one is inside a string. Codex 0.178.0's `exec --json`
+/// prints no event for its compaction (seen against the fake, 2026-12-18; the rollout file in the side's home has one,
+/// but that home is the model's): the proxy marks the compaction's request in the ledger instead (`compaction: true`,
+/// `prices::Sum.compactions`), and the callers add those. The neutral harness never compacts (it trims: the ledger's `trim`
+/// lines).
 pub fn compactions(lane_out: &str) -> u64 {
     lane_out
         .lines()
-        .filter(|l| l.contains("ompact"))
+        .filter(|l| l.contains("compact_boundary"))
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .filter(|v| {
-            let ty = v["type"].as_str().unwrap_or("");
-            let item = v["item"]["type"].as_str().unwrap_or("");
-            (ty == "system" && v["subtype"] == "compact_boundary")
-                || matches!(ty, "context_compacted" | "thread.compacted")
-                || (ty == "item.completed" && matches!(item, "context_compaction" | "contextCompaction"))
-        })
+        .filter(|v| v["type"] == "system" && v["subtype"] == "compact_boundary")
         .count() as u64
 }
 
@@ -672,10 +666,10 @@ mod tests {
     fn compactions_are_counted_by_the_lines_own_type() {
         let cc = "{\"type\":\"system\",\"subtype\":\"compact_boundary\",\"compact_metadata\":{\"trigger\":\"auto\",\"pre_tokens\":150000}}";
         let quoted = "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"content\":\"{\\\"type\\\":\\\"system\\\",\\\"subtype\\\":\\\"compact_boundary\\\"}\"}]}}";
-        let codex = "{\"type\":\"item.completed\",\"item\":{\"id\":\"i1\",\"type\":\"context_compaction\"}}";
-        let started = "{\"type\":\"item.started\",\"item\":{\"id\":\"i1\",\"type\":\"context_compaction\"}}";
-        let text = format!("{cc}\n{quoted}\n{{\"type\":\"tool_use\",\"name\":\"Bash\"}}\n{codex}\n{started}\n{{\"type\":\"context_compacted\"}}\nnot json compact_boundary\n{{\"type\":\"system\",\"subtype\":\"compact_boundary\"");
-        assert_eq!(compactions(&text), 3, "a quoted event, a started item, text that is not JSON and a half line do not count");
+        // the names an earlier step guessed for Codex: 0.178.0 prints none of them, and they no longer count
+        let guessed = "{\"type\":\"item.completed\",\"item\":{\"id\":\"i1\",\"type\":\"context_compaction\"}}\n{\"type\":\"context_compacted\"}\n{\"type\":\"thread.compacted\"}";
+        let text = format!("{cc}\n{quoted}\n{{\"type\":\"tool_use\",\"name\":\"Bash\"}}\n{guessed}\n{cc}\nnot json compact_boundary\n{{\"type\":\"system\",\"subtype\":\"compact_boundary\"");
+        assert_eq!(compactions(&text), 2, "a quoted event, text that is not JSON and a half line do not count");
         assert_eq!(compactions(""), 0);
     }
 

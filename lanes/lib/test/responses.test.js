@@ -46,6 +46,20 @@ test('responses: the model the response reports is the openai-model header, so a
     px.stop(); fake.stop();
 });
 
+test("responses: Codex's compaction request is marked in the ledger, and the others are not", async () => {
+    const login = keyLogin('compaction');
+    const fake = await fakeOf('compaction', [{ text: 'a' }, { text: 'b' }], { summary: 'the summary' });
+    const px = await proxyOf('compaction', fake, login);
+    assert.strictEqual((await post(px.sock, body())).status, 200);
+    const prompt = { type: 'message', role: 'user', content: [{ type: 'input_text', text: `${responses.COMPACTION_PROMPT} Create a handoff summary.` }] };
+    const b = body();
+    b.input.push(prompt);
+    assert.strictEqual((await post(px.sock, b)).status, 200);
+    assert.deepStrictEqual(px.ledger().filter((x) => x.type === 'request').map((x) => x.compaction), [undefined, true]);
+    assert.deepStrictEqual(fake.log().map((x) => x.compaction), [false, true], 'the fake answered it as a compaction too');
+    px.stop(); fake.stop();
+});
+
 test('responses: a request for another model is refused (off-model), and nothing reaches the upstream', async () => {
     const login = keyLogin('offmodel');
     const fake = await fakeOf('offmodel', [{ text: 'a' }]);
@@ -106,17 +120,41 @@ test('the box is given a config with a placeholder bearer and the side\'s model 
     assert.strictEqual(turn.effortFor(undefined), null);
 });
 
-test('the tool log: a command is a Bash line before it runs, a file change an Edit or Write line when it is done', () => {
+test('the tool log: a command or a file change is a line when it is done, with when it started and ended', () => {
     assert.strictEqual(turn.unwrap("/usr/bin/bash -lc 'echo hi && ls'"), 'echo hi && ls');
     assert.strictEqual(turn.unwrap("/usr/bin/bash -lc 'echo it'\\''s'"), "echo it's");
     assert.strictEqual(turn.unwrap('ls'), 'ls');
-    const start = { type: 'item.started', item: { type: 'command_execution', command: "/usr/bin/bash -lc 'arena check'", status: 'in_progress' } };
-    assert.deepStrictEqual(turn.toolLines(start), [{ type: 'tool_use', name: 'Bash', input: { command: 'arena check' } }]);
-    assert.deepStrictEqual(turn.toolLines({ type: 'item.completed', item: start.item }), []);
-    const fc = { type: 'item.completed', item: { type: 'file_change', status: 'completed', changes: [{ path: '/work/tank.js', kind: 'update' }, { path: '/work/notes/round-1.md', kind: 'add' }] } };
-    assert.deepStrictEqual(turn.toolLines(fc).map((x) => [x.name, x.input.file_path]), [['Edit', '/work/tank.js'], ['Write', '/work/notes/round-1.md']]);
-    assert.strictEqual(turn.toolLines({ type: 'item.completed', item: Object.assign({}, fc.item, { status: 'failed' }) })[0].is_error, true);
-    assert.deepStrictEqual(turn.toolLines({ type: 'item.completed', item: { type: 'agent_message', text: 'x' } }), []);
+    const log = turn.toolLog();
+    const cmd = { id: 'item_1', type: 'command_execution', command: "/usr/bin/bash -lc 'arena check'", status: 'in_progress' };
+    assert.deepStrictEqual(log.on({ type: 'item.started', item: cmd }, 'T1'), []);
+    assert.deepStrictEqual(log.on({ type: 'item.completed', item: Object.assign({}, cmd, { status: 'completed', exit_code: 0 }) }, 'T2'),
+        [{ type: 'tool_use', name: 'Bash', input: { command: 'arena check' }, s: 'T1', t: 'T2' }]);
+    // code mode: the `exec` tool call around the command is not a line
+    assert.deepStrictEqual(log.on({ type: 'item.started', item: { id: 'item_0', type: 'tool_call', tool: 'exec' } }, 'T0'), []);
+    assert.deepStrictEqual(log.on({ type: 'item.completed', item: { id: 'item_0', type: 'tool_call', tool: 'exec' } }, 'T3'), []);
+    const fc = { id: 'item_2', type: 'file_change', status: 'in_progress', changes: [{ path: '/work/tank.js', kind: 'update' }, { path: '/work/notes/round-1.md', kind: 'add' }] };
+    assert.deepStrictEqual(log.on({ type: 'item.started', item: fc }, 'T4'), []);
+    const done = log.on({ type: 'item.completed', item: Object.assign({}, fc, { status: 'completed' }) }, 'T5');
+    assert.deepStrictEqual(done.map((x) => [x.name, x.input.file_path, x.s, x.t, x.is_error]), [['Edit', '/work/tank.js', 'T4', 'T5', undefined], ['Write', '/work/notes/round-1.md', 'T4', 'T5', undefined]]);
+    const failed = log.on({ type: 'item.completed', item: Object.assign({}, fc, { id: 'item_3', status: 'failed' }) }, 'T6');
+    assert.deepStrictEqual(failed.map((x) => [x.is_error, x.s, x.t]), [[true, undefined, 'T6'], [true, undefined, 'T6']], 'a completed item with no start has no s');
+    assert.deepStrictEqual(log.on({ type: 'item.completed', item: { id: 'item_4', type: 'agent_message', text: 'x' } }, 'T7'), []);
+    assert.deepStrictEqual(log.end(), []);
+    // a command the cut ended: printed at the end, with its start and no end
+    log.on({ type: 'item.started', item: Object.assign({}, cmd, { id: 'item_5', command: "/usr/bin/bash -lc 'arena series --vs hunter'" }) }, 'T8');
+    log.on({ type: 'item.started', item: Object.assign({}, fc, { id: 'item_6' }) }, 'T9');
+    assert.deepStrictEqual(log.end(), [{ type: 'tool_use', name: 'Bash', input: { command: 'arena series --vs hunter' }, s: 'T8' }]);
+    assert.deepStrictEqual(log.end(), []);
+});
+
+test("Codex's compaction request is told from the others by its last input, the CLI's own prompt", () => {
+    const user = (text) => ({ type: 'message', role: 'user', content: [{ type: 'input_text', text }] });
+    const prompt = `${responses.COMPACTION_PROMPT} Create a handoff summary for another LLM that will resume the task.`;
+    assert.strictEqual(responses.isCompaction({ input: [user('do the thing'), user(prompt)] }), true);
+    assert.strictEqual(responses.isCompaction({ input: [user(prompt), user('do the thing')] }), false, 'only the last input');
+    assert.strictEqual(responses.isCompaction({ input: [user('x'), { type: 'custom_tool_call_output', call_id: 'c', output: [{ type: 'input_text', text: prompt }] }] }), false, 'a tool output that quotes it');
+    assert.strictEqual(responses.isCompaction({ input: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: prompt }] }] }), false, "the model's own text");
+    for (const j of [{}, { input: 'text' }, { input: [] }, { input: [null] }, { input: [{ type: 'message', role: 'user', content: 'x' }] }, null]) assert.strictEqual(responses.isCompaction(j), false);
 });
 
 /** Raw bytes to the proxy's socket (any body, any headers): what a model with a shell in the box can send. */

@@ -46,7 +46,7 @@ pub const GLOSSARY: &[(&str, &str, &str)] = &[
     ("flags", "Flags",
      "What result.json flagged on this side (its flags): a limit it hit, a script kept because the hand-in failed the check, a note over its cap, a session edited in the box, requests without token counts. One flag a line, as the runner wrote it; \"none\" when there is no flag. A flag is a fact about how the side's run went, not a penalty."),
     ("context", "Context",
-     "The size of the conversation sent with a request: input tokens, cached or not, as the proxy counted them in the ledger. Shown for the first and the last request of the build and of each break, with the number of requests. Compactions: Claude Code's or Codex's own summaries of the conversation, counted from their output. Trims: the neutral harness's rule that cuts old tool results to a stub (the ledger's trim lines). A side that was neither compacted nor trimmed saw its whole conversation every time."),
+     "The size of the conversation sent with a request: input tokens, cached or not, as the proxy counted them in the ledger. Shown for the first and the last request of the build and of each break, with the number of requests. Compactions: Claude Code's or Codex's own summaries of the conversation, counted from Claude Code's output and from the requests Codex makes for them. Trims: the neutral harness's rule that cuts old tool results to a stub (the ledger's trim lines). A side that was neither compacted nor trimmed saw its whole conversation every time."),
     ("shots", "Shots",
      "Shells the tank fired (rows of shells.csv with that owner)."),
     ("hits", "Hits",

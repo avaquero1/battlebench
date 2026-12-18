@@ -42,7 +42,7 @@ request's compact JSON body is 5,674 bytes, with `gpt-6.3-astra` at `medium`.
 | Reasoning | Codex's own handling (not measured here) | Every reasoning item of a reply goes back unchanged (also after a break) |
 | Headers | Codex's own (not measured here) | `authorization` and the plain ones only |
 | When the turn ends | When a reply has no tool call | `end_turn`; two replies with no call in a row (the first gets a fixed nudge) |
-| Long sessions | Codex compacts on its own (the event's name is not yet seen in a real stream) | The trim, past 160,000 tokens |
+| Long sessions | Codex compacts on its own: one more request with its compaction prompt, which the proxy marks in the ledger (`codex exec --json` prints no event for it) | The trim, past 160,000 tokens |
 | Resume | `codex exec resume <thread id>` | The conversation kept outside the box |
 
 The dry run's OpenAI side played the same scripted turns as the Messages side through the Responses adapter: 19 requests,

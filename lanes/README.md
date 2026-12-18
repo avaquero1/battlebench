@@ -108,7 +108,13 @@ neutral lane prints it when the call is done): `{"type":"tool_use","name":"Bash"
 `"input":{"file_path":"…"}`; add `"is_error":true` for a call that failed). Other lines are ignored. The stand-in
 (`test/standin`) writes this plain form. A line may add `"t"` (the ISO time the call ended) and `"r"` (the number of the
 request that asked for it; the calls of one reply share it): the neutral harness does, and the break story then times
-its calls as it does for Claude Code. A line with neither is counted but not timed.
+its calls as it does for Claude Code. Or `"s"` (the ISO time the call started) and `"t"`: the Codex lanes do, because
+Codex starts a command while the reply that asked for it still streams; the break story then times each call from its
+own start to its end, and the gaps between calls are thinking. A line with none of them is counted but not timed.
+
+A request line the proxy marks `"compaction": true` is Codex's own compaction (`lib/responses.js` `isCompaction`:
+`codex exec --json` prints no event for one); `result.json`'s phase row and the sheet add these to Claude Code's
+`compact_boundary` lines as the phase's `compactions`.
 
 ## Kinds
 

@@ -198,6 +198,8 @@ pub struct Call {
     /// Which model message asked for it (calls asked together share it).
     pub msg: usize,
     pub result_at: Option<f64>,
+    /// When the call started, for a lane that says so (Codex's `s`).
+    pub started_at: Option<f64>,
 }
 
 /// The tool calls of a lane's output, in order.
@@ -211,9 +213,11 @@ pub fn calls(text: &str) -> Vec<Call> {
         match v["type"].as_str() {
             Some("tool_use") => {
                 // a lane's plain line: one call per line. The neutral harness gives each the time the call ended (`t`) and the
-                // request that asked for it (`r`: the calls of one reply are one message); Codex's and older lines have neither
+                // request that asked for it (`r`: the calls of one reply are one message); Codex the time it started (`s`)
+                // and ended (`t`); older lines have none
                 let msg = v["r"].as_u64().map_or(1_000_000 + plain, |r| 2_000_000 + r as usize);
-                out.push(Call { name: v["name"].as_str().unwrap_or("").into(), input: v["input"].clone(), failed: v["is_error"] == true, msg, result_at: v["t"].as_str().and_then(parse_iso) });
+                let at = |k: &str| v[k].as_str().and_then(parse_iso);
+                out.push(Call { name: v["name"].as_str().unwrap_or("").into(), input: v["input"].clone(), failed: v["is_error"] == true, msg, result_at: at("t"), started_at: at("s") });
                 plain += 1;
             }
             Some("assistant") => {
@@ -230,7 +234,7 @@ pub fn calls(text: &str) -> Vec<Call> {
                     if !id.is_empty() {
                         by_id.insert(id, out.len());
                     }
-                    out.push(Call { name: b["name"].as_str().unwrap_or("").into(), input: b["input"].clone(), failed: false, msg, result_at: None });
+                    out.push(Call { name: b["name"].as_str().unwrap_or("").into(), input: b["input"].clone(), failed: false, msg, result_at: None, started_at: None });
                 }
             }
             Some("user") => {
@@ -714,8 +718,9 @@ fn active(a: f64, b: f64, stops: &[(f64, f64)]) -> f64 {
 }
 
 /// When a phase's clock was stopped: from each `pause-start` line of its ledger (a pause or a hold) to the runner's
-/// next `lane started` line for this side and phase (runner.log). A pause with no such line lasts its share of
-/// `paused_s` (the turn's own row).
+/// next `lane started` line for this side and phase (runner.log), a later second than the pause's (both logs give whole
+/// seconds, and the launch the pause cut often started in the same second). A pause with no such line lasts its share
+/// of `paused_s` (the turn's own row).
 pub fn stops(dir: &Path, slot: &str, phase: &str, ledger: &str, window: (Option<f64>, Option<f64>), paused_s: f64) -> Vec<(f64, f64)> {
     let inside = |t: f64| window.0.is_none_or(|s| t >= s - 1.0) && window.1.is_none_or(|u| t < u);
     let pauses: Vec<f64> = ledger.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).filter(|v| v["type"] == "pause-start").filter_map(|v| v["t"].as_str().and_then(parse_iso)).filter(|&t| inside(t)).collect();
@@ -730,7 +735,7 @@ pub fn stops(dir: &Path, slot: &str, phase: &str, ledger: &str, window: (Option<
         .filter(|(_, m)| (m.starts_with(&main) || m.starts_with(&retry)) && m.contains(": lane started"))
         .filter_map(|(at, _)| parse_iso(at))
         .collect();
-    let mut out: Vec<(f64, Option<f64>)> = pauses.iter().map(|&p| (p, starts.iter().copied().filter(|&s| s >= p).fold(None, |m: Option<f64>, s| Some(m.map_or(s, |m| m.min(s)))))).collect();
+    let mut out: Vec<(f64, Option<f64>)> = pauses.iter().map(|&p| (p, starts.iter().copied().filter(|&s| s > p).fold(None, |m: Option<f64>, s| Some(m.map_or(s, |m| m.min(s)))))).collect();
     let open = out.iter().filter(|o| o.1.is_none()).count();
     let known: f64 = out.iter().filter_map(|o| o.1.map(|e| e - o.0)).sum();
     let share = if open > 0 { (paused_s - known).max(0.0) / open as f64 } else { 0.0 };
@@ -740,6 +745,9 @@ pub fn stops(dir: &Path, slot: &str, phase: &str, ledger: &str, window: (Option<
 /// Times of each call: (thinking before it, its own time), from the ledger's request ends and the results' times, with
 /// the clock's stops taken out.
 fn times(calls: &[Call], requests: &[f64], start: Option<f64>, stops: &[(f64, f64)]) -> Vec<(Option<f64>, Option<f64>)> {
+    if calls.iter().any(|c| c.started_at.is_some()) {
+        return spans(calls, start, stops);
+    }
     let mut out = vec![(None, None); calls.len()];
     let mut boundary = start;
     let mut i = 0;
@@ -761,6 +769,27 @@ fn times(calls: &[Call], requests: &[f64], start: Option<f64>, stops: &[(f64, f6
             boundary = Some(p);
         }
         i = j + 1;
+    }
+    out
+}
+
+/// Times of each call for a lane that says when each call started and ended (Codex). Codex runs a command while the
+/// reply that asked for it is still streaming, so the requests' ends can't split thinking from tool time; the calls'
+/// own times do. In the order the calls started: the time since the last call ended (or the phase started) is
+/// thinking, a call's own time runs from its start (or from the end of a call it overlapped) to its end, so no second
+/// is counted twice. A call with no end (the cut came while it ran) is not timed.
+fn spans(calls: &[Call], start: Option<f64>, stops: &[(f64, f64)]) -> Vec<(Option<f64>, Option<f64>)> {
+    let mut out = vec![(None, None); calls.len()];
+    let mut timed: Vec<(usize, f64, f64)> = calls.iter().enumerate().filter_map(|(i, c)| Some((i, c.started_at?, c.result_at?))).collect();
+    timed.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let mut cursor = start;
+    for (i, s, r) in timed {
+        if let Some(c) = cursor.filter(|&c| s > c) {
+            out[i].0 = Some(active(c, s, stops));
+        }
+        let from = cursor.map_or(s, |c| c.max(s));
+        out[i].1 = Some(if r > from { active(from, r, stops) } else { 0.0 });
+        cursor = Some(cursor.map_or(r, |c| c.max(r)));
     }
     out
 }
@@ -824,12 +853,13 @@ pub fn phase(p: &PhaseIn) -> Value {
     let mut requests: Vec<f64> = lines.iter().filter(|v| v["type"] == "request").filter_map(|v| v["t"].as_str().and_then(parse_iso)).filter(|&q| mine(Some(q))).collect();
     requests.sort_by(f64::total_cmp);
     // the context at each of this turn's requests (input + cache read + cache write), in order, and what trimmed the
-    // conversation: the neutral harness's own `trim` lines in the ledger, Claude Code's compact boundaries in its output
+    // conversation: the neutral harness's own `trim` lines in the ledger, Claude Code's compact boundaries in its output,
+    // Codex's compaction requests (the proxy marks them in the ledger: `codex exec --json` prints nothing for one)
     // (a request line with no time, as a stand-in writes it, cannot be told from a retry's: it is this turn's)
     let mut contexts: Vec<(f64, u64)> = lines.iter().filter(|v| v["type"] == "request").filter(|v| v["tokens"].is_object()).map(|v| (v["t"].as_str().and_then(parse_iso), crate::diag::request_context(v))).filter(|(q, _)| q.is_none() || mine(*q)).map(|(q, c)| (q.unwrap_or(0.0), c)).collect();
     contexts.sort_by(|a, b| a.0.total_cmp(&b.0));
     let trims = lines.iter().filter(|v| v["type"] == "trim" && mine(v["t"].as_str().and_then(parse_iso))).count();
-    let compactions = crate::diag::compactions(&text);
+    let compactions = crate::diag::compactions(&text) + lines.iter().filter(|v| v["type"] == "request" && v["compaction"] == true && mine(v["t"].as_str().and_then(parse_iso))).count() as u64;
     let stops = stops(p.dir, p.slot, &phase_name, &ledger, (start, p.until), p.row["paused_s"].as_f64().unwrap_or(0.0));
     let cs = calls(&text);
     let tm = times(&cs, &requests, start, &stops);
@@ -1267,9 +1297,23 @@ mod tests {
 
     #[test]
     fn times_split_thinking_from_tool_time() {
-        let c = |msg, r| Call { name: "Bash".into(), input: json!({"command": "ls"}), failed: false, msg, result_at: Some(r) };
+        let c = |msg, r| Call { name: "Bash".into(), input: json!({"command": "ls"}), failed: false, msg, result_at: Some(r), started_at: None };
         let calls = vec![c(0, 12.0), c(1, 30.0), c(1, 31.0)];
         let t = times(&calls, &[10.0, 20.0, 40.0], Some(0.0), &[]);
         assert_eq!(t, vec![(Some(10.0), Some(2.0)), (Some(8.0), Some(10.0)), (None, Some(1.0))]);
+    }
+
+    #[test]
+    fn codex_calls_are_timed_by_their_own_start_and_end() {
+        let c = |s: Option<f64>, r: Option<f64>| Call { name: "Bash".into(), input: json!({"command": "ls"}), failed: false, msg: 0, result_at: r, started_at: s };
+        // the first command ends before its request does (Codex starts it mid-stream): the request ends are not used
+        let calls = vec![c(Some(10.0), Some(12.0)), c(Some(20.0), Some(30.0)), c(Some(25.0), Some(28.0)), c(Some(29.0), Some(35.0)), c(Some(50.0), None)];
+        let t = times(&calls, &[15.0, 40.0], Some(0.0), &[]);
+        assert_eq!(t, vec![(Some(10.0), Some(2.0)), (Some(8.0), Some(10.0)), (None, Some(0.0)), (None, Some(5.0)), (None, None)], "an overlapped second counts once; no end, no time");
+        // a pause inside a call or a gap is taken out
+        let t = times(&calls[..2], &[], Some(0.0), &[(21.0, 24.0), (13.0, 14.0)]);
+        assert_eq!(t, vec![(Some(10.0), Some(2.0)), (Some(7.0), Some(7.0))]);
+        // a phase with no known start: the first gap is not thinking
+        assert_eq!(times(&calls[..1], &[], None, &[]), vec![(None, Some(2.0))]);
     }
 }

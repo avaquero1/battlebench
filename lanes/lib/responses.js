@@ -141,9 +141,24 @@ function sseUsage() {
     };
 }
 
+/**
+ * Codex's compaction prompt (0.178.0, templates/compact/prompt.md): with a custom provider (the lanes' `bb`) Codex
+ * compacts on its own client, as a request like the others whose last input is this user message, and `codex exec
+ * --json` prints no event for it (seen against the fake, 2026-12-18). So the proxy marks the request.
+ */
+const COMPACTION_PROMPT = 'You are performing a CONTEXT CHECKPOINT COMPACTION.';
+
+/** Whether a request is Codex's compaction: its last input item is the CLI's own user message with the prompt. */
+function isCompaction(j) {
+    const input = Array.isArray(j && j.input) ? j.input : [];
+    const last = input[input.length - 1];
+    if (!isObj(last) || last.type !== 'message' || last.role !== 'user' || !Array.isArray(last.content)) return false;
+    return last.content.some((c) => isObj(c) && typeof c.text === 'string' && c.text.startsWith(COMPACTION_PROMPT));
+}
+
 /** What a non-stream (JSON) response says: its tokens, thinking tokens and model. */
 function jsonUsage(r) {
     return { tokens: tokensOf(r.usage), thinking: thinkingOf(r.usage), model: r.model || null };
 }
 
-module.exports = { CLIENT_TOOL_TYPES, parseBody, badShape, allTools, refuseBody, tokensOf, thinkingOf, errorOf, sseUsage, jsonUsage };
+module.exports = { CLIENT_TOOL_TYPES, COMPACTION_PROMPT, parseBody, badShape, allTools, refuseBody, isCompaction, tokensOf, thinkingOf, errorOf, sseUsage, jsonUsage };
