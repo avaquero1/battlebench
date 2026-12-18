@@ -59,6 +59,8 @@ case "$BB_DO" in
   faulty)  # a script with planned errors, a soft stop and a restart in each round
     run 'cp /opt/lane/faulty.js tank.js'
     run 'arena battle --vs still --map 3 | tail -1' ;;
+  big) # a tank.js over the sandbox's 256 KiB: the host copies no more than the limit (review #6)
+    { head -c 300000 /dev/zero | tr '\0' '/'; printf '\n'; cat example/tank.js; } > tank.js ;;
   bad) printf 'function tick(view) {\n  return { drive: 1 \n' > tank.js; arena check | head -1 ;;
   stall) printf '// stalled\n' >> tank.js; exec sleep 1000 ;;
   idle) exec sleep 1000 ;;

@@ -1,0 +1,3 @@
+# big: a tank.js over the size limit in the build; the retry fixes it (review #6)
+build main big
+build retry ok

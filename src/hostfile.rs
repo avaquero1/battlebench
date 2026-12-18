@@ -9,7 +9,13 @@
 //! then the open uses `O_NOFOLLOW` and `O_NONBLOCK`, and the opened file's real path (`/proc/self/fd`) must be the
 //! path asked for under `base`'s real path, so a folder swapped for a link between the check and the open is caught
 //! (a write that was caught this way may have created an empty file in the folder the link points to). The box does not
-//! run while the runner copies a hand-in or a round's records; the viewer may read a match that is still being played.
+//! run while the runner writes a round's records. It may still run while the runner copies a hand-in: at a cut the
+//! runner copies tank.js first and then sends SIGINT (design 4.5), so `copy_out` reads at most a set number of bytes.
+//! The viewer may read a match that is still being played.
+//!
+//! An error that `refuse` words (it has `REFUSED`) is what the side left in its folder: a link, a FIFO, a folder where a
+//! file goes, a file it made read-only. Any other error (the host's disk is full, a read of the host's own file failed)
+//! is the host's.
 
 use std::ffi::OsString;
 use std::fs::{File, Metadata, OpenOptions};
@@ -50,8 +56,29 @@ fn what(m: &Metadata) -> &'static str {
     }
 }
 
+/// In every refusal's text: `is_refusal` finds it.
+const REFUSED: &str = "(refused: the host takes only plain files and folders inside the folder)";
+
 fn refuse(rel: &Path, why: &str) -> String {
-    format!("{}: {why} (refused: the host takes only plain files and folders inside the folder)", rel.display())
+    format!("{}: {why} {REFUSED}", rel.display())
+}
+
+/// An error from the system on `rel`: a refusal when what the side left there can cause it (no permission, a read-only
+/// mount, a folder or a file in the wrong place, a link the open wouldn't follow, a FIFO with no reader), else the host's
+/// own error (no space, an I/O error, anything else).
+fn io_err(rel: &Path, e: &io::Error) -> String {
+    // EPERM ENOENT ENXIO EACCES EEXIST ENOTDIR EISDIR ETXTBSY EROFS ENOTEMPTY ELOOP
+    const SIDES: [i32; 11] = [1, 2, 6, 13, 17, 20, 21, 26, 30, 39, 40];
+    if e.raw_os_error().is_some_and(|n| SIDES.contains(&n)) {
+        refuse(rel, &e.to_string())
+    } else {
+        format!("{}: {e} (the host's error)", rel.display())
+    }
+}
+
+/// True when `err` (from this module) is a refusal: the side's doing, not the host's.
+pub fn is_refusal(err: &str) -> bool {
+    err.contains(REFUSED)
 }
 
 /// The names in `rel`, or why it isn't a path inside its base.
@@ -93,7 +120,7 @@ fn check(base: &Path, rel: &Path, want: Want) -> Result<(PathBuf, Option<Metadat
                 }
                 return Ok((p, None));
             }
-            Err(e) => return Err(refuse(&shown, &e.to_string())),
+            Err(e) => return Err(io_err(&shown, &e)),
         }
     }
     // rel is empty: the base itself
@@ -119,8 +146,8 @@ pub fn open_host_file(base: &Path, rel: impl AsRef<Path>) -> Result<File, String
     let rel = rel.as_ref();
     let (p, m) = check(base, rel, Want::File)?;
     let m = m.expect("a file that exists");
-    let f = OpenOptions::new().read(true).custom_flags(O_NOFOLLOW | O_NONBLOCK).open(&p).map_err(|e| refuse(rel, &e.to_string()))?;
-    let o = f.metadata().map_err(|e| refuse(rel, &e.to_string()))?;
+    let f = OpenOptions::new().read(true).custom_flags(O_NOFOLLOW | O_NONBLOCK).open(&p).map_err(|e| io_err(rel, &e))?;
+    let o = f.metadata().map_err(|e| io_err(rel, &e))?;
     if !o.is_file() || (o.dev(), o.ino()) != (m.dev(), m.ino()) {
         return Err(refuse(rel, "changed while it was opened"));
     }
@@ -132,7 +159,7 @@ pub fn open_host_file(base: &Path, rel: impl AsRef<Path>) -> Result<File, String
 pub fn read_host_text(base: &Path, rel: impl AsRef<Path>, max: u64) -> Result<String, String> {
     let rel = rel.as_ref();
     let mut s = vec![];
-    open_host_file(base, rel)?.take(max).read_to_end(&mut s).map_err(|e| refuse(rel, &e.to_string()))?;
+    open_host_file(base, rel)?.take(max).read_to_end(&mut s).map_err(|e| io_err(rel, &e))?;
     Ok(String::from_utf8_lossy(&s).into_owned())
 }
 
@@ -143,21 +170,21 @@ pub fn create_host_file(base: &Path, rel: impl AsRef<Path>) -> Result<File, Stri
     if m.is_none() {
         make_dirs(base, rel.parent().unwrap_or(Path::new("")))?;
     }
-    let f = OpenOptions::new().write(true).create(true).truncate(false).custom_flags(O_NOFOLLOW | O_NONBLOCK).open(&p).map_err(|e| refuse(rel, &e.to_string()))?;
-    let o = f.metadata().map_err(|e| refuse(rel, &e.to_string()))?;
+    let f = OpenOptions::new().write(true).create(true).truncate(false).custom_flags(O_NOFOLLOW | O_NONBLOCK).open(&p).map_err(|e| io_err(rel, &e))?;
+    let o = f.metadata().map_err(|e| io_err(rel, &e))?;
     if !o.is_file() {
         return Err(refuse(rel, "changed while it was opened"));
     }
     opened_here(&f, base, rel)?;
-    f.set_len(0).map_err(|e| refuse(rel, &e.to_string()))?;
+    f.set_len(0).map_err(|e| io_err(rel, &e))?;
     Ok(f)
 }
 
 /// The open file really is `rel` under `base`'s real path: no folder on the way turned into a link since the check.
 fn opened_here(f: &File, base: &Path, rel: &Path) -> Result<(), String> {
     use std::os::unix::io::AsRawFd;
-    let real = std::fs::read_link(format!("/proc/self/fd/{}", f.as_raw_fd())).map_err(|e| refuse(rel, &e.to_string()))?;
-    let mut want = std::fs::canonicalize(base).map_err(|e| refuse(rel, &e.to_string()))?;
+    let real = std::fs::read_link(format!("/proc/self/fd/{}", f.as_raw_fd())).map_err(|e| io_err(rel, &e))?;
+    let mut want = std::fs::canonicalize(base).map_err(|e| io_err(rel, &e))?;
     want.extend(names(rel)?);
     if real == want {
         Ok(())
@@ -170,7 +197,7 @@ fn opened_here(f: &File, base: &Path, rel: &Path) -> Result<(), String> {
 pub fn write_host_file(base: &Path, rel: impl AsRef<Path>, bytes: impl AsRef<[u8]>) -> Result<(), String> {
     use std::io::Write;
     let rel = rel.as_ref();
-    create_host_file(base, rel)?.write_all(bytes.as_ref()).map_err(|e| refuse(rel, &e.to_string()))
+    create_host_file(base, rel)?.write_all(bytes.as_ref()).map_err(|e| io_err(rel, &e))
 }
 
 /// Makes the folder `base/rel` and the ones before it. A part that exists must be a real folder.
@@ -186,7 +213,7 @@ pub fn make_dirs(base: &Path, rel: impl AsRef<Path>) -> Result<PathBuf, String> 
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                     check(base, at.strip_prefix(base).unwrap(), Want::Dir)?;
                 }
-                Err(e) => return Err(refuse(rel, &e.to_string())),
+                Err(e) => return Err(io_err(rel, &e)),
             }
         }
     }
@@ -198,16 +225,27 @@ pub fn copy_into(from: &Path, base: &Path, rel: impl AsRef<Path>) -> Result<(), 
     let rel = rel.as_ref();
     let mut src = File::open(from).map_err(|e| format!("{}: {e}", from.display()))?;
     let mut dst = create_host_file(base, rel)?;
-    io::copy(&mut src, &mut dst).map_err(|e| refuse(rel, &e.to_string()))?;
+    io::copy(&mut src, &mut dst).map_err(|e| io_err(rel, &e))?;
     Ok(())
 }
 
-/// Copies the host's file `base/rel` (a model's file) to `to`, a path of the host's own.
-pub fn copy_out(base: &Path, rel: impl AsRef<Path>, to: &Path) -> Result<(), String> {
-    let mut src = open_host_file(base, rel)?;
+/// What `copy_out` did.
+#[derive(Debug, PartialEq)]
+pub enum Copied {
+    /// The whole file.
+    All,
+    /// The file is over the limit, at least this many bytes: what was copied is only a part of it.
+    TooBig(u64),
+}
+
+/// Copies the host's file `base/rel` (a model's file) to `to`, a path of the host's own, reading at most `max + 1` bytes
+/// of it (the box may still be writing it).
+pub fn copy_out(base: &Path, rel: impl AsRef<Path>, to: &Path, max: u64) -> Result<Copied, String> {
+    let src = open_host_file(base, rel)?;
+    let len = src.metadata().map(|m| m.len()).unwrap_or(0);
     let mut dst = File::create(to).map_err(|e| format!("{}: {e}", to.display()))?;
-    io::copy(&mut src, &mut dst).map_err(|e| format!("{}: {e}", to.display()))?;
-    Ok(())
+    let n = io::copy(&mut src.take(max + 1), &mut dst).map_err(|e| format!("{}: {e}", to.display()))?;
+    Ok(if n > max || len > max { Copied::TooBig(n.max(len)) } else { Copied::All })
 }
 
 /// Copies the host's folder `from` to `base/rel`. A part of the source that is not a plain file or folder is refused too.
@@ -313,6 +351,31 @@ mod tests {
         assert!(make_dirs(&b, "work/rounds/1").is_err());
         assert_eq!(std::fs::read_to_string(outside.join("target.txt")).unwrap(), "ORIGINAL");
         assert_eq!(std::fs::read_dir(outside.join("dir")).unwrap().count(), 0, "nothing was written into the linked folder");
+    }
+
+    #[test]
+    fn copy_out_reads_at_most_the_limit() {
+        let b = tmp("copyout");
+        std::fs::write(b.join("small.js"), "12345").unwrap();
+        std::fs::write(b.join("big.js"), vec![b'x'; 5000]).unwrap();
+        assert_eq!(copy_out(&b, "small.js", &b.join("s.out"), 5).unwrap(), Copied::All);
+        assert_eq!(std::fs::read(b.join("s.out")).unwrap(), b"12345");
+        assert_eq!(copy_out(&b, "big.js", &b.join("b.out"), 100).unwrap(), Copied::TooBig(5000));
+        assert!(std::fs::metadata(b.join("b.out")).unwrap().len() <= 101, "no more than the limit and one byte was copied");
+    }
+
+    #[test]
+    fn a_refusal_is_told_from_the_hosts_own_error() {
+        let b = tmp("whose");
+        std::fs::create_dir_all(b.join("work")).unwrap();
+        symlink("/tmp", b.join("work/l")).unwrap();
+        assert!(is_refusal(&write_host_file(&b, "work/l/x", "x").unwrap_err()), "a link is the side's");
+        std::fs::write(b.join("work/ro.txt"), "x").unwrap();
+        std::fs::set_permissions(b.join("work/ro.txt"), std::os::unix::fs::PermissionsExt::from_mode(0o444)).unwrap();
+        assert!(is_refusal(&write_host_file(&b, "work/ro.txt", "y").unwrap_err()), "a read-only file is the side's");
+        let host = io_err(Path::new("work/a"), &io::Error::from_raw_os_error(28));
+        assert!(!is_refusal(&host) && host.contains("the host's error"), "a full disk is the host's: {host}");
+        assert!(!is_refusal(&io_err(Path::new("work/a"), &io::Error::from_raw_os_error(5))), "EIO is the host's");
     }
 
     #[test]

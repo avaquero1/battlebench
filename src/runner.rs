@@ -37,6 +37,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::boxes::{self, Config, ModelBox};
 use crate::hostfile;
+use crate::sandbox::Limits;
 use crate::prices::{sum_ledger, Prices, Sum};
 
 pub const SIDE_NAMES: [&str; 2] = ["A", "B"];
@@ -400,6 +401,8 @@ struct Turn {
     ended: Option<String>,
     limits_hit: Vec<String>,
     handed_in: Option<PathBuf>,
+    /// tank.js was over the sandbox's size limit (its size): not copied, and it fails the load check (design 4.7).
+    too_big: Option<u64>,
     check: Option<(bool, String)>,
     retry_check: Option<(bool, String)>,
     infra_seen: usize,
@@ -423,6 +426,9 @@ struct Side {
     phases: Vec<Value>,
     resumable: bool,
     kept_previous: Option<u32>,
+    /// The round whose records the host couldn't write into the side's `work/` because of what the side left there
+    /// (review #2): from the next round on the side plays with no script and has no break.
+    records_refused: Option<u32>,
     flags: Vec<String>,
     scripts: Vec<Value>,
 }
@@ -450,6 +456,10 @@ pub struct Runner {
     lane_hold: Option<(String, Option<f64>)>,
     /// 0 in the build, k in break k (for the time a hold's match has left).
     phase_no: u32,
+    /// The rounds played so far and the score, kept while the match plays, so a match that stops with an error still
+    /// has them in result.json (review #2).
+    rounds: Vec<Value>,
+    score: [u32; 2],
 }
 
 impl Runner {
@@ -554,12 +564,13 @@ impl Runner {
                 phases: vec![],
                 resumable: false,
                 kept_previous: None,
+                records_refused: None,
                 flags: vec![],
                 scripts: vec![],
             });
         }
         let pack_tank = std::fs::read(root.join("pack/tank.js")).map_err(|e| e.to_string())?;
-        Ok(Runner { root, cfg, exe, out, id, deal, prices, prices_file, sides, log, hook, secrets, pack_tank, pauses: 0, meter_at: Instant::now(), held: None, holds: vec![], lane_hold: None, phase_no: 0 })
+        Ok(Runner { root, cfg, exe, out, id, deal, prices, prices_file, sides, log, hook, secrets, pack_tank, pauses: 0, meter_at: Instant::now(), held: None, holds: vec![], lane_hold: None, phase_no: 0, rounds: vec![], score: [0, 0] })
     }
 
     fn rel(&self, p: &Path) -> String {
@@ -678,6 +689,11 @@ impl Runner {
         } else {
             c = Command::new(&self.exe);
         }
+        // a socket left from an earlier run in this folder would pass the wait before the new arena is up
+        match std::fs::remove_file(&sock) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("the arena of side {}: an old {}: {e}", SIDE_NAMES[i], sock.display())),
+            _ => {}
+        }
         c.args(["arena", "up", "--socket"]).arg(&sock).arg("--budget").arg(d.join("budget/budget.json")).args(["--threads", &threads]);
         let log = std::fs::File::create(d.join("logs/arena.log")).map_err(|e| e.to_string())?;
         c.stdout(log.try_clone().map_err(|e| e.to_string())?).stderr(log).stdin(Stdio::null());
@@ -747,6 +763,7 @@ impl Runner {
             ended: None,
             limits_hit: vec![],
             handed_in: None,
+            too_big: None,
             check: None,
             retry_check: None,
             infra_seen: 0,
@@ -847,8 +864,15 @@ impl Runner {
         let side = &self.sides[t.slot].dir;
         let name = format!("{}{}.js", t.phase, if t.kind == Kind::Retry { "-retry" } else { "" });
         let dst = side.join("handed-in").join(name);
-        t.handed_in = match hostfile::copy_out(side, "work/tank.js", &dst) {
-            Ok(()) => Some(dst),
+        t.too_big = None;
+        t.handed_in = match hostfile::copy_out(side, "work/tank.js", &dst, Limits::BB1.source_bytes as u64) {
+            Ok(hostfile::Copied::All) => Some(dst),
+            Ok(hostfile::Copied::TooBig(n)) => {
+                // over the limit: not copied whole and never read, and it fails the load check like any script that big
+                let _ = std::fs::remove_file(&dst);
+                t.too_big = Some(n);
+                None
+            }
             Err(e) => {
                 // a tank.js that is there but isn't a plain file (a link, a FIFO): nothing was read or written, and the
                 // turn failed with the reason (the side's failure, not the match's). Not there at all: the usual "no tank.js".
@@ -1074,6 +1098,7 @@ impl Runner {
         let res = match &t.handed_in {
             Some(f) if std::fs::read(f).ok().as_deref() == Some(&self.pack_tank[..]) => (false, "tank.js is still the pack's empty script".to_string()),
             Some(f) => self.load_check(f),
+            None if t.too_big.is_some() => (false, format!("tank.js is {} bytes; the limit is {}", t.too_big.unwrap(), Limits::BB1.source_bytes)),
             None => (false, refused_file.as_deref().map_or("there is no tank.js".to_string(), |r| format!("tank.js was not taken: {r}"))),
         };
         self.log(&format!("side {} {}{}: ended ({}); load check {}", SIDE_NAMES[t.slot], t.phase, if t.kind == Kind::Retry { " retry" } else { "" }, t.ended.as_deref().unwrap_or("?"), if res.0 { "ok" } else { "FAILED" }));
@@ -1093,7 +1118,7 @@ impl Runner {
             return Ok(true);
         }
         let failed_hard = t.ended.as_deref() == Some("void") || refused_file.is_some();
-        if t.kind == Kind::Main && !failed_hard && t.handed_in.is_some() && t.refused.is_none() {
+        if t.kind == Kind::Main && !failed_hard && (t.handed_in.is_some() || t.too_big.is_some()) && t.refused.is_none() {
             // one retry: the fixed message, 5 minutes, the phase's money left
             let err = first_error(&res.1);
             let mut vals = deal_words(&self.deal);
@@ -1102,6 +1127,9 @@ impl Runner {
             let mut r = self.new_turn(t.slot, &t.phase.clone(), Kind::Retry, prompt, self.deal.retry_s, t.limit_usd);
             r.resume = true;
             r.voids = t.voids;
+            // the retry reads the same ledger: the main turn's infra failures and plan limits were handled already
+            r.infra_seen = t.sum.infra.len();
+            r.plan_limit_seen = t.sum.plan_limits;
             r.check = t.check.clone();
             r.refused = t.refused.clone();
             *t = r;
@@ -1364,20 +1392,23 @@ impl Runner {
         let round = round_summary(k, self.deal.rounds, [score[order[0]], score[order[1]]], &battles);
         std::fs::write(dir.join("summary.json"), serde_json::to_string_pretty(&round).unwrap() + "\n").map_err(|e| e.to_string())?;
         std::fs::write(dir.join("summary.md"), round_md(&round, None)).map_err(|e| e.to_string())?;
-        // each model side's own view into its workspace, and its own script as scripts/round-k.js (design 4.4)
+        // each model side's own view into its workspace, and its own script as scripts/round-k.js (design 4.4). A write
+        // that what the side left in its work/ refused is the side's failure (review #2): it plays on with no script.
+        // Any other failed write is ours, and stops the match.
         for (slot, &i) in order.iter().enumerate() {
-            if self.sides[i].lane.is_none() {
+            if self.sides[i].lane.is_none() || self.sides[i].records_refused.is_some() {
                 continue;
             }
-            let (side, who) = (&self.sides[i].dir, SIDE_NAMES[i]);
-            hostfile::make_dirs(side, format!("work/rounds/{k}")).map_err(|e| format!("round {k}: side {who}'s records: {e}"))?;
-            for b in 1..=n {
-                hostfile::copy_tree_into(&dir.join(b.to_string()).join(crate::engine::SIDES[slot]), side, format!("work/rounds/{k}/{b}")).map_err(|e| format!("round {k}: side {who}'s records: {e}"))?;
+            if let Err(e) = self.deliver(k, &dir, &round, slot, i) {
+                if !hostfile::is_refusal(&e) {
+                    return Err(e);
+                }
+                let who = SIDE_NAMES[i];
+                let later = if k < self.deal.rounds { format!("; rounds {} to {} are played with no script for it, and it has no more breaks", k + 1, self.deal.rounds) } else { String::new() };
+                self.log(&format!("side {who}: round {k}'s records were refused: {e}{later}"));
+                self.sides[i].flags.push(format!("round {k}: records not delivered (the side's own failure): {e}{later}"));
+                self.sides[i].records_refused = Some(k);
             }
-            let mine = round_view(&round, slot);
-            hostfile::write_host_file(side, &format!("work/rounds/{k}/summary.json"), serde_json::to_string_pretty(&mine).unwrap() + "\n").map_err(|e| format!("round {k}: side {who}'s records: {e}"))?;
-            hostfile::write_host_file(side, &format!("work/rounds/{k}/summary.md"), round_md(&round, Some(slot))).map_err(|e| format!("round {k}: side {who}'s records: {e}"))?;
-            hostfile::copy_into(Path::new(self.sides[i].script.as_ref().unwrap()), side, format!("work/scripts/round-{k}.js")).map_err(|e| format!("round {k}: side {who}'s script: {e}"))?;
         }
         for &i in &order {
             let s = self.sides[i].script.clone().unwrap();
@@ -1388,7 +1419,29 @@ impl Runner {
             let from = if self.sides[i].lane.is_some() { self.rel(Path::new(&s)) } else { format!("house:{s}") };
             self.sides[i].scripts.push(json!({"round": k, "script": from, "sha256": sha}));
         }
+        // a side whose records were refused plays the pack's empty script from the next round on: its no-script rounds
+        for &i in &order {
+            if self.sides[i].records_refused == Some(k) {
+                let f = self.sides[i].dir.join("handed-in").join("no-script.js");
+                std::fs::create_dir_all(f.parent().unwrap()).and_then(|_| std::fs::write(&f, &self.pack_tank)).map_err(|e| format!("{}: {e}", f.display()))?;
+                self.sides[i].script = Some(f.to_string_lossy().to_string());
+            }
+        }
         Ok((round, order))
+    }
+
+    /// Writes round k's records and the side's script of the round into side `i`'s `work/` (`slot`: its tank in the round).
+    fn deliver(&self, k: u32, dir: &Path, round: &Value, slot: usize, i: usize) -> Result<(), String> {
+        let (side, who) = (&self.sides[i].dir, SIDE_NAMES[i]);
+        let rec = |e: String| format!("round {k}: side {who}'s records: {e}");
+        hostfile::make_dirs(side, format!("work/rounds/{k}")).map_err(rec)?;
+        for b in 1..=self.deal.battles {
+            hostfile::copy_tree_into(&dir.join(b.to_string()).join(crate::engine::SIDES[slot]), side, format!("work/rounds/{k}/{b}")).map_err(rec)?;
+        }
+        let mine = round_view(round, slot);
+        hostfile::write_host_file(side, &format!("work/rounds/{k}/summary.json"), serde_json::to_string_pretty(&mine).unwrap() + "\n").map_err(rec)?;
+        hostfile::write_host_file(side, &format!("work/rounds/{k}/summary.md"), round_md(round, Some(slot))).map_err(rec)?;
+        hostfile::copy_into(Path::new(self.sides[i].script.as_ref().unwrap()), side, format!("work/scripts/round-{k}.js")).map_err(|e| format!("round {k}: side {who}'s script: {e}"))
     }
 
     // ---- the match ---------------------------------------------------------------------------------------------
@@ -1430,7 +1483,9 @@ impl Runner {
             Ok(v) => v,
             Err(e) => {
                 self.log(&format!("the runner failed: {e}"));
-                let v = self.result(&[], [0, 0], Some(&e));
+                // the rounds played before the error and their score stay on the record (review #2)
+                let mut v = self.result(&self.rounds, self.score, Some(&e));
+                v["canary"] = json!(crate::record::CANARY);
                 std::fs::write(self.out.join("result.json"), serde_json::to_string_pretty(&v).unwrap() + "\n").map_err(|e| e.to_string())?;
                 self.write_sheet();
                 return Err(e);
@@ -1489,8 +1544,6 @@ impl Runner {
                 s.flags.push(format!("build: {l}"));
             }
         }
-        let mut rounds = vec![];
-        let mut score = [0u32; 2];
         if self.sides.iter().any(|s| s.script.is_none()) {
             // A side that handed in a playable script did its part: it completed, and the match is unrated because
             // of the other side. Without a label it would read as `void`, an infrastructure fault that voids the match.
@@ -1501,16 +1554,16 @@ impl Runner {
                     s.flags.push("not played: the other side had no playable script".into());
                 }
             }
-            let v = self.result(&rounds, score, None);
+            let v = self.result(&[], [0, 0], None);
             return self.write_result(v);
         }
         let break_t = std::fs::read_to_string(self.root.join("prompts/break.txt")).map_err(|e| e.to_string())?;
         let kept_t = std::fs::read_to_string(self.root.join("prompts/kept-previous.txt")).map_err(|e| e.to_string())?;
         for k in 1..=self.deal.rounds {
-            let (summary, order) = self.play_round(k, maps[k as usize - 1], seed, score)?;
+            let (summary, order) = self.play_round(k, maps[k as usize - 1], seed, self.score)?;
             let winner = summary["result"]["winner"].as_str().map(|w| if w == "west" { order[0] } else { order[1] });
             if let Some(w) = winner {
-                score[w] += 1;
+                self.score[w] += 1;
             }
             let ab = |v: &Value| json!({SIDE_NAMES[order[0]]: v["west"], SIDE_NAMES[order[1]]: v["east"]});
             let r = &summary["result"];
@@ -1535,7 +1588,7 @@ impl Runner {
                     })
                 })
                 .collect();
-            rounds.push(json!({
+            self.rounds.push(json!({
                 "round": k, "west": SIDE_NAMES[order[0]], "east": SIDE_NAMES[order[1]],
                 "winner": winner.map(|w| SIDE_NAMES[w]), "points": ab(&r["points"]),
                 "ticks": battles.iter().map(|b| b["ticks"].as_u64().unwrap_or(0)).sum::<u64>(),
@@ -1548,7 +1601,7 @@ impl Runner {
             let next_west = if (k + 1) % 2 == 1 { 0 } else { 1 };
             let mut turns = vec![];
             for i in 0..2 {
-                if self.sides[i].lane.is_none() {
+                if self.sides[i].lane.is_none() || self.sides[i].records_refused.is_some() {
                     continue;
                 }
                 let slot = order.iter().position(|&x| x == i).unwrap();
@@ -1561,8 +1614,8 @@ impl Runner {
                     &[
                         ("round", k.to_string()),
                         ("result", round_sentence(&summary, slot)),
-                        ("me", score[i].to_string()),
-                        ("enemy", score[1 - i].to_string()),
+                        ("me", self.score[i].to_string()),
+                        ("enemy", self.score[1 - i].to_string()),
                         ("next", (k + 1).to_string()),
                         ("next_side", if next_west == i { "west".into() } else { "east".into() }),
                         ("minutes", format!("{}", (self.deal.brk.0 / 60.0 * 10.0).round() / 10.0)),
@@ -1574,10 +1627,16 @@ impl Runner {
             let before: Vec<Option<String>> = self.sides.iter().map(|s| s.script.clone()).collect();
             self.phase_no = k;
             let turns = self.run_turns(turns)?;
+            let mut void = false;
             for t in &turns {
                 let s = &mut self.sides[t.slot];
                 let passed = t.check.as_ref().is_some_and(|c| c.0) || t.retry_check.as_ref().is_some_and(|c| c.0);
-                if !passed {
+                if t.ended.as_deref() == Some("void") {
+                    // our side failed past its resumes: the match is void (design 5.5) and stops here, with its rounds
+                    s.label = Some("void".into());
+                    s.flags.push(format!("break-{k}: our side failed past its resumes: the match is void, and rounds {} to {} were not played", k + 1, self.deal.rounds));
+                    void = true;
+                } else if !passed {
                     // the previous script plays; the model is told at the next break (design 4.7)
                     s.script = before[t.slot].clone();
                     s.kept_previous = Some(k + 1);
@@ -1593,13 +1652,17 @@ impl Runner {
                     }
                 }
             }
+            if void {
+                self.log(&format!("break-{k}: our side failed past its resumes: the match is void and stops"));
+                break;
+            }
         }
         for s in &mut self.sides {
             if s.label.is_none() {
                 s.label = Some("completed".into());
             }
         }
-        let v = self.result(&rounds, score, None);
+        let v = self.result(&self.rounds, self.score, None);
         self.write_result(v)
     }
 
@@ -1672,7 +1735,7 @@ impl Runner {
         } else {
             "rated"
         };
-        let winner = if rounds.is_empty() {
+        let winner = if rounds.is_empty() || label == "void" {
             Value::Null
         } else if score[0] > score[1] {
             json!("A")
@@ -1823,9 +1886,9 @@ pub fn cgroup_limits(pid: u32) -> Value {
 /// in a scope first; on a loaded machine (load 11 on 12 threads) that took longer than the 20 s this used to be.
 const ARENA_START_S: f64 = 120.0;
 
-/// Waits until `sock` exists, for at most `limit`. A process that has exited is reported at once, with its status and the
-/// end of its log; one that is still running when the time is up is reported with the time and the machine's load, so a
-/// slow machine and a broken arena read differently.
+/// Waits until the arena accepts a connection on `sock`, for at most `limit`. A process that has exited is reported at
+/// once, with its status and the end of its log; one that is still running when the time is up is reported with the time
+/// and the machine's load, so a slow machine and a broken arena read differently.
 pub fn wait_for_socket(sock: &Path, child: &mut Child, log: &Path, limit: Duration) -> Result<(), String> {
     let t0 = Instant::now();
     let tail = || {
@@ -1833,7 +1896,8 @@ pub fn wait_for_socket(sock: &Path, child: &mut Child, log: &Path, limit: Durati
         let lines: Vec<&str> = text.lines().rev().take(5).collect();
         if lines.is_empty() { "its log is empty".to_string() } else { format!("the end of its log: {}", lines.into_iter().rev().collect::<Vec<_>>().join(" | ")) }
     };
-    while !sock.exists() {
+    // up = the arena accepts a connection: a path that is there (an old socket, a file) is not enough
+    while !accepts(sock) {
         if let Ok(Some(st)) = child.try_wait() {
             return Err(format!("it exited with {st} before it made its socket; {}", tail()));
         }
@@ -1844,6 +1908,16 @@ pub fn wait_for_socket(sock: &Path, child: &mut Child, log: &Path, limit: Durati
         std::thread::sleep(Duration::from_millis(50));
     }
     Ok(())
+}
+
+/// Whether a listener accepts connections on `sock`. A socket's path may be at most 107 bytes, and a match folder's can be
+/// longer (`.../matches/<id>/sides/A/arena/arena.sock`; the arena itself binds it as /run/arena/arena.sock in its box),
+/// so the connect goes through the folder's open descriptor: `/proc/self/fd/<n>/arena.sock`.
+fn accepts(sock: &Path) -> bool {
+    use std::os::unix::io::AsRawFd;
+    let (Some(dir), Some(name)) = (sock.parent(), sock.file_name()) else { return false };
+    let Ok(d) = std::fs::File::open(if dir.as_os_str().is_empty() { Path::new(".") } else { dir }) else { return false };
+    std::os::unix::net::UnixStream::connect(Path::new(&format!("/proc/self/fd/{}", d.as_raw_fd())).join(name)).is_ok()
 }
 
 /// How long a hold from a lane waits for the plan's window when neither the provider nor a hook says when it has room.

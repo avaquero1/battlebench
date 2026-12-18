@@ -41,7 +41,7 @@ fn play(a: &str, name: &str, host: &Path) -> (PathBuf, Value) {
         .env_remove("BB_HOOK")
         .output()
         .unwrap();
-    // a match the runner can't go on with (a refused file in a round) exits non-zero, with its void result.json
+    // a match the runner can't go on with exits non-zero, with its void result.json
     let r = std::fs::read_to_string(out.join("result.json")).unwrap_or_else(|e| panic!("no result.json ({e}): {}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)));
     let r = serde_json::from_str(&r).unwrap();
     (out, r)
@@ -119,12 +119,37 @@ fn a_linked_tank_js_in_a_break_keeps_the_previous_script_and_the_match_is_rated(
     assert!(!out.join("sides/A/handed-in/break-2.js").exists(), "nothing was copied from the linked file");
 }
 
+/// A side that broke the host's write into its own work/ after round `k` (review #2, the lead's call in decisions.md):
+/// its own failure, not the match's. The rounds up to k keep their score, the later rounds are played with no script
+/// for the side (the pack's empty tank.js) and it has no more breaks, and the match is rated.
+fn assert_records_refused(out: &Path, r: &Value, k: u64, what: &str) {
+    assert_eq!(r["label"], "rated", "{r:#}");
+    assert!(r["error"].is_null(), "{r:#}");
+    assert_eq!(r["sides"]["A"]["label"], "completed", "{r:#}");
+    let rounds = r["rounds"].as_array().unwrap();
+    assert_eq!(rounds.len(), 5, "every round is played: {r:#}");
+    let won = |s: &str| rounds.iter().filter(|x| x["winner"] == s).count() as u64;
+    assert_eq!((r["score"]["A"].as_u64(), r["score"]["B"].as_u64()), (Some(won("A")), Some(won("B"))), "{r:#}");
+    let flags = r["sides"]["A"]["flags"].to_string();
+    assert!(flags.contains(&format!("round {k}: records not delivered (the side's own failure)")) && flags.contains(what) && flags.contains("symbolic link"), "{flags}");
+    let pack = std::fs::read(repo().join("pack/tank.js")).unwrap();
+    for s in r["sides"]["A"]["scripts"].as_array().unwrap() {
+        let later = s["round"].as_u64().unwrap() > k;
+        assert_eq!(s["script"].as_str().unwrap().ends_with("no-script.js"), later, "{s}");
+        if later {
+            assert_eq!(std::fs::read(out.join(s["script"].as_str().unwrap())).unwrap(), pack, "a no-script round plays the pack's empty script");
+        }
+    }
+    let phases: Vec<String> = r["sides"]["A"]["phases"].as_array().unwrap().iter().map(|p| p["phase"].as_str().unwrap().to_string()).collect();
+    assert!(phases.iter().all(|p| p == "build" || p["break-".len()..].parse::<u64>().unwrap() < k), "no break after round {k}: {phases:?}");
+    assert!(r["sides"]["B"]["phases"].as_array().unwrap().iter().any(|p| p["phase"] == "break-4"), "the other side plays on with its breaks");
+}
+
 #[test]
 fn round_records_are_not_written_into_a_linked_folder() {
     let host = target("rounds-link");
     let (out, r) = play("evil-rounds", "rounds-link", &host);
-    assert_eq!(r["label"], "void", "{r:#}");
-    assert!(r["error"].as_str().unwrap().contains("work/rounds/1") && r["error"].as_str().unwrap().contains("symbolic link"), "{}", r["error"]);
+    assert_records_refused(&out, &r, 1, "work/rounds/1");
     assert_eq!(std::fs::read_to_string(host.join("dir/summary.md")).unwrap(), "ORIGINAL-SUMMARY-CANARY-33cc\n", "the host folder's file is as it was");
     assert_eq!(std::fs::read_dir(host.join("dir")).unwrap().count(), 1, "no record was written into the host folder");
     assert!(out.join("rounds/1/summary.json").is_file(), "the round itself was played and recorded in the match folder");
@@ -133,9 +158,8 @@ fn round_records_are_not_written_into_a_linked_folder() {
 #[test]
 fn a_linked_script_slot_does_not_overwrite_the_host_file() {
     let host = target("script-link");
-    let (_out, r) = play("evil-script", "script-link", &host);
-    assert_eq!(r["label"], "void", "{r:#}");
-    assert!(r["error"].as_str().unwrap().contains("work/scripts/round-2.js") && r["error"].as_str().unwrap().contains("symbolic link"), "{}", r["error"]);
+    let (out, r) = play("evil-script", "script-link", &host);
+    assert_records_refused(&out, &r, 2, "work/scripts/round-2.js");
     assert_eq!(std::fs::read_to_string(host.join("overwrite-me.txt")).unwrap(), "ORIGINAL-OVERWRITE-TARGET-CANARY-71aa\n", "the host file is as it was");
 }
 

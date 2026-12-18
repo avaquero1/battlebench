@@ -7,7 +7,7 @@ use std::process::Command;
 
 use std::sync::Mutex;
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 fn repo() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -218,6 +218,60 @@ fn a_side_that_built_a_script_is_not_voided_by_the_other_side_failing() {
         let flags = r["sides"][kept]["flags"].to_string();
         assert!(flags.contains("not played"), "{flags}");
     }
+}
+
+#[test]
+fn a_break_that_fails_on_our_side_past_its_resumes_voids_the_match_and_keeps_its_rounds() {
+    // Review #1, design 5.5: A's lane fails on our side three times in break 2 (the deal resumes it twice). The match is
+    // void and stops there: rounds 1 and 2 and their score stay on the record, rounds 3 to 5 are not played.
+    let (out, r) = play("test/standin:void-break", "house:still", "void-break");
+    assert_eq!(r["label"], "void", "{r:#}");
+    assert_eq!(r["sides"]["A"]["label"], "void", "{r:#}");
+    assert_eq!(r["sides"]["B"]["label"], "house", "{r:#}");
+    assert!(r["error"].is_null(), "{r:#}");
+    assert!(r["winner"].is_null(), "a void match has no winner: {r:#}");
+    let rounds = r["rounds"].as_array().unwrap();
+    assert_eq!(rounds.len(), 2, "{r:#}");
+    let won = |s: &str| rounds.iter().filter(|x| x["winner"] == s).count() as u64;
+    assert_eq!((r["score"]["A"].as_u64(), r["score"]["B"].as_u64()), (Some(won("A")), Some(won("B"))), "{r:#}");
+    let row = r["sides"]["A"]["phases"].as_array().unwrap().iter().find(|p| p["phase"] == "break-2").unwrap().clone();
+    assert_eq!((row["ended"].as_str(), row["voids"].as_u64(), row["launches"].as_u64()), (Some("void"), Some(3), Some(3)), "{row:#}");
+    let flags = r["sides"]["A"]["flags"].to_string();
+    assert!(flags.contains("break-2: our side failed past its resumes") && !flags.contains("kept the previous script"), "{flags}");
+    assert!(!out.join("rounds/3").exists() && !out.join("sides/A/phases/break-3").exists(), "nothing after break 2 was played");
+}
+
+#[test]
+fn a_retry_after_failures_on_our_side_gets_the_check_message_and_is_not_voided() {
+    // Review #13: the build fails on our side twice (both resumed), then hands in a script that fails the load check.
+    // The retry shares the build's ledger: it must not count the two old failures again (a third void would end it).
+    let (out, r) = play("test/standin:void-retry", "house:still", "void-retry");
+    let phases = r["sides"]["A"]["phases"].as_array().unwrap().clone();
+    let row = |turn: &str| phases.iter().find(|p| p["phase"] == "build" && p["turn"] == turn).unwrap().clone();
+    let (main, retry) = (row("main"), row("retry"));
+    assert_eq!((main["voids"].as_u64(), main["launches"].as_u64(), &main["check"]["ok"]), (Some(2), Some(3), &json!(false)), "{main:#}");
+    assert_eq!((retry["ended"].as_str(), retry["launches"].as_u64(), &retry["check"]["ok"]), (Some("turn-ended"), Some(1), &json!(true)), "{retry:#}");
+    assert_eq!(retry["voids"].as_u64(), Some(2), "the main turn's voids, and no new one: {retry:#}");
+    let prompt = std::fs::read_to_string(out.join("sides/A/phases/build-retry/prompt-1.txt")).unwrap();
+    assert!(prompt.starts_with("Your script failed the load check: "), "{prompt}");
+    assert!(!out.join("sides/A/phases/build-retry/prompt-2.txt").exists(), "the retry was launched once");
+    assert_eq!(r["label"], "rated", "{r:#}");
+    assert_eq!(r["rounds"].as_array().unwrap().len(), 5);
+}
+
+#[test]
+fn a_tank_js_over_the_size_limit_is_not_copied_and_fails_the_check() {
+    // Review #6: a hand-in over the sandbox's 256 KiB is copied no further than the limit, and fails the load check
+    // with the size, like any script that big. The retry fixes it.
+    let (out, r) = play("test/standin:big", "house:still", "big");
+    let phases = r["sides"]["A"]["phases"].as_array().unwrap().clone();
+    let main = phases.iter().find(|p| p["phase"] == "build" && p["turn"] == "main").unwrap();
+    let err = main["check"]["first_error"].as_str().unwrap_or("");
+    assert!(err.starts_with("tank.js is ") && err.ends_with("bytes; the limit is 262144"), "{main:#}");
+    assert!(main["handed_in"].is_null() && !out.join("sides/A/handed-in/build.js").exists(), "{main:#}");
+    let prompt = std::fs::read_to_string(out.join("sides/A/phases/build-retry/prompt-1.txt")).unwrap();
+    assert!(prompt.contains("the limit is 262144"), "{prompt}");
+    assert_eq!(r["label"], "rated", "{r:#}");
 }
 
 #[test]

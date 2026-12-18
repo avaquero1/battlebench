@@ -31,7 +31,10 @@ real charge is its share of the window (`result.json` sides' `window`).
 symbolic link, a FIFO or a device where the host expects a plain file. The host never follows one (`src/hostfile.rs`,
 `lanes/lib/hostfile.js`): a lane that writes into `$BB_SIDE/home` or `work` follows the same rule (the Claude lane ends the turn with 75 when it is refused). The
 runner takes `work/tank.js` only as a plain file (a link there fails the side like a missing tank.js: the match is unrated and the other side completed, with the reason in `check.txt` and the
-flags), and refuses to write a round's records or script into a link (the match is void, with the reason).
+flags), and refuses to write a round's records or script into a link. A refused write (a link, a file the side made
+read-only, a folder where a file goes) is that side's failure: it plays the later rounds with no script and has no more
+breaks, the rounds already played keep their score, and the match stays rated. A write that fails for the host's own
+reason (a full disk) stops the match as void, with the rounds played so far and their score in `result.json`.
 
 ## The tool log
 
