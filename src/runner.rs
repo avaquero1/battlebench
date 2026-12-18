@@ -133,6 +133,13 @@ fn now_unix() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
 }
 
+/// Appends one JSON line to a file the lane writes too (its ledger), in one write. `writeln!` with a `Value` writes it
+/// in many small pieces, and a line the lane's proxy appended at the same moment could land inside it (a torn line,
+/// which every reader skips: a lost `pause-start` made a hold count as thinking).
+fn append_line(p: &Path, v: &Value) -> std::io::Result<()> {
+    std::fs::OpenOptions::new().append(true).open(p)?.write_all(format!("{v}\n").as_bytes())
+}
+
 pub(crate) fn iso_now() -> String {
     // UTC, seconds; no date crate: days from the epoch to y-m-d (the civil-from-days algorithm).
     let s = now_unix() as i64;
@@ -976,7 +983,7 @@ impl Runner {
                 let pl = t.sum.plan_limit.clone().unwrap_or_default();
                 if pl["hold"] == true {
                     let why = format!("the plan's usage window ({})", pl["why"].as_str().unwrap_or("the lane's proxy saw it"));
-                    let _ = std::fs::OpenOptions::new().append(true).open(self.ledger_of(t)).and_then(|mut f| writeln!(f, "{}", json!({"type": "pause-start", "t": iso_now(), "why": format!("hold: {why}")})));
+                    let _ = append_line(&self.ledger_of(t), &json!({"type": "pause-start", "t": iso_now(), "why": format!("hold: {why}")}));
                     self.log(&format!("side {} {}: pause (hold: the lane exited on the plan's window)", SIDE_NAMES[t.slot], t.phase));
                     self.lane_hold.get_or_insert((why, pl["reset_unix"].as_f64()));
                     t.paused = Some((Instant::now(), None, "hold".into()));
@@ -990,7 +997,7 @@ impl Runner {
                     return self.finish(t);
                 }
                 let why = "a provider usage limit (the lane exited on it)";
-                let _ = std::fs::OpenOptions::new().append(true).open(self.ledger_of(t)).and_then(|mut f| writeln!(f, "{}", json!({"type": "pause-start", "t": iso_now(), "why": why})));
+                let _ = append_line(&self.ledger_of(t), &json!({"type": "pause-start", "t": iso_now(), "why": why}));
                 self.log(&format!("side {} {}: pause ({why})", SIDE_NAMES[t.slot], t.phase));
                 t.pause_follow = false;
                 let at = pl["reset_unix"].as_f64().or(Some(now_unix() + self.deal.meter_every_s));
@@ -1087,7 +1094,7 @@ impl Runner {
             return;
         }
         t.pause_follow = false;
-        let _ = std::fs::OpenOptions::new().append(true).open(self.ledger_of(t)).and_then(|mut f| writeln!(f, "{}", json!({"type": "pause-start", "t": iso_now(), "why": why})));
+        let _ = append_line(&self.ledger_of(t), &json!({"type": "pause-start", "t": iso_now(), "why": why}));
         self.log(&format!("side {} {}: pause ({why})", SIDE_NAMES[t.slot], t.phase));
         self.cut(t, "pause");
     }
@@ -1101,7 +1108,7 @@ impl Runner {
         } else {
             for t in turns.iter_mut() {
                 if !t.done && t.paused.is_none() && t.cut.is_none() && t.child.is_some() {
-                    let _ = std::fs::OpenOptions::new().append(true).open(self.ledger_of(t)).and_then(|mut f| writeln!(f, "{}", json!({"type": "pause-start", "t": iso_now(), "why": "the other side's pause"})));
+                    let _ = append_line(&self.ledger_of(t), &json!({"type": "pause-start", "t": iso_now(), "why": "the other side's pause"}));
                     self.log(&format!("side {} {}: pause (the other side's pause: both clocks stop)", SIDE_NAMES[t.slot], t.phase));
                     t.pause_follow = true;
                     self.cut(t, "pause");
@@ -1338,7 +1345,7 @@ impl Runner {
                 t.paused = Some((Instant::now(), None, "hold".into()));
                 continue;
             }
-            let _ = std::fs::OpenOptions::new().append(true).open(self.ledger_of(t)).and_then(|mut f| writeln!(f, "{}", json!({"type": "pause-start", "t": iso_now(), "why": format!("hold: {why}")})));
+            let _ = append_line(&self.ledger_of(t), &json!({"type": "pause-start", "t": iso_now(), "why": format!("hold: {why}")}));
             // a pause being stopped becomes a hold when its lane exits (poll); a cut of the turn's own goes on
             if t.cut.is_none() {
                 self.log(&format!("side {} {}: pause (hold: both clocks stop)", SIDE_NAMES[t.slot], t.phase));
@@ -2184,4 +2191,35 @@ pub fn main(args: &[String]) -> Result<(), String> {
     println!("{}", summary_md(&v));
     println!("Match folder: {}", out.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The runner's ledger lines stay whole while another writer appends its own lines to the same file, as a lane's
+    /// proxy does (one write a line, Node's appendFileSync).
+    #[test]
+    fn a_ledger_line_is_never_torn_by_the_lanes_line() {
+        let p = std::env::temp_dir().join(format!("bb-runner-ledger-{}", std::process::id()));
+        std::fs::write(&p, "").unwrap();
+        let lane = {
+            let p = p.clone();
+            std::thread::spawn(move || {
+                for i in 0..3000 {
+                    let line = format!("{}\n", json!({"t": iso_now(), "type": "meter", "at": "end", "n": i}));
+                    std::fs::OpenOptions::new().append(true).open(&p).unwrap().write_all(line.as_bytes()).unwrap();
+                }
+            })
+        };
+        for i in 0..3000 {
+            append_line(&p, &json!({"type": "pause-start", "t": iso_now(), "why": format!("hold: the plan's usage window ({i})")})).unwrap();
+        }
+        lane.join().unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        let _ = std::fs::remove_file(&p);
+        let torn: Vec<&str> = text.lines().filter(|l| serde_json::from_str::<Value>(l).is_err()).collect();
+        assert!(torn.is_empty(), "{} torn lines, the first: {:?}", torn.len(), torn.first());
+        assert_eq!(text.lines().filter(|l| l.contains("pause-start")).count(), 3000);
+    }
 }
