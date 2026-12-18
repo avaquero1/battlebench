@@ -239,6 +239,18 @@ fn steps(extra: Option<Value>) -> Value {
     Value::Array(s)
 }
 
+/// The version the lane ran is the harness's own (lane-info.json), so the runner's mismatch flag has something to compare.
+fn check_version_ran(out: &Path) {
+    let result: Value = serde_json::from_str(&std::fs::read_to_string(out.join("result.json")).unwrap()).unwrap();
+    let a = &result["sides"]["A"];
+    let li: Value = serde_json::from_str(&std::fs::read_to_string(out.join("sides/A/lane/lane-info.json")).unwrap()).unwrap();
+    assert_eq!(li["version"], "1");
+    let h = &a["spec"]["harness"];
+    assert_eq!((h["version"].as_str(), h["seen"].as_str()), (Some("1"), Some("1")), "{h}");
+    let flags: Vec<&str> = a["flags"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(!flags.iter().any(|f| f.starts_with("harness:")), "the lane ran the version it declares: {flags:?}");
+}
+
 /// The tool log: each plain line says when the call ended (`t`) and which request asked for it (`r`), so the break story times the calls.
 fn check_tool_times(out: &Path) {
     let side = out.join("sides/A");
@@ -287,6 +299,7 @@ fn a_match_on_the_neutral_lane_plays_end_to_end() {
     let li: Value = serde_json::from_str(&std::fs::read_to_string(side.join("lane/lane-info.json")).unwrap()).unwrap();
     let pinned: Value = serde_json::from_str(&std::fs::read_to_string(repo().join("lanes/api-key/neutral-claude/lane.json")).unwrap()).unwrap();
     assert_eq!(li["harness"], pinned["harness"], "the lane records the harness it ran, as pinned");
+    check_version_ran(&r.out);
     check_tool_times(&r.out);
     assert_eq!(li["login"], "env");
     assert_eq!(li["loginSha256"].as_str().unwrap(), &hex(&Sha256::digest(secret.as_bytes()))[..12]);
@@ -378,6 +391,7 @@ fn a_match_on_the_neutral_openai_lane_plays_end_to_end() {
     let li: Value = serde_json::from_str(&std::fs::read_to_string(side.join("lane/lane-info.json")).unwrap()).unwrap();
     let pinned: Value = serde_json::from_str(&std::fs::read_to_string(repo().join("lanes/api-key/neutral-openai/lane.json")).unwrap()).unwrap();
     assert_eq!(li["harness"], pinned["harness"]);
+    check_version_ran(&r.out);
     check_tool_times(&r.out);
     assert_eq!((li["protocol"].as_str(), li["login"].as_str()), (Some("responses"), Some("env")));
     assert_eq!(li["effort"], json!({"asked": "low", "sent": "low"}));
