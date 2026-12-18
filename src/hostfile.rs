@@ -27,6 +27,10 @@ use std::path::{Component, Path, PathBuf};
 const O_NOFOLLOW: i32 = 0o100000;
 #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
 const O_NOFOLLOW: i32 = 0o400000;
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+const O_DIRECTORY: i32 = 0o40000;
+#[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
+const O_DIRECTORY: i32 = 0o200000;
 const O_NONBLOCK: i32 = 0o4000;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -163,6 +167,24 @@ pub fn read_host_text(base: &Path, rel: impl AsRef<Path>, max: u64) -> Result<St
     Ok(String::from_utf8_lossy(&s).into_owned())
 }
 
+/// The most a reader of a match folder takes of one of its files (a replay record of a long battle is several MB).
+pub const READ_MAX: u64 = 256 << 20;
+
+/// The bytes of `base/rel`, at most `max + 1` of them (more than `max` means the file is bigger than the reader takes).
+pub fn read_host_bytes(base: &Path, rel: impl AsRef<Path>, max: u64) -> Result<Vec<u8>, String> {
+    let rel = rel.as_ref();
+    let mut b = vec![];
+    open_host_file(base, rel)?.take(max + 1).read_to_end(&mut b).map_err(|e| io_err(rel, &e))?;
+    Ok(b)
+}
+
+/// The JSON file `base/rel` (at most `READ_MAX` bytes of it).
+pub fn read_host_json(base: &Path, rel: impl AsRef<Path>) -> Result<serde_json::Value, String> {
+    let rel = rel.as_ref();
+    let t = read_host_text(base, rel, READ_MAX)?;
+    serde_json::from_str(&t).map_err(|e| format!("{}: {e}", base.join(rel).display()))
+}
+
 /// Creates (or empties) the regular file `base/rel` and opens it for writing. Missing folders on the way are made.
 pub fn create_host_file(base: &Path, rel: impl AsRef<Path>) -> Result<File, String> {
     let rel = rel.as_ref();
@@ -267,6 +289,41 @@ pub fn copy_tree_into(from: &Path, base: &Path, rel: impl AsRef<Path>) -> Result
     Ok(())
 }
 
+/// Calls `each` with the metadata of every entry below the real folder `base/rel` (files, links and the rest, never
+/// following a link), at most `max` entries. Each folder is opened by name inside the folder opened before it
+/// (`/proc/self/fd/<parent>/<name>`, with `O_NOFOLLOW`), so a folder the side swaps for a link while the walk runs is
+/// not entered: the walk never leaves `base/rel`, even while the box runs.
+pub fn walk_tree(base: &Path, rel: impl AsRef<Path>, max: u32, each: &mut dyn FnMut(&Metadata)) -> Result<(), String> {
+    use std::os::unix::io::AsRawFd;
+    fn open_dir(p: &Path) -> io::Result<File> {
+        OpenOptions::new().read(true).custom_flags(O_NOFOLLOW | O_DIRECTORY | O_NONBLOCK).open(p)
+    }
+    fn walk(d: &File, n: &mut u32, max: u32, each: &mut dyn FnMut(&Metadata)) {
+        let at = PathBuf::from(format!("/proc/self/fd/{}", d.as_raw_fd()));
+        let Ok(rd) = std::fs::read_dir(&at) else { return };
+        for e in rd.flatten() {
+            *n += 1;
+            if *n > max {
+                return;
+            }
+            let Ok(m) = e.metadata() else { continue };
+            each(&m);
+            if m.is_dir() {
+                if let Ok(sub) = open_dir(&at.join(e.file_name())) {
+                    walk(&sub, n, max, each);
+                }
+            }
+        }
+    }
+    let rel = rel.as_ref();
+    let p = host_dir(base, rel)?;
+    let d = open_dir(&p).map_err(|e| io_err(rel, &e))?;
+    opened_here(&d, base, rel)?;
+    let mut n = 0;
+    walk(&d, &mut n, max, each);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -299,6 +356,34 @@ mod tests {
         assert_eq!(std::fs::read_to_string(b.join("x/y/z.txt")).unwrap(), "again");
         assert!(host_file(&b, "a/b").is_err(), "a folder is not a file");
         assert!(host_file(&b, "nope").unwrap_err().contains("nope"));
+    }
+
+    #[test]
+    fn the_tree_walk_never_follows_a_link_out() {
+        let b = tmp("walk");
+        let outside = tmp("walk-outside");
+        for i in 0..5 {
+            std::fs::write(outside.join(format!("o{i}")), "outside").unwrap();
+        }
+        std::fs::create_dir_all(b.join("work/sub")).unwrap();
+        std::fs::write(b.join("work/a"), "12345").unwrap();
+        std::fs::write(b.join("work/sub/b"), "1234567").unwrap();
+        symlink(&outside, b.join("work/sub/linked")).unwrap();
+        mkfifo(&b.join("work/fifo"));
+        let (mut n, mut bytes) = (0, 0);
+        walk_tree(&b, "work", 100, &mut |m| {
+            n += 1;
+            if m.is_file() {
+                bytes += m.len();
+            }
+        })
+        .unwrap();
+        // a, sub, sub/b, the link itself and the FIFO: nothing of what the link points to
+        assert_eq!((n, bytes), (5, 12));
+        let mut n = 0;
+        walk_tree(&b, "work", 2, &mut |_| n += 1).unwrap();
+        assert_eq!(n, 2, "at most max entries");
+        assert!(walk_tree(&b, "work/sub/linked", 100, &mut |_| ()).unwrap_err().contains("symbolic link"), "a linked start is refused");
     }
 
     #[test]

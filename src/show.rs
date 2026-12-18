@@ -82,8 +82,12 @@ struct Loaded {
 }
 
 fn load(dir: &Path) -> Result<Loaded, String> {
-    let path = if dir.is_dir() { dir.join("replay.json") } else { dir.to_path_buf() };
-    load_value(&load::read_json(&path)?)
+    // a record's folder is read through the host-file rule (src/hostfile.rs); a file named on the command line is the user's own
+    if dir.is_dir() {
+        load_value(&crate::hostfile::read_host_json(dir, "replay.json")?)
+    } else {
+        load_value(&load::read_json(dir)?)
+    }
 }
 
 fn load_value(v: &Value) -> Result<Loaded, String> {

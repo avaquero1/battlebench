@@ -9,7 +9,7 @@ use serde_json::{json, Map as JMap, Value};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
-use crate::hostfile::{host_dir, open_host_file, read_host_text};
+use crate::hostfile::{host_dir, host_file, open_host_file, read_host_text};
 use crate::load::milli;
 
 const TEMPLATE: &str = include_str!("../viewer/match.html");
@@ -798,7 +798,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
     let out = out_dir(out)?;
     for dir in dirs {
         // a finished match gets its stat sheet beside the page, and the page links to it
-        let sheet = if dir.join("result.json").exists() {
+        let sheet = if host_file(&dir, "result.json").is_ok() {
             match crate::sheet::write(&dir, &out) {
                 Ok((html, _)) => html.file_name().map(|f| f.to_string_lossy().to_string()),
                 Err(e) => {

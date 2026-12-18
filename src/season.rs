@@ -12,6 +12,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use crate::harness::Harness;
+use crate::hostfile::{read_host_json, read_host_text, READ_MAX};
 use crate::load::read_json;
 use crate::viewer::{html_escape, side_names};
 
@@ -313,8 +314,8 @@ impl Choice {
 pub fn select(dirs: &[PathBuf], choice: &Choice) -> Result<Selected, String> {
     let mut all: Vec<(PathBuf, String, String, bool)> = vec![];
     for d in dirs {
-        let m = read_json(&d.join("match.json")).unwrap_or(Value::Null);
-        let id = read_json(&d.join("result.json")).ok().and_then(|r| r["id"].as_str().map(String::from)).unwrap_or_else(|| d.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default());
+        let m = read_host_json(d, "match.json").unwrap_or(Value::Null);
+        let id = read_host_json(d, "result.json").ok().and_then(|r| r["id"].as_str().map(String::from)).unwrap_or_else(|| d.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default());
         all.push((d.clone(), id, experiment_key(&m), m["deal"]["test"].as_bool().unwrap_or(false)));
     }
     let mut out = Selected::default();
@@ -362,13 +363,14 @@ pub fn select(dirs: &[PathBuf], choice: &Choice) -> Result<Selected, String> {
 
 /// The match folders under `dir` (each with a result.json), oldest first.
 pub fn match_dirs(dir: &Path) -> Vec<PathBuf> {
+    // a link in the folder (`latest`) is not a match of its own
     let mut v: Vec<(String, PathBuf)> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
         .map(|e| e.path())
-        .filter(|p| p.join("result.json").is_file())
-        .map(|p| (read_json(&p.join("result.json")).ok().and_then(|r| r["ended"].as_str().map(String::from)).unwrap_or_default(), p))
+        .filter_map(|p| Some((read_host_json(&p, "result.json").ok()?["ended"].as_str().unwrap_or_default().to_string(), p)))
         .collect();
     v.sort();
     v.into_iter().map(|(_, p)| p).collect()
@@ -445,7 +447,7 @@ pub fn phase_costs(rows: &[Value]) -> Vec<PhaseCost> {
 /// Practice battles from a side's arena log (`arena: played N`), else the records kept in its `work/practice` (a
 /// lower bound: series keep none).
 fn practice(side: &Path) -> (u32, bool) {
-    let log = std::fs::read_to_string(side.join("logs/arena.log")).unwrap_or_default();
+    let log = read_host_text(side, "logs/arena.log", READ_MAX).unwrap_or_default();
     let counted: Vec<u32> = log.lines().filter_map(|l| l.strip_prefix("arena: played ")?.split(' ').next()?.parse().ok()).collect();
     if !counted.is_empty() || log.contains("counts practice battles") {
         return (counted.iter().sum(), false);
@@ -461,8 +463,8 @@ pub fn count(dirs: &[PathBuf]) -> Result<(BTreeMap<String, Cell>, Vec<Played>), 
     let mut cells: BTreeMap<String, Cell> = BTreeMap::new();
     let mut played = vec![];
     for dir in dirs {
-        let res = read_json(&dir.join("result.json")).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let m = read_json(&dir.join("match.json")).unwrap_or(Value::Null);
+        let res = read_host_json(dir, "result.json").map_err(|e| format!("{}: {e}", dir.display()))?;
+        let m = read_host_json(dir, "match.json").unwrap_or(Value::Null);
         let rated = res["label"].as_str() == Some("rated");
         let id = res["id"].as_str().map(String::from).unwrap_or_else(|| dir.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default());
         let winner = match res["winner"].as_str() {
@@ -545,7 +547,10 @@ pub fn count(dirs: &[PathBuf]) -> Result<(BTreeMap<String, Cell>, Vec<Played>), 
                     if p.starts_with("house:") || versions.last().is_some_and(|v| !sha.is_empty() && v.0 == sha) {
                         continue;
                     }
-                    versions.push((sha.to_string(), dir.join(p)));
+                    // a path from result.json that leaves the folder or is a link is left out
+                    if let Ok(f) = crate::hostfile::host_file(dir, p) {
+                        versions.push((sha.to_string(), f));
+                    }
                 }
                 if !versions.is_empty() {
                     c.scripts.push(versions.into_iter().map(|v| v.1).collect());

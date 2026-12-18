@@ -149,7 +149,7 @@ pub(crate) fn iso_now() -> String {
     format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", if m <= 2 { y + 1 } else { y }, m, d, rem / 3600, rem / 60 % 60, rem % 60)
 }
 
-fn sha_hex(b: &[u8]) -> String {
+pub fn sha_hex(b: &[u8]) -> String {
     Sha256::digest(b).iter().map(|x| format!("{x:02x}")).collect()
 }
 
@@ -861,26 +861,13 @@ impl Runner {
     fn activity(&self, t: &Turn) -> u64 {
         let size = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
         let mut a = size(&t.dir.join("lane.out")) + size(&t.dir.join("lane.err")) + size(&self.ledger_of(t));
-        fn walk(d: &Path, a: &mut u64, n: &mut u32) {
-            if let Ok(rd) = std::fs::read_dir(d) {
-                for e in rd.flatten() {
-                    *n += 1;
-                    if *n > 20_000 {
-                        return;
-                    }
-                    if let Ok(m) = e.metadata() {
-                        if m.is_dir() {
-                            walk(&e.path(), a, n);
-                        } else {
-                            let t = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_nanos() as u64).unwrap_or(0);
-                            *a = a.wrapping_add(m.len()).wrapping_add(t);
-                        }
-                    }
-                }
+        // work/ is the box's while it runs: the walk never follows a link out of it (review #14)
+        let _ = hostfile::walk_tree(&self.sides[t.slot].dir, "work", 20_000, &mut |m| {
+            if !m.is_dir() {
+                let t = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_nanos() as u64).unwrap_or(0);
+                a = a.wrapping_add(m.len()).wrapping_add(t);
             }
-        }
-        let mut n = 0;
-        walk(&self.sides[t.slot].dir.join("work"), &mut a, &mut n);
+        });
         a
     }
 
@@ -1603,25 +1590,7 @@ impl Runner {
                 ab(&r["points"])["A"].as_str().unwrap_or(""),
                 ab(&r["points"])["B"].as_str().unwrap_or("")
             ));
-            let battles: Vec<Value> = summary["battles"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|b| {
-                    let x = &b["result"];
-                    json!({
-                        "battle": b["battle"],
-                        "winner": x["winner"].as_str().map(|w| SIDE_NAMES[if w == "west" { order[0] } else { order[1] }]),
-                        "how": x["how"], "ticks": x["ticks"], "armour": ab(&x["armour"]), "margin": x["margin"],
-                    })
-                })
-                .collect();
-            self.rounds.push(json!({
-                "round": k, "west": SIDE_NAMES[order[0]], "east": SIDE_NAMES[order[1]],
-                "winner": winner.map(|w| SIDE_NAMES[w]), "points": ab(&r["points"]),
-                "ticks": battles.iter().map(|b| b["ticks"].as_u64().unwrap_or(0)).sum::<u64>(),
-                "battles": battles,
-            }));
+            self.rounds.push(round_entry(k, order, &summary));
             if k == self.deal.rounds {
                 break;
             }
@@ -1854,6 +1823,34 @@ impl Runner {
             "ended": iso_now(),
         })
     }
+}
+
+/// Round k's entry in result.json `rounds`, from the round's neutral summary.json: sides A and B in place of west and
+/// east (`order`: the sides that played west and east), and each battle's result. `replay` makes it again to check
+/// result.json.
+pub fn round_entry(k: u32, order: [usize; 2], summary: &Value) -> Value {
+    let side = |w: &str| SIDE_NAMES[if w == "west" { order[0] } else { order[1] }];
+    let ab = |v: &Value| json!({SIDE_NAMES[order[0]]: v["west"], SIDE_NAMES[order[1]]: v["east"]});
+    let r = &summary["result"];
+    let battles: Vec<Value> = summary["battles"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|b| {
+            let x = &b["result"];
+            json!({
+                "battle": b["battle"],
+                "winner": x["winner"].as_str().map(side),
+                "how": x["how"], "ticks": x["ticks"], "armour": ab(&x["armour"]), "margin": x["margin"],
+            })
+        })
+        .collect();
+    json!({
+        "round": k, "west": SIDE_NAMES[order[0]], "east": SIDE_NAMES[order[1]],
+        "winner": r["winner"].as_str().map(side), "points": ab(&r["points"]),
+        "ticks": battles.iter().map(|b| b["ticks"].as_u64().unwrap_or(0)).sum::<u64>(),
+        "battles": battles,
+    })
 }
 
 /// The seed of battle b of round k. Battle 1 keeps the seed a round had when a round was one battle.

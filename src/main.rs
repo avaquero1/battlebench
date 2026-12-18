@@ -52,7 +52,8 @@ battlebench (bb1): the engine core and the script sandbox
   battlebench replay DIR                 Plays a record again and checks every file is byte-identical: the record,
                                          both sides' views and the scripts (a round folder of several battles: each
                                          battle, and the round's summary.json and summary.md). A missing or extra
-                                         file fails too.
+                                         file fails too. A match folder: every round, then that the rounds are the
+                                         match's (seeds, maps, numbers, scripts, result.json's rounds and score).
   battlebench show DIR --tick T [--to T2] [--every N]
                                          The text picture of a record after tick T .
   battlebench map --seed N [--json]      A map from a seed, its checks and its picture .
@@ -320,30 +321,30 @@ fn run(args: Vec<String>) -> Result<(), String> {
         }
         "replay" => {
             let dir = PathBuf::from(rest.first().ok_or("replay DIR")?);
-            // a round of several battles (rounds/k/ with 1/, 2/, ...): each battle's record in turn, then the round's files
-            let groups: Vec<(String, PathBuf, Vec<(String, bool)>)> = if replay::is_round(&dir) {
-                replay::replay_round(&dir)?
-                    .into_iter()
-                    .map(|(what, res)| {
-                        let d = what.strip_prefix("battle ").map_or(dir.clone(), |b| dir.join(b));
-                        (format!("{what}: "), d, res)
-                    })
-                    .collect()
-            } else {
-                vec![(String::new(), dir.clone(), replay::replay(&dir)?)]
-            };
+            // a match folder (every round, then the match's own facts), a round of several battles (each battle in turn,
+            // then the round's files) or one battle
+            let groups = replay::replay_any(&dir)?;
             let mut failed = vec![];
-            for (what, dir, res) in groups {
-                let bad: Vec<&String> = res.iter().filter(|r| !r.1).map(|r| &r.0).collect();
+            for g in groups {
+                let what = if g.what.is_empty() { String::new() } else { format!("{}: ", g.what) };
+                for n in &g.notes {
+                    sayln!("{what}note: {n}");
+                }
+                let bad: Vec<&String> = g.checks.iter().filter(|r| !r.1).map(|r| &r.0).collect();
                 if !bad.is_empty() {
                     // said where it comes, so the lines stay in battle order, then the round's own
                     sayln!("{what}different: {}", bad.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "));
-                    failed.push(what.trim_end_matches([':', ' ']).to_string());
-                } else if what == "round: " {
-                    sayln!("{what}identical: {} files ({})", res.len(), res.iter().map(|r| r.0.as_str()).collect::<Vec<_>>().join(", "));
-                } else {
-                    let replay = std::fs::read(dir.join("replay.json")).unwrap_or_default();
-                    sayln!("{what}identical: {} files (replay.json sha256 {})", res.len(), sha(&replay));
+                    failed.push(g.what.clone());
+                    continue;
+                }
+                match g.kind {
+                    replay::Kind::Round => sayln!("{what}identical: {} files ({})", g.checks.len(), g.checks.iter().map(|r| r.0.as_str()).collect::<Vec<_>>().join(", ")),
+                    replay::Kind::Match => sayln!("{what}agrees: {} checks (seeds, maps, battle numbers, scores, scripts and result.json)", g.checks.len()),
+                    replay::Kind::Battle => {
+                        let rel = if g.rel.is_empty() { "replay.json".to_string() } else { format!("{}/replay.json", g.rel) };
+                        let replay = battlebench::hostfile::read_host_bytes(&dir, rel, battlebench::hostfile::READ_MAX).unwrap_or_default();
+                        sayln!("{what}identical: {} files (replay.json sha256 {})", g.checks.len(), sha(&replay));
+                    }
                 }
             }
             if failed.is_empty() {
