@@ -34,6 +34,9 @@ case "$what" in
   # a cut stream whose estimate alone passes the money limit ($2 at test_price): the runner cuts the turn for money
   estimated) led '{"type":"request","model":"standin","effort":"none","tokens":{},"partial":true,"usage":"missing","estimate":{"input":200000,"output":0}}'; what=stall ;;
   work-once) if [ "$n" = 1 ]; then what=work; else what=ok; fi ;;
+  # the proxy refused the turn's first request for a tool the lane doesn't give (the model set its CLI's settings to add
+  # it, review #7): a `blocked` line and no `infra`, and the CLI ends the turn on the 400, as Claude Code and Codex do
+  blocked) led '{"type":"blocked","why":"provider-side or built-in tool advisor_20260301 (advisor)"}'; echo "API Error: 400 refused"; exit 1 ;;
 esac
 req
 if [ "$what" = money ]; then ( while :; do req; sleep 0.2; done ) & fi

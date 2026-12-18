@@ -14,8 +14,11 @@
 //   - With --model, forwards requests for that model only: a side uses its own model alone, and a request for any other
 //     (a CLI's background "small model" request) is refused and written to the ledger as `off-model`.
 //   - Refuses provider-side tools (any tool with a `type` other than "custom": web search, web fetch, code execution…),
-//     MCP servers and containers, and any client tool that isn't on the lane's list. That is our configuration failing,
-//     so it also writes an `infra` line (the turn is void).
+//     MCP servers and containers, and any client tool that isn't on the lane's list: a `blocked` line. That is the
+//     model's side, not a void (review #7): the pinned CLI with the lane's flags sends exactly the
+//     lane's tools, and the model can change what it sends from its own folders (Claude Code's settings `env` and
+//     `advisorModel`, Codex's session rollout; tools/settings-probe.js). A void there would let a model void its
+//     own bad turns, and with two resumes the whole match.
 //   - Refuses requests for a model with no price row and, past the phase's money limit (the ledger priced with the price
 //     file, its estimates included, >= --limit-usd), every request: a `limit` line.
 //   - Requests sent together: each one forwarded reserves money until its line is written (its prompt as estimated,
@@ -309,8 +312,7 @@ function main() {
             const bad = proto.refuseBody(j, allowed);
             if (bad) {
                 logLine(Object.assign(base, { status: 400, why: `refused: ${bad}` }));
-                ledger({ type: 'blocked', why: bad });
-                ledger({ type: 'infra', what: `the proxy refused ${bad}: the lane's tool settings let it through` });
+                ledger({ type: 'blocked', why: bad }); // the model's side (the header): the turn goes on as the CLI takes the 400
                 return refuse(res, 400, 'invalid_request_error', `refused ${bad}: provider-side tools, MCP servers and tools off the list are off in this benchmark`);
             }
             if (o.model && j.model !== o.model) {

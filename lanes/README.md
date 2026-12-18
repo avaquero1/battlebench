@@ -17,7 +17,7 @@ variables, and reads only the ledger and the lane's output.
 
 The contract: the lane ends the model's turn on SIGINT (the runner kills its process group 60 s later); it exits when
 the model's turn ends, with 75 when our side failed. Ledger lines: `request` (model, effort, tokens), `retry`,
-`upstream-error`, `limit`, `infra` (our side failed: the turn is void and resumed), `refused`, `plan-limit` (a plan's
+`upstream-error`, `limit`, `infra` (our side failed: the turn is void and resumed), `refused`, `blocked` (below), `plan-limit` (a plan's
 usage window: the runner pauses the turn and resumes it; with `"hold": true` the window is empty, and the runner holds
 the whole match instead, both clocks stopped, until the hook says the window has room), `meter` (a plan's meter read
 before and after a turn: `used_pct`, `left_pct`, `window_end`), `trim` (the neutral harness cut old tool results to keep its context under the line: `before`, `after`, `reached`, `results`, `chars`; `result.json` counts them per phase), `off-model` (the proxy refused a request for a model
@@ -51,6 +51,21 @@ read-only, a folder where a file goes) is that side's failure: it plays the late
 breaks, the rounds already played keep their score, and the match stays rated; the side is labelled `records-refused`
 (failed), so it leaves the means. A write that fails for the host's own
 reason (a full disk) stops the match as void, with the rounds played so far and their score in `result.json`.
+
+**A tool the proxy refuses is the model's side** (review #7, decided 12-18). The proxy refuses a request that carries a
+provider-side tool, an MCP server, a container or a tool off `lane.json`'s list: a 400 to the CLI and a `blocked` line
+(`why`), no `infra`. The CLI ends the turn on the 400, the turn is not void, and `result.json` flags the side per phase
+(`break-1: the proxy refused N requests for a tool the lane doesn't give (…)`). Why not a void: the pinned CLI with the
+lane's flags sends exactly the lane's tools, and what makes it send another comes from the model's own folders. With
+Claude Code 2.1.300, `env: {"ENABLE_TOOL_SEARCH": "true"}` in `work/.claude/settings.json`, `settings.local.json` or the
+CLI's own `home/.claude/.claude.json` adds `DeferredToolPlaceholder`, and `advisorModel` with
+`CLAUDE_CODE_ENABLE_EXPERIMENTAL_ADVISOR_TOOL` adds the provider-side `advisor_20260301`; both also work when the model
+writes them in the middle of a turn (the CLI reloads its settings). With Codex 0.178.0, a tool added to the session's
+rollout (`home/.codex/sessions/…`, its `additional_tools` item) is sent again on resume. A void would let a model void its
+own bad turns, and since the setting stays, every resume, and then the match. `tools/settings-probe.js` plants
+these and every other setting found in a side's folders and runs one real turn of each CLI against a fake upstream: run
+it again whenever a lane's pinned CLI changes (`node tools/settings-probe.js claude|codex`). The neutral
+harness's tools are fixed in its code and its session is kept on the host, so it has no such route.
 
 ## The harness
 
@@ -109,7 +124,7 @@ its calls as it does for Claude Code. A line with neither is counted but not tim
 - **`test/`**: `standin`, a scripted stand-in for the runner's tests, `standin-b`, the same stand-in with a second
   harness field (it declares version 2 and runs 2.0.1, for the tests of the harness in the reports), and `metered`, the same stand-in as a lane the
   hook's meter watches (`"metered": true`). They play only on a test deal.
-- **`lib/`**: shared by the lanes: `proxy.js` (counts tokens, refuses provider-side tools and requests past the money
+- **`lib/`**: shared by the lanes: `proxy.js` (counts tokens, refuses provider-side tools (a `blocked` line, the model's side) and requests past the money
   limit, and with `--model` any model but the side's; forwards under the upstream's own path; the login is the lane's
   `auth.js`, which may also say which errors are a plan's window and how to read its meter, `proxy.js --meter`), `prices.js`, `claude-turn.js` (one Claude Code turn in the box), `sock.js`
   (where a lane's unix socket goes: a socket path must fit in 107 bytes, so a deep match folder's socket goes in a short

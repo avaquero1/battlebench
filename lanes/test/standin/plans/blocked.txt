@@ -1,0 +1,4 @@
+# blocked: in break 1 the model's CLI asks for a tool the lane doesn't give, and the setting stays for break 2 (review #7).
+# The proxy refuses it: the model's side, so no void; the side keeps its script and the match goes on (tests/match.rs)
+break-1 main blocked
+break-2 main blocked

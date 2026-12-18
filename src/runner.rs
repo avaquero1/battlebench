@@ -1761,13 +1761,17 @@ impl Runner {
             let estimate_usd: f64 = by_phase.values().map(|v| v.2).sum::<f64>() + 0.0;
             let estimated: u64 = by_phase.values().map(|v| v.3).sum();
             // a phase's last row has its whole ledger: a session the model edited in the box (the neutral harness puts the host's copy back)
+            // and requests the proxy refused for a tool the lane doesn't give: the model's side (review #7), so a flag, not a void
             let mut tampered: Vec<(String, Vec<String>)> = vec![];
+            let mut blocked: Vec<(String, Vec<String>)> = vec![];
             for p in &s.phases {
                 let name = p["phase"].as_str().unwrap_or("").to_string();
-                let what: Vec<String> = p["ledger"]["session_tampered"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
-                match tampered.iter_mut().find(|t| t.0 == name) {
-                    Some(t) => t.1 = what,
-                    None => tampered.push((name, what)),
+                for (key, list) in [("session_tampered", &mut tampered), ("blocked", &mut blocked)] {
+                    let what: Vec<String> = p["ledger"][key].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
+                    match list.iter_mut().find(|t| t.0 == name) {
+                        Some(t) => t.1 = what,
+                        None => list.push((name.clone(), what)),
+                    }
                 }
             }
             // requests whose token counts never came (a cut stream): their cost is unknown, so `usd` is a lower bound
@@ -1780,6 +1784,18 @@ impl Runner {
             for (name, what) in &tampered {
                 if !what.is_empty() {
                     flags.push(format!("{name}: session tampered: {}", what.join("; ")));
+                }
+            }
+            for (name, what) in &blocked {
+                if !what.is_empty() {
+                    let mut kinds: Vec<&str> = what.iter().map(String::as_str).collect();
+                    kinds.dedup();
+                    flags.push(format!(
+                        "{name}: the proxy refused {} request{} for a tool the lane doesn't give ({}): the model's own CLI settings or session asked for it",
+                        what.len(),
+                        if what.len() == 1 { "" } else { "s" },
+                        kinds.join("; ")
+                    ));
                 }
             }
             if no_usage > 0 {

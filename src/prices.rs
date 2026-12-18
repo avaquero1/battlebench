@@ -50,7 +50,8 @@ pub fn price_request(row: &Value, tokens: &Map<String, Value>) -> (f64, bool) {
 /// `request` (model, effort, tokens, thinking; `usage: "missing"` when no token counts came; `estimate`: the proxy's guess
 /// at the tokens of a stream cut short, `lanes/lib/prices.js` estimate), `retry` (s), `limit`, `infra` (what), `refused` (why), `plan-limit`
 /// (reset; with `hold`, the match holds), `meter` (a plan's usage window), `trim` (the neutral harness cut old tool results:
-/// results, chars), `session-tampered` (what), `blocked`; anything else counts as activity only.
+/// results, chars), `session-tampered` (what), `blocked` (why: the proxy refused a request's tool, the model's side); anything
+/// else counts as activity only.
 #[derive(Debug, Default, Clone)]
 pub struct Sum {
     pub usd: f64,
@@ -89,6 +90,9 @@ pub struct Sum {
     pub trimmed_chars: u64,
     /// `session-tampered` lines: the model changed (or removed) its copy of the session file in the box (what the lane said).
     pub session_tampered: Vec<String>,
+    /// `blocked` lines: requests the proxy refused for a tool the lane doesn't give (a provider-side tool, an MCP server, a
+    /// tool off the lane's list). The model's side (review #7): it set its CLI's settings or edited its session to add one.
+    pub blocked: Vec<String>,
     pub lines: u64,
 }
 
@@ -106,7 +110,7 @@ impl Sum {
             "models": self.models, "thinking": self.thinking, "meters": self.meters,
             "context": {"first": self.context_first, "last": self.context_last, "largest": self.context_largest, "requests": self.context_requests},
             "trims": {"count": self.trims, "results": self.trimmed_results, "chars": self.trimmed_chars},
-            "session_tampered": self.session_tampered,
+            "session_tampered": self.session_tampered, "blocked": self.blocked,
         })
     }
 }
@@ -169,6 +173,7 @@ pub fn sum_ledger(text: &str, prices: &Prices, test_price: Option<&Value>) -> Su
                 s.trimmed_chars += e["chars"].as_u64().unwrap_or(0);
             }
             "session-tampered" => s.session_tampered.push(e["what"].as_str().unwrap_or("the session file was changed").into()),
+            "blocked" => s.blocked.push(e["why"].as_str().unwrap_or("a tool the lane doesn't give").into()),
             "plan-limit" => {
                 s.plan_limit = Some(e.clone());
                 s.plan_limits += 1;
@@ -197,6 +202,17 @@ mod tests {
         assert_eq!(s.session_tampered, vec!["the session file in the box was changed", "the session file in the box was removed"]);
         assert_eq!(s.json()["session_tampered"][1], "the session file in the box was removed");
         assert!(sum_ledger("", &p, None).json()["session_tampered"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_refused_tool_is_kept_in_the_sum_and_is_no_void() {
+        let p = prices();
+        let text = "{\"type\":\"request\",\"model\":\"claude-haiku-5-5\",\"tokens\":{\"input\":10,\"output\":5}}\n\
+                    {\"type\":\"blocked\",\"why\":\"provider-side or built-in tool advisor_20260301 (advisor)\"}\n";
+        let s = sum_ledger(text, &p, None);
+        assert_eq!(s.blocked, vec!["provider-side or built-in tool advisor_20260301 (advisor)"]);
+        assert!(s.infra.is_empty(), "a refused tool is the model's side: no infra, so the runner doesn't void the turn");
+        assert_eq!(s.json()["blocked"][0], "provider-side or built-in tool advisor_20260301 (advisor)");
     }
 
     #[test]
