@@ -38,11 +38,13 @@ release/export.sh "$tmp/tree" HEAD || fails+=("export scan")
 rm -rf "${tmp:?}"
 # suite: builds the test binaries, runs them $slots at a time and prints each one's result line with its name and time.
 # A binary that fails (a failing test, an abort, a signal) is named in `fails` with the last lines of its output. The
-# doc tests run after, through cargo. The times go to target/release-check-times.txt for the next check's order.
+# doc tests run after, through cargo. The times go to target/release-check-times.txt for the next check's order, and a
+# failed binary's whole output to target/release-check-failed/.
 suite() {
   local slots="${BB_CHECK_SLOTS:-3}" times="target/release-check-times.txt" dir list st name exe t t0 n=0 total=0 bad=()
   case "$slots" in '' | *[!0-9]* | 0) echo "BB_CHECK_SLOTS must be a whole number from 1"; fails+=("cargo test"); return ;; esac
   dir="$(mktemp -d "${TMPDIR:-/tmp}/bb-suite.XXXXXX")"
+  rm -rf target/release-check-failed
   # one line per test binary: its name (lib, bin:NAME, or the test file's name) and its path
   list="$(nice -n 19 cargo test -j 2 --release --no-run --message-format=json-render-diagnostics 2>"$dir/build.txt" |
     python3 -I -c 'import json, sys
@@ -80,8 +82,9 @@ for l in sys.stdin:
     n=$((n + 1)); total=$((total + t))
     if [ "$st" -ne 0 ]; then
       [ "$st" -gt 128 ] && echo "$name: stopped by signal $((st - 128))"
-      echo "$name: the test binary exited with status $st; the last lines:"
+      echo "$name: the test binary exited with status $st; the last lines (all of it: target/release-check-failed/$name.out):"
       tail -n 15 "$dir/$name.out"
+      mkdir -p target/release-check-failed && cp "$dir/$name.out" target/release-check-failed/
       bad+=("$name")
     fi
   done < <(printf '%s\n' "$list" | sort)
