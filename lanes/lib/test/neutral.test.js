@@ -696,13 +696,15 @@ test('an effort the lane does not know fails the lane (75, an infra line) and is
     assert.ok(cases.length >= 2);
 });
 
-test('MiniMax\'s own models take xhigh on the Anthropic endpoint (its docs list low, medium, high, xhigh, max); the lane sends it as named', () => {
+test('every MiniMax-hosted model takes xhigh on the Anthropic endpoint (its docs list low, medium, high, xhigh, max, DeepSeek-Flash too); the lane sends it as named', () => {
     if (!present.some(([, n]) => n === 'neutral-minimax')) return; // a public copy has no plan lane
     const map = readLane('plan', 'neutral-minimax').effort_map;
-    for (const m of ['MiniMax-M4', 'MiniMax-M3.1-Flash']) assert.deepStrictEqual(map[m], { low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max' }, m);
-    const r = laneTurn('plan', 'neutral-minimax', 'MiniMax-M3.1-Flash', 'xhigh');
-    assert.strictEqual(r.code, 75);
-    assert.doesNotMatch(r.infra.join('\n'), /effort/, 'xhigh gets past the effort check (it stops on the missing key)');
+    for (const m of ['MiniMax-M4', 'MiniMax-M3.1-Flash', 'DeepSeek-Flash']) {
+        assert.deepStrictEqual(map[m], { low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max' }, m);
+        const r = laneTurn('plan', 'neutral-minimax', m, 'xhigh');
+        assert.strictEqual(r.code, 75, m);
+        assert.doesNotMatch(r.infra.join('\n'), /effort/, `${m}: xhigh gets past the effort check (it stops on the missing key)`);
+    }
 });
 
 // ---- The trim and the context (N3; design 5.1, 5.3) ----
