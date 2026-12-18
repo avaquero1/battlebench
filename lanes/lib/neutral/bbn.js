@@ -19,7 +19,7 @@
 // refused, the session can't be read), 70 on a bug in the harness.
 // Environment (the lane sets it; none of it is secret): BB_BBN_CONTEXT ("TOKENS:CHARS", on a resume: the last request of the
 // turn before, so the trim sees it), BB_MODEL, BB_EFFORT (the provider's own level), BB_BBN_PROTOCOL (anthropic,
-// the default, or responses), BB_RESUME, BB_BBN_BASE (the proxy: http://127.0.0.1:PORT
+// the default, or responses), BB_BBN_CACHE_KEY (responses only: the side's prompt_cache_key, made by the lane), BB_RESUME, BB_BBN_BASE (the proxy: http://127.0.0.1:PORT
 // or unix:PATH), BB_BBN_SESSION (default /home/model/.bbn/session.json), BB_BBN_WORK (default /work), BB_BBN_RETRY_S (the
 // first retry's wait, default 2). The prompt is on stdin.
 const fs = require('fs');
@@ -162,7 +162,7 @@ async function main() {
     const tools = new Tools({ work: E.BB_BBN_WORK || '/work' });
     const protocol = E.BB_BBN_PROTOCOL || 'anthropic';
     if (!ADAPTERS[protocol]) throw new Error(`bbn: BB_BBN_PROTOCOL ${protocol} is not one of ${Object.keys(ADAPTERS).join(', ')}`);
-    const api = new ADAPTERS[protocol]({ base: E.BB_BBN_BASE, model, effort: E.BB_EFFORT, system: SYSTEM });
+    const api = new ADAPTERS[protocol]({ base: E.BB_BBN_BASE, model, effort: E.BB_EFFORT, system: SYSTEM, cacheKey: E.BB_BBN_CACHE_KEY });
     let last = null;
     const carried = /^(\d+):(\d+)$/.exec(E.BB_BBN_CONTEXT || '');
     if (carried && resumed) last = { context: +carried[1], chars: +carried[2] };

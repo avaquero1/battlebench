@@ -514,6 +514,28 @@ test('the Responses request: store off, encrypted reasoning back, the effort as 
     assert.strictEqual(/claude|anthropic|openai|gpt|opus|sonnet|haiku|fable|minimax|battle|bench|score|rating|2026|2027/i.exec(JSON.stringify([b.instructions, b.tools, b.input])), null);
 });
 
+test('the Responses request carries the lane\'s prompt_cache_key in every request; the Messages request never does', async () => {
+    const KEY = '0b6f2c4e-5d1a-4f7b-9c3e-2a8d6e4f1b70';
+    const steps = [itemsStep(fn('shell', { command: 'echo one' })), itemsStep(fn('end_turn', {}))];
+    const r = await runOA('oa-cache-key', steps, { env: { BB_BBN_CACHE_KEY: KEY } });
+    assert.strictEqual(r.code, 0, r.err);
+    assert.deepStrictEqual(mainReqs(r).map((q) => q.body.prompt_cache_key), [KEY, KEY]);
+    assert.deepStrictEqual(Object.keys(mainReqs(r)[0].body).sort(), ['include', 'input', 'instructions', 'max_output_tokens', 'model', 'prompt_cache_key', 'reasoning', 'store', 'stream', 'tool_choice', 'tools']);
+    // a resume sends the key the lane gives again (the lane keeps one per side)
+    const again = await runOA('oa-cache-key-resume', [itemsStep(fn('end_turn', {}))], { env: { BB_BBN_CACHE_KEY: KEY }, session: r.messages });
+    assert.deepStrictEqual(mainReqs(again).map((q) => q.body.prompt_cache_key), [KEY]);
+    // the key is the lane's, not the model's: it is not in a command's environment
+    const env = await runOA('oa-cache-key-env', [itemsStep(fn('shell', { command: 'env' })), itemsStep(fn('end_turn', {}))], { env: { BB_BBN_CACHE_KEY: KEY } });
+    const shown = outputsOf(mainReqs(env)[1]).map((x) => x.output).join('\n');
+    assert.match(shown, /PATH=/);
+    assert.doesNotMatch(shown, new RegExp(KEY));
+    // the Messages adapter marks its cache with cache_control: a key given there is not sent
+    const a = await run('an-cache-key', forAnthropic([{ calls: [['end_turn', {}]] }]), { env: { BB_BBN_CACHE_KEY: KEY } });
+    assert.strictEqual(a.code, 0, a.err);
+    assert.ok(!('prompt_cache_key' in mainReqs(a)[0].body));
+    assert.doesNotMatch(JSON.stringify(mainReqs(a)[0].body), new RegExp(KEY));
+});
+
 test('the Responses session: reasoning items and calls go back as the provider sent them, in a resume too', async () => {
     const first = await runOA('oa-resume-1', [
         itemsStep({ type: 'reasoning', encrypted_content: 'ENC-ONE', summary: [{ type: 'summary_text', text: 'thinking' }] }, { type: 'message', text: 'Working.' }, fn('shell', { command: 'echo one' })),

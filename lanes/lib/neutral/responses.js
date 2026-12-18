@@ -6,6 +6,9 @@
 //     "reasoning.encrypted_content", so the reasoning comes back in the reply and goes into the next request;
 //   - reasoning: {effort, summary: "auto"} (the effort is the lane's mapped level; left out when none is given); no sampling
 //     settings; max_output_tokens as the Messages adapter's max_tokens (thinking included);
+//   - prompt_cache_key: the lane's key for the side (BB_BBN_CACHE_KEY: random, one per side per match, the same in the build and
+//     every break), so OpenAI routes the side's requests to the same cache as Codex does with its thread id; the Messages
+//     adapter marks its cache with cache_control instead. Left out when the lane gives none;
 //   - the system prompt is `instructions`, the five tools are `function` tools with the same names, texts and schemas as the
 //     Messages adapter sends (`strict: false`: the schemas have optional arguments);
 //   - the provider's items are kept as it sent them and go back unchanged: a `reasoning` item (with its encrypted content)
@@ -44,8 +47,8 @@ function inputOf(messages) {
 }
 
 /** The request body for one call. */
-function body({ model, effort, system, messages, maxTokens = CAPS.maxTokens }) {
-    return {
+function body({ model, effort, system, messages, maxTokens = CAPS.maxTokens, cacheKey = null }) {
+    return Object.assign({
         model,
         instructions: system,
         input: inputOf(messages),
@@ -56,7 +59,7 @@ function body({ model, effort, system, messages, maxTokens = CAPS.maxTokens }) {
         include: ['reasoning.encrypted_content'],
         reasoning: Object.assign({}, effort ? { effort } : {}, { summary: 'auto' }),
         max_output_tokens: maxTokens,
-    };
+    }, cacheKey ? { prompt_cache_key: cacheKey } : {});
 }
 
 /**
@@ -129,12 +132,13 @@ function assemble() {
 const OWN = /context_length|invalid_prompt|invalid_request|content_policy|unsupported|model_not_found/;
 
 class Responses {
-    constructor({ base, model, effort, maxTokens = CAPS.maxTokens, system }) {
+    constructor({ base, model, effort, maxTokens = CAPS.maxTokens, system, cacheKey }) {
         this.wire = new Wire(base);
         this.model = model;
         this.effort = effort || null;
         this.maxTokens = maxTokens;
         this.system = system;
+        this.cacheKey = cacheKey || null;
     }
 
     /** Stops the request in flight (SIGINT's grace is over): its promise gives { kind: 'aborted' }. */
@@ -142,7 +146,7 @@ class Responses {
 
     /** One call; the answer is the Messages adapter's: { kind: 'ok', content, stopReason, dropped } or a failure kind. */
     request(messages) {
-        const payload = Buffer.from(JSON.stringify(body({ model: this.model, effort: this.effort, system: this.system, messages, maxTokens: this.maxTokens })));
+        const payload = Buffer.from(JSON.stringify(body({ model: this.model, effort: this.effort, system: this.system, messages, maxTokens: this.maxTokens, cacheKey: this.cacheKey })));
         return this.wire.send({
             path: '/responses',
             headers: { authorization: 'Bearer bb1-placeholder-not-a-login', 'user-agent': 'bbn' },
