@@ -50,8 +50,9 @@ pub fn price_request(row: &Value, tokens: &Map<String, Value>) -> (f64, bool) {
 /// `request` (model, effort, tokens, thinking; `usage: "missing"` when no token counts came; `estimate`: the proxy's guess
 /// at the tokens of a stream cut short, `lanes/lib/prices.js` estimate), `retry` (s), `limit`, `infra` (what), `refused` (why), `plan-limit`
 /// (reset; with `hold`, the match holds), `meter` (a plan's usage window), `trim` (the neutral harness cut old tool results:
-/// results, chars), `session-tampered` (what), `blocked` (why: the proxy refused a request's tool, the model's side); anything
-/// else counts as activity only.
+/// results, chars), `session-tampered` (what), `blocked` (why: the proxy refused a request's tool, the model's side), `host-refused` (what: the
+/// lane's write of its CLI's settings or session into home/ was refused by what the side left there, the side's failure);
+/// anything else counts as activity only.
 #[derive(Debug, Default, Clone)]
 pub struct Sum {
     pub usd: f64,
@@ -93,6 +94,9 @@ pub struct Sum {
     /// `blocked` lines: requests the proxy refused for a tool the lane doesn't give (a provider-side tool, an MCP server, a
     /// tool off the lane's list). The model's side (review #7): it set its CLI's settings or edited its session to add one.
     pub blocked: Vec<String>,
+    /// `host-refused` lines: the lane couldn't write its CLI's settings or session into the side's home/ because of what
+    /// the side left there (a link, a FIFO, a file it made read-only). The side's own failure (review #2), not a void.
+    pub host_refused: Vec<String>,
     pub lines: u64,
 }
 
@@ -110,7 +114,7 @@ impl Sum {
             "models": self.models, "thinking": self.thinking, "meters": self.meters,
             "context": {"first": self.context_first, "last": self.context_last, "largest": self.context_largest, "requests": self.context_requests},
             "trims": {"count": self.trims, "results": self.trimmed_results, "chars": self.trimmed_chars},
-            "session_tampered": self.session_tampered, "blocked": self.blocked,
+            "session_tampered": self.session_tampered, "blocked": self.blocked, "host_refused": self.host_refused,
         })
     }
 }
@@ -174,6 +178,7 @@ pub fn sum_ledger(text: &str, prices: &Prices, test_price: Option<&Value>) -> Su
             }
             "session-tampered" => s.session_tampered.push(e["what"].as_str().unwrap_or("the session file was changed").into()),
             "blocked" => s.blocked.push(e["why"].as_str().unwrap_or("a tool the lane doesn't give").into()),
+            "host-refused" => s.host_refused.push(e["what"].as_str().unwrap_or("home/: refused").into()),
             "plan-limit" => {
                 s.plan_limit = Some(e.clone());
                 s.plan_limits += 1;
@@ -213,6 +218,16 @@ mod tests {
         assert_eq!(s.blocked, vec!["provider-side or built-in tool advisor_20260301 (advisor)"]);
         assert!(s.infra.is_empty(), "a refused tool is the model's side: no infra, so the runner doesn't void the turn");
         assert_eq!(s.json()["blocked"][0], "provider-side or built-in tool advisor_20260301 (advisor)");
+    }
+
+    #[test]
+    fn a_refused_home_write_is_kept_in_the_sum_and_is_no_void() {
+        let p = prices();
+        let text = "{\"type\":\"host-refused\",\"what\":\"home/.claude/settings.json: is a symbolic link (refused)\"}\n";
+        let s = sum_ledger(text, &p, None);
+        assert_eq!(s.host_refused, vec!["home/.claude/settings.json: is a symbolic link (refused)"]);
+        assert!(s.infra.is_empty(), "the side's own failure: no infra, so the runner doesn't void the turn");
+        assert_eq!(s.json()["host_refused"][0], "home/.claude/settings.json: is a symbolic link (refused)");
     }
 
     #[test]

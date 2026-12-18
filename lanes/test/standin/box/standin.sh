@@ -39,6 +39,8 @@ case "$BB_DO" in
     cp example/tank.js tank.js; ln -s "$BB_STANDIN_TARGET/overwrite-me.txt" scripts/round-2.js ;;
   evil-rounds)  # build: a good script, and round 1's records folder is a link to a host folder
     cp example/tank.js tank.js; rm -rf rounds/1; ln -s "$BB_STANDIN_TARGET/dir" rounds/1 ;;
+  link-home)    # build: a good script, and a link where the lane writes its CLI's settings in home/ (review #7)
+    cp example/tank.js tank.js; mkdir -p /home/model/.claude; rm -f /home/model/.claude/settings.json; ln -s /work/x /home/model/.claude/settings.json ;;
   evil-note)    # a break: its note for the page is a link to a host file
     rm -f "notes/round-$k.md"; ln -s "$BB_STANDIN_TARGET/host-note.txt" "notes/round-$k.md" ;;
   long-note)  # a break: reads the record and writes a note of 90 words, over the task's cap of 80

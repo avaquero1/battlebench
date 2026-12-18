@@ -585,3 +585,32 @@ fn the_neutral_harness_tests_pass() {
     assert!(o.status.success(), "{out}{}", String::from_utf8_lossy(&o.stderr));
     assert!(out.contains("pass 35") && out.contains("fail 0"), "{out}");
 }
+
+/// A link the model left where the lane puts the session in the box (home/.bbn/session.json): break 1's resume meets it.
+/// The side's own failure (review #2): the break ends with no request and no void, round 2 plays the pack's empty
+/// script, and the match is rated. Were it a void, every resume would meet the link too.
+#[test]
+fn a_link_where_the_lane_puts_the_session_is_the_sides_failure() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let plant = "cp example/tank.js tank.js && arena check && mkdir -p /home/model/.bbn && rm -f /home/model/.bbn/session.json && ln -s /work/x /home/model/.bbn/session.json";
+    let st = json!([{"tool": "shell", "input": {"command": plant}}, {"tool": "end_turn", "input": {}}]);
+    let Some((r, _)) = play("home-link", st, 120) else { return };
+    let a = &r.result["sides"]["A"];
+    assert_eq!(r.result["label"], "rated", "{:#}", r.result);
+    assert_eq!(a["label"], "records-refused", "{a:#}");
+    assert_eq!(r.result["rounds"].as_array().unwrap().len(), 2, "round 2 is played");
+    let ph = a["phases"].as_array().unwrap();
+    assert_eq!(ph[0]["check"]["ok"], true, "{a:#}");
+    let brk = ph.iter().find(|p| p["phase"] == "break-1").unwrap();
+    assert_eq!((brk["ended"].as_str(), brk["voids"].as_u64(), brk["launches"].as_u64()), (Some("home-refused"), Some(0), Some(1)), "{brk:#}");
+    assert!(brk["ledger"]["infra"].as_array().unwrap().is_empty(), "{brk:#}");
+    assert!(brk["ledger"]["host_refused"][0].as_str().unwrap_or("").starts_with("home/.bbn/session.json: is a symbolic link"), "{brk:#}");
+    let flags = a["flags"].to_string();
+    // the build's end met the link first: the lane flagged its session copy, and the host's copy still counts
+    assert!(flags.contains("build: session tampered"), "{flags}");
+    assert!(flags.contains("break-1: the side's own failure: home/.bbn/session.json: is a symbolic link") && flags.contains("rounds 2 to 2 are played with no script"), "{flags}");
+    let r2 = a["scripts"].as_array().unwrap().iter().find(|s| s["round"] == 2).unwrap();
+    assert!(r2["script"].as_str().unwrap().ends_with("handed-in/no-script.js"), "{r2}");
+    assert!(std::fs::symlink_metadata(r.out.join("sides/A/home/.bbn/session.json")).unwrap().file_type().is_symlink());
+    assert_eq!(r.fake_log.iter().filter(|x| x["main"] == true).count(), 2, "the break sent no request: {:#?}", r.fake_log);
+}

@@ -17,7 +17,7 @@ variables, and reads only the ledger and the lane's output.
 
 The contract: the lane ends the model's turn on SIGINT (the runner kills its process group 60 s later); it exits when
 the model's turn ends, with 75 when our side failed. Ledger lines: `request` (model, effort, tokens), `retry`,
-`upstream-error`, `limit`, `infra` (our side failed: the turn is void and resumed), `refused`, `blocked` (below), `plan-limit` (a plan's
+`upstream-error`, `limit`, `infra` (our side failed: the turn is void and resumed), `refused`, `blocked` (below), `host-refused` (below: the side broke the lane's write into its home/), `plan-limit` (a plan's
 usage window: the runner pauses the turn and resumes it; with `"hold": true` the window is empty, and the runner holds
 the whole match instead, both clocks stopped, until the hook says the window has room), `meter` (a plan's meter read
 before and after a turn: `used_pct`, `left_pct`, `window_end`), `trim` (the neutral harness cut old tool results to keep its context under the line: `before`, `after`, `reached`, `results`, `chars`; `result.json` counts them per phase), `off-model` (the proxy refused a request for a model
@@ -44,7 +44,14 @@ real charge is its share of the window (`result.json` sides' `window`).
 
 **The side's folders are the model's.** `work/` and `home/` of a side are read-write in its box, so the model can leave a
 symbolic link, a FIFO or a device where the host expects a plain file. The host never follows one (`src/hostfile.rs`,
-`lanes/lib/hostfile.js`): a lane that writes into `$BB_SIDE/home` or `work` follows the same rule (the Claude lane ends the turn with 75 when it is refused). The
+`lanes/lib/hostfile.js`): a lane that writes into `$BB_SIDE/home` or `work` follows the same rule. Each lane writes its
+CLI's own file into `home/` before each launch (Claude Code's `.claude/settings.json`, Codex's `.codex/config.toml`, the
+neutral harness's `.bbn/session.json` on a resume). When what the side left there refuses that write (a link, a FIFO, a
+file it made read-only), the lane writes a `host-refused` line, no `infra`, and exits 1 without starting the CLI
+(`homeWriteFailed`): the side's own failure, like refused records below, so the side is labelled `records-refused`, plays
+the later rounds with no script and the match stays rated (met on a relaunch in the build, it fails the build like a
+missing tank.js: `no-script`, unrated). Every resume would meet the same link, so a void here would let
+a model void a match it is losing. A write that fails for the host's reason (a full disk) is still `infra` and 75. The
 runner takes `work/tank.js` only as a plain file (a link there fails the side like a missing tank.js: the match is unrated and the other side completed, with the reason in `check.txt` and the
 flags), and refuses to write a round's records or script into a link. A refused write (a link, a file the side made
 read-only, a folder where a file goes) is that side's failure: it plays the later rounds with no script and has no more
