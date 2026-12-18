@@ -3,6 +3,11 @@
 // socket (the proxy's upstream in tests is unix:<socket>) and plays a script of steps, one assistant message per step:
 //   { "tool": "Bash", "input": { "command": "..." } }     a tool call (any tool name the CLI has)
 //   { "text": "..." }                                      a final answer (end_turn)
+//   { "blocks": [ {"type":"thinking","thinking":"...","signature":"..."}, {"type":"text","text":"..."},
+//                 {"type":"tool_use","name":"shell","input":{...}[,"cut":true]}, {"type":"redacted_thinking","data":"..."} ] }
+//                                                          a reply of several content blocks, in order (a tool_use with
+//                                                          "cut" streams half of its input, as an output cap would);
+//                                                          "stopReason" sets the stop reason (default tool_use or end_turn)
 //   { "status": 429, "headers": {...}, "body": {...} }     an error answer (a plan window that ran out...)
 //   { "sseError": { "type": "...", "message": "..." } }    a 200 stream: message_start (with usage), then an `error` event
 //   any step may add "setMeter": {...} (written to the script's meterFile as JSON: a fake usage meter),
@@ -15,6 +20,7 @@
 // 5-hour window, 100 when unset).
 // The step is chosen by the number of the fake's own tool calls already in the request (so a resumed session goes on
 // where it stopped). Requests from the CLI that aren't the main loop (no tools: titles, quota checks) get a short text answer.
+// With "logBodies": true in the script, each request's log line also has its `body` (the whole request, to read what a harness sends).
 // Every request is logged to the script's log (JSON lines) WITHOUT any header value: for the login it logs only
 // whether the bearer token's (or else the x-api-key's) sha256 equals the expected one (authOk), and the header names.
 // `reminders` lists the first line of what the CLI adds to the model's messages: each system-role message's text, and
@@ -51,10 +57,13 @@ const thinkingBlock = (u) => (u.thinking ? { output_tokens_details: { thinking_t
 
 function message(model, step, u) {
     const id = `msg_fake_${++served}`;
-    const content = step.tool
-        ? [{ type: 'tool_use', id: `toolu_fake_${served}`, name: step.tool, input: step.input || {} }]
-        : [{ type: 'text', text: step.text || 'ok' }];
-    return { id, type: 'message', role: 'assistant', model, content, stop_reason: step.tool ? 'tool_use' : 'end_turn', stop_sequence: null, usage: Object.assign(usageBlock(u), { output_tokens: u.output || 0 }, thinkingBlock(u)) };
+    const content = step.blocks
+        ? step.blocks.map((b, i) => (b.type === 'tool_use' ? Object.assign({ id: `toolu_fake_${served}_${i}`, input: {} }, b) : b))
+        : step.tool
+            ? [{ type: 'tool_use', id: `toolu_fake_${served}`, name: step.tool, input: step.input || {} }]
+            : [{ type: 'text', text: step.text || 'ok' }];
+    const stop = step.stopReason || (content.some((b) => b.type === 'tool_use') ? 'tool_use' : 'end_turn');
+    return { id, type: 'message', role: 'assistant', model, content, stop_reason: stop, stop_sequence: null, usage: Object.assign(usageBlock(u), { output_tokens: u.output || 0 }, thinkingBlock(u)) };
 }
 
 function sse(res, m, u) {
@@ -62,18 +71,25 @@ function sse(res, m, u) {
     const ev = (type, data) => res.write(`event: ${type}\ndata: ${JSON.stringify(Object.assign({ type }, data))}\n\n`);
     ev('message_start', { message: Object.assign({}, m, { content: [], stop_reason: null, usage: usageBlock(u) }) });
     ev('ping', {});
-    const c = m.content[0];
-    if (c.type === 'tool_use') {
-        ev('content_block_start', { index: 0, content_block: { type: 'tool_use', id: c.id, name: c.name, input: {} } });
-        const j = JSON.stringify(c.input);
-        const half = Math.floor(j.length / 2); // two chunks, as the real stream splits it
-        ev('content_block_delta', { index: 0, delta: { type: 'input_json_delta', partial_json: j.slice(0, half) } });
-        ev('content_block_delta', { index: 0, delta: { type: 'input_json_delta', partial_json: j.slice(half) } });
-    } else {
-        ev('content_block_start', { index: 0, content_block: { type: 'text', text: '' } });
-        ev('content_block_delta', { index: 0, delta: { type: 'text_delta', text: c.text } });
-    }
-    ev('content_block_stop', { index: 0 });
+    m.content.forEach((c, index) => {
+        if (c.type === 'tool_use') {
+            ev('content_block_start', { index, content_block: { type: 'tool_use', id: c.id, name: c.name, input: {} } });
+            const j = JSON.stringify(c.input);
+            const half = Math.floor(j.length / 2); // two chunks, as the real stream splits it
+            ev('content_block_delta', { index, delta: { type: 'input_json_delta', partial_json: j.slice(0, half) } });
+            if (!c.cut) ev('content_block_delta', { index, delta: { type: 'input_json_delta', partial_json: j.slice(half) } });
+        } else if (c.type === 'thinking') {
+            ev('content_block_start', { index, content_block: { type: 'thinking', thinking: '' } });
+            ev('content_block_delta', { index, delta: { type: 'thinking_delta', thinking: c.thinking } });
+            ev('content_block_delta', { index, delta: { type: 'signature_delta', signature: c.signature || 'sig' } });
+        } else if (c.type === 'redacted_thinking') {
+            ev('content_block_start', { index, content_block: { type: 'redacted_thinking', data: c.data } });
+        } else {
+            ev('content_block_start', { index, content_block: { type: 'text', text: '' } });
+            ev('content_block_delta', { index, delta: { type: 'text_delta', text: c.text } });
+        }
+        ev('content_block_stop', { index });
+    });
     ev('message_delta', { delta: { stop_reason: m.stop_reason, stop_sequence: null }, usage: Object.assign({ output_tokens: u.output || 0 }, thinkingBlock(u)) });
     ev('message_stop', {});
     res.end();
@@ -102,6 +118,7 @@ const server = http.createServer((req, res) => {
             xApiKey: 'x-api-key' in req.headers, beta: (req.headers['anthropic-beta'] || '').split(',').map((s) => s.trim()).filter(Boolean),
             headerNames: Object.keys(req.headers).sort(), lastUser: lastText.slice(0, 300), reminders,
         };
+        if (sc.logBodies) { entry.body = j; entry.betaHeader = req.headers['anthropic-beta'] || null; }
         if (req.method === 'GET' && req.url.startsWith('/v1/api/openplatform/coding_plan/remains')) {
             const m = readMeter(sc), left = m.left === undefined ? 100 : m.left;
             log(Object.assign(entry, { answer: 'meter', left }));
@@ -158,7 +175,7 @@ const server = http.createServer((req, res) => {
             return res.end();
         }
         const m = message(j.model, step, u);
-        log(Object.assign(entry, { main, step: n, answer: 200, usage: u, sent: step.tool ? `tool:${step.tool}` : 'text' }));
+        log(Object.assign(entry, { main, step: n, answer: 200, usage: u, sent: step.tool ? `tool:${step.tool}` : step.blocks ? 'blocks' : 'text' }));
         if (j.stream) sse(res, m, u);
         else { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(m)); }
     });
