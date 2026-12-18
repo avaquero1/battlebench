@@ -87,7 +87,7 @@ fn the_diagnostics_of_stand_in_matches_sit_beside_the_rating() {
     assert!(again.contains("5 script versions, 0 played now"), "{again}");
 
     let r = json(&out.join("season-ratings.json"));
-    let mc = &r["cells"]["test/standin:mixed"];
+    let mc = &r["cells"]["standin:mixed"];
     let v: Vec<f64> = mc["gauntlet_versions"][0].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
     assert_eq!(v.len(), 4);
     assert_eq!(v[0], v[2], "the same script, the same score");
@@ -95,7 +95,7 @@ fn the_diagnostics_of_stand_in_matches_sit_beside_the_rating() {
     assert!((mc["general"].as_f64().unwrap() - (v[3] - v[0])).abs() < 1e-3);
     assert_eq!(mc["diagnostics"]["grounded"], json!({"logged": true, "read_first": [2, 3], "battled_after_last_edit": [3, 4], "unseen": 0}));
     assert_eq!(mc["diagnostics"]["size"][0]["changed"], json!([1, 1, 0, 1]));
-    let fr = &r["cells"]["test/standin:faulty"]["diagnostics"]["running"];
+    let fr = &r["cells"]["standin:faulty"]["diagnostics"]["running"];
     assert_eq!((fr["rounds"].as_u64(), fr["battles"].as_u64()), (Some(5), Some(15)));
     // two errors, a soft stop and a restart a battle; a round is three battles, so three times that
     assert_eq!((fr["errors_a_battle"].as_f64(), fr["soft_stops_a_battle"].as_f64(), fr["restarts_a_battle"].as_f64()), (Some(2.0), Some(1.0), Some(1.0)));

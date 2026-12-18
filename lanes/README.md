@@ -42,6 +42,32 @@ read-only, a folder where a file goes) is that side's failure: it plays the late
 breaks, the rounds already played keep their score, and the match stays rated. A write that fails for the host's own
 reason (a full disk) stops the match as void, with the rounds played so far and their score in `result.json`.
 
+## The harness
+
+The harness is the program that runs the model's turn (Claude Code, Codex, the neutral Battle Bench harness `bbn`, a
+stand-in). It is a variable of every result, like the model and its effort, so every lane names it in `lane.json`:
+
+```json
+"harness": { "name": "claude-code", "version": "2.1.300" }
+"harness": { "name": "codex", "version": "0.178.0" }
+"harness": { "name": "bbn", "version": "1", "key": "bbn-1", "sha256": "<hash of bbn.js, its adapters and its fixed texts>" }
+```
+
+`name` and `version` are required (the runner refuses a lane without them). A native lane's version is its pinned CLI's
+(`cli.version`; a test checks they agree). `key` is the part of the cell that splits players, and defaults to `name`:
+Claude Code 2.1.300 and 2.1.301 are one player with a recorded version, and `bbn` sets `bbn-1` so that bbn 2 is a new one
+(`src/harness.rs`). A lane that wraps another CLI writes the version it really ran as `version` in `lane-info.json`; the runner records it
+as `seen`, shows it instead of the declared one, and flags a difference (`harness: the lane declares X and ran Y`).
+
+Where it goes: `match.json` and `result.json` (each side's `spec.harness`: name, version, key, label, and `seen` in
+`result.json`), `summary.md` ("claude-opus-5-5 · medium · Claude Code 2.1.300 (api-key/claude)"), the replay's side card, the
+stat sheet's Harness row (and the context, compactions and trims of each phase), the season page's Harness column and the
+report. A cell is `harness:model:effort`; the lane (the login route: API key or plan) is a column, so the same harness
+through two lanes is one player and two harnesses are two. A folder from before the field reads as the lane meant
+(`*/claude` and `plan/minimax` are Claude Code, `*/codex` is Codex, `test/*` is the stand-in; marked "worked out from the
+lane"), with the version `match.json` kept of the lane's CLI. A ratings file written with the old `lane:model:effort`
+keys still rates its cell when exactly one of the cell's old keys is in it.
+
 ## The tool log
 
 The season report's Grounded column (design 5.7) reads each turn's lane output (`phases/<phase>/lane.out`, the lane's
@@ -63,7 +89,8 @@ before it runs it: `{"type":"tool_use","name":"Bash","input":{"command":"…"}}`
   folder of its own and read only by its proxy (`plan/codex/README.md`). `plan/minimax` runs MiniMax's models through Claude
   Code against MiniMax's Anthropic-compatible API on a plan's key, with its own hook (`plan/minimax/hook/`). Its hook (`plan/hook/`, set as the runner's `hook`)
   keeps the night window, the nightly cap and a quiet machine.
-- **`test/`**: `standin`, a scripted stand-in for the runner's tests, and `metered`, the same stand-in as a lane the
+- **`test/`**: `standin`, a scripted stand-in for the runner's tests, `standin-b`, the same stand-in with a second
+  harness field (it declares version 2 and runs 2.0.1, for the tests of the harness in the reports), and `metered`, the same stand-in as a lane the
   hook's meter watches (`"metered": true`). They play only on a test deal.
 - **`lib/`**: shared by the lanes: `proxy.js` (counts tokens, refuses provider-side tools and requests past the money
   limit, and with `--model` any model but the side's; forwards under the upstream's own path; the login is the lane's
