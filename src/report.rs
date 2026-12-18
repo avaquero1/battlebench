@@ -353,12 +353,12 @@ pub fn markdown(title: &str, cells: &BTreeMap<String, Cell>, played: &[Played], 
         writeln!(s).unwrap();
     }
     let rt = |k: &str| get(k, "rating").map(thousands).unwrap_or("—".into());
-    writeln!(s, "## Diagnostics (design 5.7)\n\nShown beside the rating, never in it; the rating is repeated only to read them against.\n\n### The scripts\n\n| Cell | Rating | Build | General | Gauntlet by version | Adapt | Bounce-back |\n|---|---|---|---|---|---|---|").unwrap();
+    writeln!(s, "## Diagnostics (design 5.7)\n\nShown beside the rating, never in it; the rating is repeated only to read them against. Every number below is over the cell's completed sides: a side that failed (refused, no-script, stalled, void) is left out and named beside its cell.\n\n### The scripts\n\n| Cell | Rating | Build | General | Gauntlet by version | Adapt | Bounce-back |\n|---|---|---|---|---|---|---|").unwrap();
     for (k, c) in &rows {
         writeln!(
             s,
             "| {} | {} | {} | {} | {} | {} | {} |",
-            c.display_name(),
+            c.name_with_left_out(),
             rt(k),
             pct_or_dash(get(k, "build")),
             get(k, "general").map(|g| signed(g * 100.0)).unwrap_or("—".into()),
@@ -371,12 +371,12 @@ pub fn markdown(title: &str, cells: &BTreeMap<String, Cell>, played: &[Played], 
     let diags: Vec<season::DiagText> = rows.iter().map(|(_, c)| season::diag_text(c)).collect();
     writeln!(s, "\n### How it worked\n\n| Cell | Rating | Read the record first | Battled after the last edit | Errors · soft stops · restarts a battle | Errors · soft stops · restarts a round | Ops a tick: median · largest |\n|---|---|---|---|---|---|---|").unwrap();
     for ((k, c), d) in rows.iter().zip(&diags) {
-        writeln!(s, "| {} | {} | {} | {} | {} | {} | {} |", c.display_name(), rt(k), d.read_first, d.tested, d.running, d.running_round, d.ops).unwrap();
+        writeln!(s, "| {} | {} | {} | {} | {} | {} | {} |", c.name_with_left_out(), rt(k), d.read_first, d.tested, d.running, d.running_round, d.ops).unwrap();
     }
     writeln!(s, "\nGrounded (from the tool log): breaks where the model read that round's record before its first edit of tank.js, and phases where it battled (arena battle, series or ghost) after its last edit; unseen = the script changed but no edit was in the log. Running: ticks that ended in an error, a soft stop or a restart, as a mean per battle and per round (a round is the sum of its three battles); ops a tick against the 100 M budget.").unwrap();
     writeln!(s, "\n### Size\n\n| Cell | Rating | Lines in tank.js | Lines changed per break | Context per phase |\n|---|---|---|---|---|").unwrap();
     for ((k, c), d) in rows.iter().zip(&diags) {
-        writeln!(s, "| {} | {} | {} | {} | {} |", c.display_name(), rt(k), d.lines, d.changed, d.context).unwrap();
+        writeln!(s, "| {} | {} | {} | {} | {} |", c.name_with_left_out(), rt(k), d.lines, d.changed, d.context).unwrap();
     }
     writeln!(s, "\nLines of each version that played; lines added and removed between one round's script and the next; the largest context of one request in the build and each break (tokens, from the gateway's ledger).").unwrap();
     if let Some(g) = ratings.get("gauntlet") {
@@ -420,7 +420,9 @@ pub fn diagnostics(c: &Cell) -> Value {
     let r = &c.running;
     let per = |n: u64, of: u32| if of == 0 { Value::Null } else { json!((n as f64 / of as f64 * 10.0).round() / 10.0) };
     let (med, max) = r.ops_median_max().map_or((Value::Null, Value::Null), |(m, x)| (json!(m), json!(x)));
+    // Design 5.5: every number here is over the completed sides; the failed ones are named beside them.
     let mut v = json!({
+        "completed_sides": c.completed, "left_out": c.failures,
         "running": {
             "rounds": r.rounds, "battles": r.battles,
             "errors_a_battle": per(r.errors, r.battles), "soft_stops_a_battle": per(r.soft_stops, r.battles), "restarts_a_battle": per(r.restarts, r.battles), "dead_battles": r.dead_battles,

@@ -75,6 +75,19 @@ impl Cell {
         (!v.is_empty()).then(|| v.iter().sum::<f64>() / v.len() as f64)
     }
 
+    /// What the diagnostics left out, for a note beside them: "1 of 3 sides left out (refused)". None when all completed.
+    pub fn left_out_text(&self) -> Option<String> {
+        (!self.failures.is_empty()).then(|| format!("{} of {} sides left out ({})", self.failures.len(), self.played, self.failures.join(", ")))
+    }
+
+    /// The display name with the sides the diagnostics left out, for the Markdown tables.
+    pub fn name_with_left_out(&self) -> String {
+        match self.left_out_text() {
+            Some(t) => format!("{} ({t})", self.display_name()),
+            None => self.display_name(),
+        }
+    }
+
     /// Mean dollars per completed side at list price.
     pub fn usd_per_side(&self) -> Option<f64> {
         Cell::mean(&self.usd)
@@ -523,7 +536,9 @@ pub fn count(dirs: &[PathBuf]) -> Result<(BTreeMap<String, Cell>, Vec<Played>), 
                 c.practice += n;
                 c.practice_floor |= floor;
             }
-            if !c.house {
+            // Scripts, Grounded, Size and Running are means over completed sides too (design 5.5): a failed side's tool log
+            // and partial work are listed under Completed, not averaged in.
+            if !c.house && completed {
                 let mut versions: Vec<(String, PathBuf)> = vec![];
                 for x in s["scripts"].as_array().into_iter().flatten() {
                     let (Some(p), sha) = (x["script"].as_str(), x["sha256"].as_str().unwrap_or("")) else { continue };
@@ -537,7 +552,9 @@ pub fn count(dirs: &[PathBuf]) -> Result<(BTreeMap<String, Cell>, Vec<Played>), 
                 }
                 c.sides.push(crate::diag::side(dir, &res, slot));
             }
-            c.running.add(&crate::diag::side_running(dir, &res, slot));
+            if completed {
+                c.running.add(&crate::diag::side_running(dir, &res, slot));
+            }
             if !rated {
                 continue;
             }
@@ -766,6 +783,11 @@ pub fn diag_text(c: &Cell) -> DiagText {
     let ctx: Vec<Vec<f64>> = sides.iter().map(|s| s.context.iter().filter_map(|(_, c)| c.map(|c| c as f64)).collect()).collect();
     let context = dots(&mean_at(&ctx), count_k);
     DiagText { read_first: ground(sum(crate::diag::Side::read_first), "breaks"), tested: ground(sum(crate::diag::Side::tested), "phases"), running, running_round, ops, lines, changed, context }
+}
+
+/// A small line under a cell's name in the diagnostics tables: the sides they leave out (design 5.5).
+fn left_out_html(c: &Cell) -> String {
+    c.left_out_text().map(|t| format!("<small>{}</small>", html_escape(&t))).unwrap_or_default()
 }
 
 /// The cost and time of one model cell as text (design 5.3), for the page and the Markdown report. Dollars, times, pauses
@@ -1051,8 +1073,9 @@ pub fn page_in(dirs: &[PathBuf], ratings: Option<&Value>, title: &str, out: Opti
     for (key, c) in &rows {
         write!(
             h,
-            "<tr><td><b>{}</b></td><td class=\"num t3\" data-l=\"Rating\">{}</td><td class=\"num\" data-l=\"Build\">{}</td><td class=\"num\" data-l=\"General\">{}</td><td class=\"num full\" data-l=\"Gauntlet by version\">{}</td><td class=\"num\" data-l=\"Adapt\">{}</td><td class=\"num\" data-l=\"Bounce-back\">{}</td></tr>",
+            "<tr><td><b>{}</b>{}</td><td class=\"num t3\" data-l=\"Rating\">{}</td><td class=\"num\" data-l=\"Build\">{}</td><td class=\"num\" data-l=\"General\">{}</td><td class=\"num full\" data-l=\"Gauntlet by version\">{}</td><td class=\"num\" data-l=\"Adapt\">{}</td><td class=\"num\" data-l=\"Bounce-back\">{}</td></tr>",
             html_escape(&c.display_name()),
+            left_out_html(c),
             rating_text(key),
             pct_or_dash(rating(key, "build")),
             rating(key, "general").map(|g| signed(g * 100.0)).unwrap_or("—".into()),
@@ -1062,14 +1085,15 @@ pub fn page_in(dirs: &[PathBuf], ratings: Option<&Value>, title: &str, out: Opti
         )
         .unwrap();
     }
-    h.push_str("</tbody></table></div><p class=\"foot\">Build: the gauntlet score of the first script (the six house bots on every gauntlet map, both sides, draws half). General: the last script's score minus the first's, in points. Gauntlet by version: every script version that played, in order; a version is played on the gauntlet once, whatever side or match hands it in again. Bounce-back: the win rate in the round after a lost round.</p>");
+    h.push_str("</tbody></table></div><p class=\"foot\">Build: the gauntlet score of the first script (the six house bots on every gauntlet map, both sides, draws half). General: the last script's score minus the first's, in points. Every number in these three tables is over the cell's completed sides: a side that failed (refused, no-script, stalled, void) is left out and named under its cell. Gauntlet by version: every script version that played, in order; a version is played on the gauntlet once, whatever side or match hands it in again. Bounce-back: the win rate in the round after a lost round.</p>");
     h.push_str("<h3 class=\"sub\">How it worked</h3><div class=\"scroll\"><table><thead><tr><th>Cell</th><th>Rating</th><th>Read the record first</th><th>Battled after the last edit</th><th>Errors · soft stops · restarts a battle</th><th>Errors · soft stops · restarts a round</th><th>Ops a tick: median · largest</th></tr></thead><tbody>");
     let diags: Vec<DiagText> = rows.iter().map(|(_, c)| diag_text(c)).collect();
     for ((key, c), d) in rows.iter().zip(&diags) {
         write!(
             h,
-            "<tr><td><b>{}</b></td><td class=\"num t3\" data-l=\"Rating\">{}</td><td class=\"full\" data-l=\"Read the record first\">{}</td><td class=\"full\" data-l=\"Battled after the last edit\">{}</td><td class=\"num full\" data-l=\"Errors · soft stops · restarts a battle\">{}</td><td class=\"num full\" data-l=\"Errors · soft stops · restarts a round\">{}</td><td class=\"num full\" data-l=\"Ops a tick: median · largest\">{}</td></tr>",
+            "<tr><td><b>{}</b>{}</td><td class=\"num t3\" data-l=\"Rating\">{}</td><td class=\"full\" data-l=\"Read the record first\">{}</td><td class=\"full\" data-l=\"Battled after the last edit\">{}</td><td class=\"num full\" data-l=\"Errors · soft stops · restarts a battle\">{}</td><td class=\"num full\" data-l=\"Errors · soft stops · restarts a round\">{}</td><td class=\"num full\" data-l=\"Ops a tick: median · largest\">{}</td></tr>",
             html_escape(&c.display_name()),
+            left_out_html(c),
             rating_text(key),
             html_escape(&d.read_first),
             html_escape(&d.tested),
@@ -1084,8 +1108,9 @@ pub fn page_in(dirs: &[PathBuf], ratings: Option<&Value>, title: &str, out: Opti
     for ((key, c), d) in rows.iter().zip(&diags) {
         write!(
             h,
-            "<tr><td><b>{}</b></td><td class=\"num t3\" data-l=\"Rating\">{}</td><td class=\"num full\" data-l=\"Lines in tank.js\">{}</td><td class=\"num full\" data-l=\"Lines changed per break\">{}</td><td class=\"num full\" data-l=\"Context per phase\">{}</td></tr>",
+            "<tr><td><b>{}</b>{}</td><td class=\"num t3\" data-l=\"Rating\">{}</td><td class=\"num full\" data-l=\"Lines in tank.js\">{}</td><td class=\"num full\" data-l=\"Lines changed per break\">{}</td><td class=\"num full\" data-l=\"Context per phase\">{}</td></tr>",
             html_escape(&c.display_name()),
+            left_out_html(c),
             rating_text(key),
             html_escape(&d.lines),
             html_escape(&d.changed),

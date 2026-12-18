@@ -443,3 +443,50 @@ fn a_failed_side_is_out_of_the_means_and_in_the_real_charge() {
     let t = season::cost_text(&cells["claude-code:claude-x:high"]);
     assert_eq!((t.usd.as_str(), t.paused.as_str(), t.practice.as_str(), t.charge.as_str()), ("—", "—", "—", "API credit $1.00"));
 }
+
+/// One round of one battle for side A (west), `errors` ticks ending in an error.
+fn give_orders(m: &Path, errors: usize) {
+    let rows: String = (0..errors.max(1)).map(|t| format!("{t},west,,,,0,10,{}\n", if errors > 0 { "error" } else { "ok" })).collect();
+    std::fs::create_dir_all(m.join("rounds/1/1")).unwrap();
+    std::fs::write(m.join("rounds/1/summary.json"), json!({"format": "bb1-round/1", "battles": [{}]}).to_string()).unwrap();
+    std::fs::write(m.join("rounds/1/1/orders.csv"), format!("tick,tank,drive,body,turret,fire,ops,outcome\n{rows}")).unwrap();
+}
+
+#[test]
+fn a_failed_side_is_left_out_of_the_diagnostics_and_named() {
+    let dir = base("failed-diag");
+    let m = dir.join("matches");
+    let mut dirs = vec![];
+    for (id, label, errors) in [("ok", "completed", 0), ("bad", "refused", 40)] {
+        let d = fake_match(&m, id, "bb1", false, "p1", [model("claude-x"), house("still")], &["A", "B", "A"], vec![]);
+        let mut r: Value = serde_json::from_str(&std::fs::read_to_string(d.join("result.json")).unwrap()).unwrap();
+        r["rounds"] = json!([{"round": 1, "winner": "A", "west": "A"}]);
+        if label != "completed" {
+            r["label"] = json!("unrated");
+            r["sides"]["A"]["label"] = json!(label);
+            r["sides"]["A"]["scripts"] = json!([{"round": 1, "script": "sides/A/work/tank.js", "sha256": "abc"}]);
+        }
+        std::fs::write(d.join("result.json"), r.to_string()).unwrap();
+        give_orders(&d, errors);
+        dirs.push(d);
+    }
+    let (cells, _) = season::count(&dirs).unwrap();
+    let c = &cells["claude-code:claude-x:high"];
+    assert_eq!((c.played, c.completed), (2, 1));
+    assert_eq!(c.sides.len(), 1, "Grounded and Size: the completed side only");
+    assert_eq!(c.scripts.len(), 0, "the failed side's script does not play the gauntlet");
+    assert_eq!((c.running.battles, c.running.rounds, c.running.errors), (1, 1, 0), "Running: the completed side only");
+    assert_eq!(c.left_out_text().as_deref(), Some("1 of 2 sides left out (refused)"));
+    let v = battlebench::report::diagnostics(c);
+    assert_eq!((v["completed_sides"].as_u64(), v["left_out"].clone()), (Some(1), json!(["refused"])));
+    assert_eq!(v["running"]["errors_a_battle"].as_f64(), Some(0.0));
+    // the report names it beside each diagnostics table, the page too
+    let out = dir.join("views");
+    let o = report(&[&dirs[0], &dirs[1]], &out, &["--mixed"]);
+    assert!(o.status.success(), "{}", text(&o));
+    let md = std::fs::read_to_string(out.join("season.md")).unwrap();
+    let diag = md.split("## Diagnostics").nth(1).unwrap().split("\n## Limits").next().unwrap();
+    assert_eq!(diag.matches("1 of 2 sides left out (refused)").count(), 3, "{diag}");
+    let page = std::fs::read_to_string(out.join("season.html")).unwrap();
+    assert_eq!(page.matches("<small>1 of 2 sides left out (refused)</small>").count(), 3);
+}
