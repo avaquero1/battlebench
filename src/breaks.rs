@@ -4,7 +4,8 @@
 //! its command.
 //!
 //! - **The tool log** is each turn's `phases/<phase>/lane.out` (lanes/README.md): Claude Code's stream-json (each tool
-//!   result carries a timestamp) or a lane's plain `{"type":"tool_use",...}` lines (Codex; no times).
+//!   result carries a timestamp) or a lane's plain `{"type":"tool_use",...}` lines (Codex: no times; the neutral harness:
+//!   `t`, when the call ended, and `r`, the request that asked for it).
 //! - **Times.** A tool call's time runs from the end of the request that asked for it (the `t` of that request in the
 //!   phase's ledger) to its result's timestamp. The time between a result (or the phase's start) and the end of the
 //!   next request is the model's: "thinking", which also holds writing its answer. With no timestamps, times are null.
@@ -209,8 +210,10 @@ pub fn calls(text: &str) -> Vec<Call> {
         let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
         match v["type"].as_str() {
             Some("tool_use") => {
-                // a lane's plain line: one call per line, no times
-                out.push(Call { name: v["name"].as_str().unwrap_or("").into(), input: v["input"].clone(), failed: v["is_error"] == true, msg: 1_000_000 + plain, result_at: None });
+                // a lane's plain line: one call per line. The neutral harness gives each the time the call ended (`t`) and the
+                // request that asked for it (`r`: the calls of one reply are one message); Codex's and older lines have neither
+                let msg = v["r"].as_u64().map_or(1_000_000 + plain, |r| 2_000_000 + r as usize);
+                out.push(Call { name: v["name"].as_str().unwrap_or("").into(), input: v["input"].clone(), failed: v["is_error"] == true, msg, result_at: v["t"].as_str().and_then(parse_iso) });
                 plain += 1;
             }
             Some("assistant") => {

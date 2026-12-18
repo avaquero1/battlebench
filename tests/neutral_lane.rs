@@ -239,6 +239,21 @@ fn steps(extra: Option<Value>) -> Value {
     Value::Array(s)
 }
 
+/// The tool log: each plain line says when the call ended (`t`) and which request asked for it (`r`), so the break story times the calls.
+fn check_tool_times(out: &Path) {
+    let side = out.join("sides/A");
+    for ph in ["build", "break-1"] {
+        let lines: Vec<Value> = std::fs::read_to_string(side.join("phases").join(ph).join("lane.out")).unwrap().lines().filter_map(|l| serde_json::from_str(l).ok()).filter(|e: &Value| e["type"] == "tool_use").collect();
+        assert!(!lines.is_empty());
+        assert!(lines.iter().all(|e| e["t"].as_str().is_some_and(|t| battlebench::breaks::parse_iso(t).is_some()) && e["r"].as_u64().is_some_and(|r| r >= 1)), "{ph}: {lines:?}");
+    }
+    let (_, _, sdata) = battlebench::sheet::render(out, None).unwrap();
+    for b in sdata["sides"]["A"]["breaks"].as_array().unwrap() {
+        assert_eq!(b["times"], true, "{}: the calls have times", b["phase"]);
+        assert!(b["tool_s"].as_f64().is_some() && b["thinking_s"].as_f64().is_some(), "{b}");
+    }
+}
+
 #[test]
 fn a_match_on_the_neutral_lane_plays_end_to_end() {
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
@@ -272,6 +287,7 @@ fn a_match_on_the_neutral_lane_plays_end_to_end() {
     let li: Value = serde_json::from_str(&std::fs::read_to_string(side.join("lane/lane-info.json")).unwrap()).unwrap();
     let pinned: Value = serde_json::from_str(&std::fs::read_to_string(repo().join("lanes/api-key/neutral-claude/lane.json")).unwrap()).unwrap();
     assert_eq!(li["harness"], pinned["harness"], "the lane records the harness it ran, as pinned");
+    check_tool_times(&r.out);
     assert_eq!(li["login"], "env");
     assert_eq!(li["loginSha256"].as_str().unwrap(), &hex(&Sha256::digest(secret.as_bytes()))[..12]);
     // one session for the match: the break's first request carries the build's messages, then its own message
@@ -362,6 +378,7 @@ fn a_match_on_the_neutral_openai_lane_plays_end_to_end() {
     let li: Value = serde_json::from_str(&std::fs::read_to_string(side.join("lane/lane-info.json")).unwrap()).unwrap();
     let pinned: Value = serde_json::from_str(&std::fs::read_to_string(repo().join("lanes/api-key/neutral-openai/lane.json")).unwrap()).unwrap();
     assert_eq!(li["harness"], pinned["harness"]);
+    check_tool_times(&r.out);
     assert_eq!((li["protocol"].as_str(), li["login"].as_str()), (Some("responses"), Some("env")));
     assert_eq!(li["effort"], json!({"asked": "low", "sent": "low"}));
     // the break resumed the build's session in the box: the build's reasoning items (encrypted) and calls came back unchanged
@@ -532,5 +549,5 @@ fn the_neutral_harness_tests_pass() {
     };
     let out = String::from_utf8_lossy(&o.stdout);
     assert!(o.status.success(), "{out}{}", String::from_utf8_lossy(&o.stderr));
-    assert!(out.contains("pass 33") && out.contains("fail 0"), "{out}");
+    assert!(out.contains("pass 34") && out.contains("fail 0"), "{out}");
 }

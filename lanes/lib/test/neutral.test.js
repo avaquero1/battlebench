@@ -216,6 +216,21 @@ test('the loop: every tool is called, end_turn ends the turn at once, and the re
     assert.deepStrictEqual(r.tool.map((l) => [l.name, !!l.is_error]), [['Write', false], ['Bash', false], ['Read', false], ['Edit', false], ['Edit', true], ['Bash', true]]);
     assert.strictEqual(r.tool[0].input.file_path, path.join(r.work, 'tank.js'));
     assert.deepStrictEqual(r.tool[1].input, { command: 'echo hi' });
+    // each line says when its call ended (`t`, the ledger's ISO form) and which request asked for it (`r`): six calls of one reply, one request
+    assert.ok(r.tool.every((l) => /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(l.t) && l.r === 1), JSON.stringify(r.tool));
+    assert.ok(r.tool.every((l, i) => i === 0 || l.t >= r.tool[i - 1].t), 'in the order the calls ran');
+    assert.ok(Math.abs(Date.parse(r.tool[0].t) - Date.now()) < 60000);
+});
+
+test('the tool log\'s `t` and `r` follow the calls: a later reply has the next request number and a later time', async () => {
+    const r = await run('tool-log-time', [
+        { blocks: [sh('sleep 0.3')] },
+        { blocks: [sh('echo two'), sh('echo three')] },
+        { blocks: [tc('end_turn', {})] },
+    ]);
+    assert.strictEqual(r.code, 0, r.err);
+    assert.deepStrictEqual(r.tool.map((l) => l.r), [1, 2, 2]);
+    assert.ok(Date.parse(r.tool[1].t) >= Date.parse(r.tool[0].t), r.tool.map((l) => l.t).join(' '));
 });
 
 test('the request: the fixed texts, five plain tools, adaptive thinking and the effort, cache points on the system prompt and the last message', async () => {
@@ -451,7 +466,8 @@ test('the same scripted turn on both protocols: the same work, results, tool log
     assert.deepStrictEqual(res.map((x) => !!x.is_error), [false, false, false, false, true, true, true, true]);
     assert.match(res[7].content, /^There is no tool named web_search\./);
     // the tool log and the ending are the same
-    assert.deepStrictEqual(o.tool, a.tool.map((l) => JSON.parse(JSON.stringify(l).split(a.work).join(o.work))));
+    const timeless = (l) => { const { t, ...rest } = l; return rest; }; // the time of a call is the run's own; its request number is the same on both
+    assert.deepStrictEqual(o.tool.map(timeless), a.tool.map((l) => timeless(JSON.parse(JSON.stringify(l).split(a.work).join(o.work)))));
     assert.deepStrictEqual(o.tool.map((l) => [l.name, !!l.is_error]), [['Write', false], ['Bash', false], ['Read', false], ['Edit', false], ['Edit', true], ['Bash', true], ['Read', true], ['Bash', false]]);
 
     // what went over the wire. The tool schemas: one text for every provider, only the format differs
