@@ -1687,7 +1687,9 @@ impl Runner {
         }
         for s in &mut self.sides {
             if s.label.is_none() {
-                s.label = Some("completed".into());
+                // a side whose records were refused played its later rounds with no script: it failed, so it is left out of
+                // the means (design 5.5), and the match stays rated (review #2)
+                s.label = Some(if s.records_refused.is_some() { "records-refused" } else { "completed" }.into());
             }
         }
         let v = self.result(&self.rounds, self.score, None);
@@ -1755,10 +1757,13 @@ impl Runner {
 
     fn result(&self, rounds: &[Value], score: [u32; 2], error: Option<&str>) -> Value {
         let labels: Vec<String> = self.sides.iter().map(|s| s.label.clone().unwrap_or("void".into())).collect();
-        let failed = |l: &str| matches!(l, "refused" | "no-script" | "stalled");
+        // a side that failed its build leaves the match unplayed and unrated; one whose records were refused after a round
+        // failed too, but every round was played, so the match is rated
+        let unplayed = |l: &str| matches!(l, "refused" | "no-script" | "stalled");
+        let failed = |l: &str| unplayed(l) || l == "records-refused";
         let label = if error.is_some() || labels.iter().any(|l| l == "void") {
             "void"
-        } else if labels.iter().any(|l| failed(l)) {
+        } else if labels.iter().any(|l| unplayed(l)) {
             "unrated"
         } else {
             "rated"

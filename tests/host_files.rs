@@ -121,11 +121,29 @@ fn a_linked_tank_js_in_a_break_keeps_the_previous_script_and_the_match_is_rated(
 
 /// A side that broke the host's write into its own work/ after round `k` (review #2, the lead's call in decisions.md):
 /// its own failure, not the match's. The rounds up to k keep their score, the later rounds are played with no script
-/// for the side (the pack's empty tank.js) and it has no more breaks, and the match is rated.
+/// for the side (the pack's empty tank.js) and it has no more breaks, and the match is rated. The side is labelled failed,
+/// with the reason, so the season's diagnostics leave it out of their means and name it (design 5.5).
 fn assert_records_refused(out: &Path, r: &Value, k: u64, what: &str) {
     assert_eq!(r["label"], "rated", "{r:#}");
     assert!(r["error"].is_null(), "{r:#}");
-    assert_eq!(r["sides"]["A"]["label"], "completed", "{r:#}");
+    assert_eq!(r["sides"]["A"]["label"], "records-refused", "{r:#}");
+    assert_eq!(r["sides"]["A"]["failed"], true, "{r:#}");
+    assert_eq!(r["sides"]["B"]["label"], "completed", "{r:#}");
+    assert_eq!(r["winner"], if r["score"]["A"] == r["score"]["B"] { "draw" } else if r["score"]["A"].as_u64() > r["score"]["B"].as_u64() { "A" } else { "B" }, "{r:#}");
+    let (cells, played) = battlebench::season::count(&[out.to_path_buf()]).unwrap();
+    assert_eq!(played.len(), 1);
+    assert_eq!(played[0].label, "rated", "the season rates the match");
+    let left: Vec<String> = cells.values().flat_map(|c| c.failures.clone()).collect();
+    assert_eq!(left, ["records-refused"], "the side is left out of the means and named");
+    for c in cells.values() {
+        assert_eq!(c.sides.len() as u32, c.completed, "Grounded and Size: completed sides only ({})", c.display_name());
+        assert_eq!(c.scripts.len() as u32, c.completed, "the gauntlet: completed sides only ({})", c.display_name());
+        assert_eq!(c.matches.iter().sum::<u32>(), c.played, "the match counts in the record of every side ({})", c.display_name());
+    }
+    let c = cells.values().find(|c| !c.failures.is_empty()).unwrap();
+    assert!(c.left_out_text().is_some_and(|t| t.ends_with("left out (records-refused)")), "{:?}", c.left_out_text());
+    let md = battlebench::report::markdown("t", &cells, &played, &serde_json::json!({}));
+    assert!(md.contains("completed 0 of 1 (records-refused); those matches are still rated."), "{md}");
     let rounds = r["rounds"].as_array().unwrap();
     assert_eq!(rounds.len(), 5, "every round is played: {r:#}");
     let won = |s: &str| rounds.iter().filter(|x| x["winner"] == s).count() as u64;

@@ -39,7 +39,8 @@ symbolic link, a FIFO or a device where the host expects a plain file. The host 
 runner takes `work/tank.js` only as a plain file (a link there fails the side like a missing tank.js: the match is unrated and the other side completed, with the reason in `check.txt` and the
 flags), and refuses to write a round's records or script into a link. A refused write (a link, a file the side made
 read-only, a folder where a file goes) is that side's failure: it plays the later rounds with no script and has no more
-breaks, the rounds already played keep their score, and the match stays rated. A write that fails for the host's own
+breaks, the rounds already played keep their score, and the match stays rated; the side is labelled `records-refused`
+(failed), so it leaves the means. A write that fails for the host's own
 reason (a full disk) stops the match as void, with the rounds played so far and their score in `result.json`.
 
 ## The harness
