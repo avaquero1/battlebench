@@ -35,7 +35,8 @@ function priceRequest(r, tokens) {
 
 /**
  * Read a ledger (JSONL, written by the lane) and add it up. Lines:
- *   {"type":"request","t":ISO,"model":ID,"effort":E,"tokens":{...}}     one model request
+ *   {"type":"request","t":ISO,"model":ID,"effort":E,"tokens":{...}}     one model request (`usage: "missing"`: no token
+ *                                         counts came, its cost is unknown: counted in noUsage)
  *   {"type":"retry","t":ISO,"s":N}       time lost to a provider error (429, 529...) and its retry
  *   {"type":"pause-start","t":ISO}       a pause for a plan's usage window began (the phase clock stops)
  *   {"type":"pause","t":ISO,"s":N}       time paused for a plan's usage window (not counted against the phase)
@@ -49,7 +50,7 @@ function priceRequest(r, tokens) {
  * (design 7.1: no price row, no session).
  */
 function sumLedger(text, modelRow) {
-    const out = { usd: 0, requests: 0, tokens: {}, byModel: {}, retryS: 0, pausedS: 0, pauses: 0, pauseOpen: null, infra: [], refused: null, unpriced: [], warnings: [], efforts: {}, lastT: null,
+    const out = { usd: 0, requests: 0, noUsage: 0, tokens: {}, byModel: {}, retryS: 0, pausedS: 0, pauses: 0, pauseOpen: null, infra: [], refused: null, unpriced: [], warnings: [], efforts: {}, lastT: null,
         cap: null, windowOut: null, limit: null };
     for (const line of text.split('\n')) {
         if (!line.trim()) continue;
@@ -59,6 +60,7 @@ function sumLedger(text, modelRow) {
         if (e.type === 'request') {
             const r = modelRow(e.model);
             out.requests++;
+            if (e.usage === 'missing') out.noUsage++;
             if (e.effort) out.efforts[e.effort] = (out.efforts[e.effort] || 0) + 1;
             const m = out.byModel[e.model] = out.byModel[e.model] || { usd: 0, requests: 0, tokens: {} };
             m.requests++;

@@ -23,7 +23,13 @@ the whole match instead, both clocks stopped, until the hook says the window has
 before and after a turn: `used_pct`, `left_pct`, `window_end`), `off-model` (the proxy refused a request for a model
 other than the side's: every Claude Code lane runs one model per side, the CLI's model settings and the proxy's rule both set by `oneModel`
 in `claude-turn.js`). Each `request` line also has the model the response reports (`modelReported`), the
-`max_tokens` sent and, when the provider counts them apart, the `thinking` tokens. A lane's `secret_env` names the
+`max_tokens` sent and, when the provider counts them apart, the `thinking` tokens. A `request` line with no token counts
+(a stream cut before its usage came, a failed stream) has `"usage": "missing"`: its cost is unknown, so the runner
+counts these (`no_usage`) and flags the side's cost as a lower bound in `result.json`. An error inside a 200 stream
+(`response.failed`, an SSE `error`) is the provider failing, an `upstream-error` line with status 200 after the request
+line, unless it is the request's own (its context too long, its prompt refused); a 401 or 403 is the upstream refusing
+the benchmark's login, an `infra` line. A body the proxy can't read (over 32 MB, or 64 MB once decompressed, not JSON,
+or a shape its checks don't expect) gets a 400 or 413 and no ledger line: nothing the box sends stops the proxy. A lane's `secret_env` names the
 variables only it gets. A plan lane's `window_weight` (per model) splits a window two of its sides share: each side's
 real charge is its share of the window (`result.json` sides' `window`).
 

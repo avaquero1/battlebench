@@ -1,0 +1,3 @@
+# The build: one request whose token counts never came (a cut stream), then a script that fails the check (tests/match.rs).
+build main no-usage
+build retry bad

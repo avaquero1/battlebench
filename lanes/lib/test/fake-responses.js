@@ -8,6 +8,7 @@
 //   { "text": "..." }                                    a final answer
 //   { "status": 429, "headers": {...}, "body": {...} }   an error answer
 //   { "failed": { "code": "...", "message": "..." } }    a 200 stream that ends in response.failed (an error inside a stream)
+//   { "cut": true }                                      a 200 stream that sends output and then nothing: no usage ever
 //   any step may add "delayMs", "usage": {...}, "reasoning": N (reasoning tokens), "model": "…" (the model the response
 //   reports), "window": true (a plan's usage window: the first time, the fake meter's window empties and the answer is
 //   the 429 the ChatGPT backend gives, `usage_limit_reached`; while the meter has nothing left it stays so, and the
@@ -155,6 +156,13 @@ const server = http.createServer((req, res) => {
             res.write(`event: response.created\ndata: ${JSON.stringify({ type: 'response.created', response: { id, model: j.model, status: 'in_progress' } })}\n\n`);
             res.write(`event: response.failed\ndata: ${JSON.stringify({ type: 'response.failed', response: { id, model: j.model, status: 'failed', error: step.failed } })}\n\n`);
             return res.end();
+        }
+        if (step.cut) {
+            log(Object.assign(entry, { main, step: n, answer: 200, sent: 'cut' }));
+            res.writeHead(200, { 'content-type': 'text/event-stream', 'openai-model': j.model });
+            res.write(`event: response.created\ndata: ${JSON.stringify({ type: 'response.created', response: { id: `resp_fake_${++served}`, model: j.model, status: 'in_progress' } })}\n\n`);
+            res.write(`event: response.output_text.delta\ndata: ${JSON.stringify({ type: 'response.output_text.delta', delta: 'x'.repeat(20000) })}\n\n`);
+            return; // the client ends it
         }
         log(Object.assign(entry, { main, step: n, answer: 200, usage: u, sent: step.tool ? `tool:${step.tool}` : step.patch ? 'patch' : step.js ? 'js' : 'text' }));
         sse(res, j.model, step.model || sc.reportModel || j.model, step, u);

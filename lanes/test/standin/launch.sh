@@ -26,6 +26,8 @@ case "$what" in
     fi
     what=ok ;;
   refuse) led '{"type":"refused","why":"the stand-in plays a refusal"}'; echo "I will not do this task."; exit 0 ;;
+  # a request whose token counts never came (a cut stream), then a script that fails the check: the side's cost is a lower bound
+  no-usage) led '{"type":"request","model":"standin","effort":"none","tokens":{},"partial":true,"usage":"missing"}'; what=bad ;;
   work-once) if [ "$n" = 1 ]; then what=work; else what=ok; fi ;;
 esac
 req

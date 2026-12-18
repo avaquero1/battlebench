@@ -4,6 +4,7 @@
 //   { "tool": "Bash", "input": { "command": "..." } }     a tool call (any tool name the CLI has)
 //   { "text": "..." }                                      a final answer (end_turn)
 //   { "status": 429, "headers": {...}, "body": {...} }     an error answer (a plan window that ran out...)
+//   { "sseError": { "type": "...", "message": "..." } }    a 200 stream: message_start (with usage), then an `error` event
 //   any step may add "setMeter": {...} (written to the script's meterFile as JSON: a fake usage meter),
 //   "delayMs": N (wait before answering), "usage": {...} (this step's token counts),
 //   "window": true (a plan's 5-hour window, MiniMax's way: the first time, the fake meter's window empties and the answer
@@ -148,6 +149,13 @@ const server = http.createServer((req, res) => {
             log(Object.assign(entry, { main, step: n, answer: step.status }));
             res.writeHead(step.status, Object.assign({ 'content-type': 'application/json' }, step.headers || {}));
             return res.end(JSON.stringify(step.body || { type: 'error', error: { type: 'rate_limit_error', message: 'fake limit' } }));
+        }
+        if (step.sseError) {
+            log(Object.assign(entry, { main, step: n, answer: 200, sent: 'sse error' }));
+            res.writeHead(200, { 'content-type': 'text/event-stream' });
+            res.write(`event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: `msg_fake_${++served}`, model: j.model, usage: usageBlock(u) } })}\n\n`);
+            res.write(`event: error\ndata: ${JSON.stringify({ type: 'error', error: step.sseError })}\n\n`);
+            return res.end();
         }
         const m = message(j.model, step, u);
         log(Object.assign(entry, { main, step: n, answer: 200, usage: u, sent: step.tool ? `tool:${step.tool}` : 'text' }));

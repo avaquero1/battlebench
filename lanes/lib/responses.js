@@ -16,17 +16,48 @@ const zlib = require('zlib');
 
 const CLIENT_TOOL_TYPES = new Set(['function', 'custom', 'namespace', 'local_shell']);
 
-/** The body of a request as JSON, whatever encoding the CLI used for it (the bytes forwarded stay as they were). */
-function parseBody(raw, contentEncoding) {
+/** The body of a request as JSON, whatever encoding the CLI used for it (the bytes forwarded stay as they were). A body
+ * that decompresses to more than `maxDecoded` bytes throws, before it is all in memory. */
+function parseBody(raw, contentEncoding, maxDecoded = 64 * 1024 * 1024) {
     const enc = String(contentEncoding || '').toLowerCase().trim();
     let buf = raw;
+    const o = { maxOutputLength: maxDecoded };
     if (enc && enc !== 'identity') {
-        if (enc === 'gzip') buf = zlib.gunzipSync(raw);
-        else if (enc === 'br') buf = zlib.brotliDecompressSync(raw);
-        else if (enc === 'zstd' && zlib.zstdDecompressSync) buf = zlib.zstdDecompressSync(raw);
+        if (enc === 'gzip') buf = zlib.gunzipSync(raw, o);
+        else if (enc === 'br') buf = zlib.brotliDecompressSync(raw, o);
+        else if (enc === 'zstd' && zlib.zstdDecompressSync) buf = zlib.zstdDecompressSync(raw, o);
         else throw new Error(`content-encoding ${enc}`);
     }
     return JSON.parse(buf.toString('utf8'));
+}
+
+const isObj = (x) => !!x && typeof x === 'object' && !Array.isArray(x);
+
+/** Why a list of tools (namespaces opened) is not what the checks read, or null. */
+function toolsShape(ts, where) {
+    if (ts === undefined || ts === null) return null;
+    if (!Array.isArray(ts)) return `${where} is not a list`;
+    for (let i = 0; i < ts.length; i++) {
+        if (!isObj(ts[i])) return `${where}[${i}] is not an object`;
+        const b = Array.isArray(ts[i].tools) ? toolsShape(ts[i].tools, `${where}[${i}].tools`) : null;
+        if (b) return b;
+    }
+    return null;
+}
+
+/** Why a body's shape can't be checked (the fields the checks read must be what they look for), or null. */
+function badShape(j) {
+    if (!isObj(j)) return 'the body is not a JSON object';
+    if (j.model !== undefined && j.model !== null && typeof j.model !== 'string') return 'model is not a string';
+    const t = toolsShape(j.tools, 'tools');
+    if (t) return t;
+    if (j.input === undefined || j.input === null || typeof j.input === 'string') return null;
+    if (!Array.isArray(j.input)) return 'input is not a list or a string';
+    for (let i = 0; i < j.input.length; i++) {
+        const it = j.input[i];
+        if (isObj(it) && it.type === 'additional_tools') { const b = toolsShape(it.tools, `input[${i}].tools`); if (b) return b; }
+    }
+    return null;
 }
 
 /** Every tool of a request, namespaces opened: [{type, name, path}] with path = the names from the outside in. */
@@ -110,4 +141,4 @@ function jsonUsage(r) {
     return { tokens: tokensOf(r.usage), thinking: thinkingOf(r.usage), model: r.model || null };
 }
 
-module.exports = { CLIENT_TOOL_TYPES, parseBody, allTools, refuseBody, tokensOf, thinkingOf, errorOf, sseUsage, jsonUsage };
+module.exports = { CLIENT_TOOL_TYPES, parseBody, badShape, allTools, refuseBody, tokensOf, thinkingOf, errorOf, sseUsage, jsonUsage };

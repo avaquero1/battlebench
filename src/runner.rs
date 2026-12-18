@@ -1748,11 +1748,17 @@ impl Runner {
         let windows = self.window_shares();
         for (i, s) in self.sides.iter().enumerate() {
             // a retry shares its phase's ledger, so money is counted once a phase (its last row has the total)
-            let mut by_phase: BTreeMap<String, f64> = BTreeMap::new();
+            let mut by_phase: BTreeMap<String, (f64, u64)> = BTreeMap::new();
             for p in &s.phases {
-                by_phase.insert(p["phase"].as_str().unwrap_or("").into(), p["ledger"]["usd"].as_f64().unwrap_or(0.0));
+                by_phase.insert(p["phase"].as_str().unwrap_or("").into(), (p["ledger"]["usd"].as_f64().unwrap_or(0.0), p["ledger"]["no_usage"].as_u64().unwrap_or(0)));
             }
-            let usd: f64 = by_phase.values().sum::<f64>() + 0.0;
+            let usd: f64 = by_phase.values().map(|v| v.0).sum::<f64>() + 0.0;
+            // requests whose token counts never came (a cut stream): their cost is unknown, so `usd` is a lower bound
+            let no_usage: u64 = by_phase.values().map(|v| v.1).sum();
+            let mut flags = s.flags.clone();
+            if no_usage > 0 {
+                flags.push(format!("{no_usage} request{} without token counts: the cost is a lower bound", if no_usage == 1 { "" } else { "s" }));
+            }
             let secs: f64 = s.phases.iter().map(|p| p["time_s"].as_f64().unwrap_or(0.0)).sum::<f64>() + 0.0;
             sides.insert(SIDE_NAMES[i].into(), json!({
                 "spec": s.spec.json(),
@@ -1760,7 +1766,8 @@ impl Runner {
                 "failed": failed(&labels[i]),
                 "usd": (usd * 1e4).round() / 1e4,
                 "time_s": (secs * 10.0).round() / 10.0,
-                "flags": s.flags,
+                "flags": flags,
+                "no_usage": no_usage,
                 "window": windows[i],
                 "phases": s.phases,
                 "scripts": s.scripts,

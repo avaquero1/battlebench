@@ -200,6 +200,16 @@ fn a_side_without_a_playable_script_is_labelled_and_the_match_unrated() {
 }
 
 #[test]
+fn a_request_without_token_counts_flags_the_sides_cost_as_a_lower_bound() {
+    let (_, r) = play("test/standin:no-usage", "house:still", "no-usage");
+    let a = &r["sides"]["A"];
+    assert_eq!(a["no_usage"], 1, "{r:#}");
+    assert!(a["flags"].to_string().contains("1 request without token counts: the cost is a lower bound"), "{r:#}");
+    assert_eq!(a["phases"][0]["ledger"]["no_usage"], 1, "{r:#}");
+    assert_eq!(r["sides"]["B"]["no_usage"], 0, "{r:#}");
+}
+
+#[test]
 fn a_side_that_built_a_script_is_not_voided_by_the_other_side_failing() {
     // Both sides are models (not a house bot, which already has a label): A has no playable script, B built a good one.
     // B did its part, so B is `completed` and the match is `unrated` because of A. It is not `void`, which would hide

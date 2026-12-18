@@ -216,6 +216,38 @@ for (const dir of ['api-key/claude', 'plan/claude', 'plan/minimax']) {
     });
 }
 
+test('proxy: an error inside a 200 stream is the provider failing unless it is the request\'s own, and a 401 or 403 is our login', async () => {
+    const fake = await startFake('p-sse-error', { steps: [
+        { sseError: { type: 'overloaded_error', message: 'Overloaded' } }, { sseError: { type: 'invalid_request_error', message: 'prompt is too long' } },
+        { status: 401, body: { type: 'error', error: { type: 'authentication_error', message: 'invalid x-api-key' } } }, { status: 403 }, { text: 'ok' },
+    ], byCall: true });
+    const px = await startProxy('p-sse-error', fake);
+    for (const want of [200, 200, 401, 403, 200]) assert.strictEqual((await call(px.sock, msg())).status, want);
+    const l = px.ledger();
+    assert.deepStrictEqual(l.map((x) => x.type), ['request', 'upstream-error', 'retry', 'request', 'infra', 'infra', 'request']);
+    assert.deepStrictEqual([l[1].status, l[1].code, l[1].what], [200, 'overloaded_error', 'Overloaded']);
+    assert.strictEqual(l[0].usage, undefined, 'message_start carried the usage');
+    assert.strictEqual(l[3].streamError, 'prompt is too long');
+    assert.match(l[4].what, /refused the benchmark's login \(401: invalid x-api-key\)/);
+    px.stop(); fake.stop();
+});
+
+test('proxy: a body of the wrong shape gets a 400 with nothing in the ledger, and the proxy keeps serving', async () => {
+    const fake = await startFake('p-shapes', { steps: [{ text: 'ok' }] });
+    const px = await startProxy('p-shapes', fake);
+    const http = require('http');
+    const raw = (buf) => new Promise((resolve) => {
+        const req = http.request({ socketPath: px.sock, method: 'POST', path: '/v1/messages', headers: { 'content-type': 'application/json', 'content-length': buf.length } }, (res) => { res.resume(); res.on('end', () => resolve(res.statusCode)); });
+        req.on('error', (e) => resolve(e.code)); req.end(buf);
+    });
+    for (const b of ['null', '"x"', '[]', '{"tools":[null]}', '{"tools":{"a":1}}', '{"model":5}', '{"model":["claude-haiku-5-5"]}']) assert.strictEqual(await raw(Buffer.from(b)), 400, b);
+    assert.strictEqual(px.child.exitCode, null, 'the proxy is still up');
+    assert.strictEqual((await call(px.sock, msg())).status, 200);
+    assert.deepStrictEqual(px.ledger().map((x) => x.type), ['request']);
+    assert.strictEqual(proxy.badShape({ model: 'm', tools: [tool('Bash')] }), null);
+    px.stop(); fake.stop();
+});
+
 test('after the tests: the test login is in no file the proxies or the fake wrote', () => {
     assert.deepStrictEqual(tokenHits(TMP), []);
 });

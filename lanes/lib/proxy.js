@@ -26,9 +26,16 @@
 //     line instead: the runner pauses the turn. When it says `hold` (the plan's window is empty), the line has
 //     `hold: true` and the runner holds the whole match until the window has room (both clocks stopped). An error
 //     inside a 200 stream (an SSE `error` event) is checked the same way.
+//     That error is the provider failing (an `upstream-error` line with status 200 after the request line), unless it
+//     is the request's own (OWN_ERRORS: its context is too long, its prompt was refused).
+//   - A 401 or 403 is the upstream refusing the benchmark's login: an `infra` line (our side; the turn is void).
 //   - Each request line has the model, the effort and thinking the CLI sent, its max_tokens, the model the response
 //     reports (modelReported), and the thinking tokens
 //     when the provider counts them apart (usage.output_tokens_details.thinking_tokens; they are in `output` too).
+//     A request line with no token counts at all (a stream cut before its usage came, a failed stream) has
+//     `usage: "missing"`: its cost is unknown, so the phase's cost is a lower bound.
+//   - A body it can't read (over MAX_BODY, not JSON, a shape the checks don't expect) gets a 400 or 413 and nothing in
+//     the ledger: the box can send any bytes to its proxy, and none of them may stop the proxy or void the turn.
 //
 // The auth module exports `apply(headers, secret)` (sets the login headers on a request whose login headers were
 // removed), optionally `read(file)` (a login that is more than one line, such as a Codex sign-in's auth.json: it reads
@@ -51,6 +58,13 @@ const prices = require('./prices');
 const sock = require('./sock');
 const loginFile = require('./login-file');
 const responses = require('./responses');
+
+/** The largest request body the proxy reads, as sent and once decompressed (a 413 or a 400 past them). */
+const MAX_BODY = 32 * 1024 * 1024;
+const MAX_DECODED = 64 * 1024 * 1024;
+/** Errors inside a 200 stream that are the request's own, not the provider failing (OpenAI codes, Anthropic types). */
+const OWN_ERRORS = new Set(['context_length_exceeded', 'invalid_prompt', 'invalid_request_error']);
+const isObj = (x) => !!x && typeof x === 'object' && !Array.isArray(x);
 
 function args(argv) {
     const o = {};
@@ -102,6 +116,14 @@ function refuseBody(j, allowedTools) {
     return null;
 }
 
+/** Why a body's shape can't be checked (the fields the checks read must be what they look for), or null. */
+function badShape(j) {
+    if (!isObj(j)) return 'the body is not a JSON object';
+    if (j.model !== undefined && j.model !== null && typeof j.model !== 'string') return 'model is not a string';
+    if (j.tools !== undefined && j.tools !== null && !(Array.isArray(j.tools) && j.tools.every(isObj))) return 'tools is not a list of objects';
+    return null;
+}
+
 /** Token counts from a usage block, in the price file's kinds. A missing 5m/1h split counts as 5-minute writes. */
 function tokensOf(u, prev = {}) {
     const t = Object.assign({}, prev);
@@ -150,6 +172,7 @@ const PROTOCOLS = {
         modelPath: (p) => p === '/v1/messages' || p === '/v1/messages/count_tokens',
         isCount: (p) => p.endsWith('count_tokens'),
         parseBody: (raw) => JSON.parse(raw.toString('utf8')),
+        badShape,
         describe: (j) => ({ effort: (j.output_config && j.output_config.effort) || null, thinking: (j.thinking && j.thinking.type) || null, maxTokens: j.max_tokens || null }),
         refuseBody, sseUsage,
         jsonUsage: (r) => ({ tokens: tokensOf(r.usage), thinking: thinkingOf(r.usage), model: r.model || null }),
@@ -158,7 +181,8 @@ const PROTOCOLS = {
     responses: {
         modelPath: (p) => p === '/responses',
         isCount: () => false,
-        parseBody: (raw, req) => responses.parseBody(raw, req.headers['content-encoding']),
+        parseBody: (raw, req) => responses.parseBody(raw, req.headers['content-encoding'], MAX_DECODED),
+        badShape: responses.badShape,
         describe: (j) => ({ effort: (j.reasoning && j.reasoning.effort) || null, thinking: null, maxTokens: j.max_output_tokens || null }),
         refuseBody: responses.refuseBody, sseUsage: responses.sseUsage, jsonUsage: responses.jsonUsage,
         modelHeader: 'openai-model',
@@ -228,6 +252,15 @@ function main() {
         res.writeHead(status, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ type: 'error', error: { type, message: `benchmark proxy: ${message}` } }));
     };
+    // Runs one request's work: whatever it throws is logged and answered (400 when nothing was sent yet), and the proxy
+    // keeps serving. Nothing goes to the ledger: a crafted request must not void the turn.
+    const guarded = (id, p, res, work) => {
+        try { return work(); } catch (e) {
+            try { logLine({ id, path: p, status: 400, why: `the proxy could not handle the request: ${e.message}` }); } catch (err) { /* no log */ }
+            if (res && !res.headersSent) refuse(res, 400, 'invalid_request_error', "the request can't be read");
+            else if (res) res.destroy();
+        }
+    };
 
     const server = http.createServer((req, res) => {
         const id = ++n, t0 = Date.now();
@@ -238,11 +271,18 @@ function main() {
             return refuse(res, 404, 'not_found_error', `only the model endpoints are forwarded (${req.method} ${p})`);
         }
         const chunks = [];
-        req.on('data', (d) => chunks.push(d));
-        req.on('end', () => {
+        let size = 0;
+        req.on('data', (d) => { size += d.length; if (size <= MAX_BODY) chunks.push(d); else chunks.length = 0; });
+        req.on('end', () => guarded(id, p, res, () => {
+            if (size > MAX_BODY) {
+                logLine({ id, path: p, status: 413, why: `body of ${size} bytes, over ${MAX_BODY}` });
+                return refuse(res, 413, 'request_too_large', `the body is over ${MAX_BODY} bytes`);
+            }
             const raw = Buffer.concat(chunks);
             let j;
             try { j = proto.parseBody(raw, req); } catch (e) { logLine({ id, path: p, status: 400, why: `body is not JSON (${e.message})` }); return refuse(res, 400, 'invalid_request_error', 'the body is not JSON'); }
+            const shape = proto.badShape(j);
+            if (shape) { logLine({ id, path: p, status: 400, why: `body: ${shape}` }); return refuse(res, 400, 'invalid_request_error', `the body can't be read: ${shape}`); }
             const count = proto.isCount(p);
             const { effort, thinking: thinkingSent, maxTokens } = proto.describe(j);
             const base = { id, path: p, model: j.model || null, effort, thinking: thinkingSent, maxTokens };
@@ -305,7 +345,7 @@ function main() {
                 const sse = proto.sseUsage();
                 const body = [];
                 let done = false;
-                const finish = (partial) => {
+                const finish = (partial) => guarded(id, p, null, () => {
                     if (done) return; done = true;
                     const ms = Date.now() - t0;
                     if (count) { logLine(Object.assign(base, { status: st, ms, count: true })); return; }
@@ -335,18 +375,25 @@ function main() {
                         if (model !== j.model) line.modelSent = j.model;
                         if (reported) line.modelReported = reported; // the model id the response itself gives
                         if (partial) line.partial = true;
+                        if (!Object.keys(tokens).length) line.usage = 'missing'; // its cost is unknown (a lower bound)
                         if (sseErr) line.streamError = ((sseErr.error && sseErr.error.message) || '').slice(0, 200);
                         ledger(line);
+                        const kind = sseErr && sseErr.error ? sseErr.error.code || sseErr.error.type || null : null;
+                        if (sseErr && !OWN_ERRORS.has(kind)) {
+                            failedAt = failedAt === null ? t0 : failedAt;
+                            ledger({ type: 'upstream-error', status: st, code: kind, what: line.streamError || null });
+                        }
                         if (isSse && sse.get().stop === 'max_tokens') ledger({ type: 'max-tokens', maxTokens: base.maxTokens || null, thinking });
                         if (isSse && sse.get().stop === 'refusal') ledger({ type: 'refused', why: 'the provider stopped a reply with stop_reason "refusal"' });
                         logLine(Object.assign(base, { status: st, ms, tokens, partial: !!partial }));
                         return;
                     }
                     if (planLimit(st, errBody)) return;
+                    const msg = String((errBody && ((errBody.error && errBody.error.message) || (errBody.base_resp && errBody.base_resp.status_msg))) || '');
                     if (st === 429 || st === 529 || st >= 500) { failedAt = failedAt === null ? t0 : failedAt; ledger({ type: 'upstream-error', status: st }); }
-                    const msg = (errBody && ((errBody.error && errBody.error.message) || (errBody.base_resp && errBody.base_resp.status_msg))) || '';
+                    if (st === 401 || st === 403) ledger({ type: 'infra', what: `the upstream refused the benchmark's login (${st}${msg ? `: ${msg.slice(0, 120)}` : ''})` });
                     logLine(Object.assign(base, { status: st, ms, error: msg.slice(0, 300) }));
-                };
+                });
                 ures.on('data', (d) => { if (isSse) sse.push(d.toString('utf8')); else body.push(d); res.write(d); });
                 ures.on('end', () => { finish(false); res.end(); }); // the ledger line first, then the reply
                 ures.on('error', () => finish(true));
@@ -359,7 +406,7 @@ function main() {
                 else res.destroy();
             });
             ureq.end(raw);
-        });
+        }));
     });
     try { fs.unlinkSync(o.listen); } catch (e) { /* none */ }
     // A socket that can't listen (its path too long, its folder gone or not writable) ends the proxy at once with the
@@ -381,4 +428,4 @@ function main() {
 }
 
 if (require.main === module) main();
-module.exports = { PROTOCOLS, refuseBody, tokensOf, thinkingOf, sseUsage, priceId, readToken, envToken, upstreamOf };
+module.exports = { PROTOCOLS, MAX_BODY, MAX_DECODED, OWN_ERRORS, badShape, refuseBody, tokensOf, thinkingOf, sseUsage, priceId, readToken, envToken, upstreamOf };
