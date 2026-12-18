@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
+use crate::harness::Harness;
 use crate::load::read_json;
 use crate::viewer::{html_escape, side_names};
 
@@ -21,8 +22,13 @@ const CSS: &str = include_str!("../viewer/season.css");
 pub struct Cell {
     pub name: String,
     pub effort: Option<String>,
-    pub how: String,
-    pub lane: String,
+    /// The harness the cell plays in ("Claude Code"; "Battle Bench harness 1"), the versions its matches recorded, and the
+    /// lanes (login routes) it was played through.
+    pub harness: String,
+    pub harness_versions: std::collections::BTreeSet<String>,
+    pub lanes: std::collections::BTreeSet<String>,
+    /// The cell's keys before the harness was part of them (one a lane), for a ratings file written then.
+    pub legacy_keys: std::collections::BTreeSet<String>,
     pub house: bool,
     pub played: u32,
     pub completed: u32,
@@ -35,6 +41,8 @@ pub struct Cell {
     /// Dollars at list price of every model side of the cell, whatever its end (refused, void and the rest too): the
     /// real charge counts what was spent, not what was finished.
     pub spent: f64,
+    /// The part of `spent` that went through an API-key lane (the API credit).
+    pub spent_api: f64,
     pub build_usd: Vec<f64>,
     pub break_usd: Vec<f64>,
     /// Wall time of each build and break, and the time paused (the deal's pauses) and held (our caps), of the
@@ -81,25 +89,64 @@ impl Cell {
         (self.bounce[1] > 0.0).then(|| self.bounce[0] / self.bounce[1])
     }
 
-    /// The real charge (design 5.3): API credit, a plan, or nothing (a test lane, a house bot).
+    /// The real charge (design 5.3): API credit, a plan, or nothing (a test lane, a house bot). A cell played through
+    /// two lanes (the same harness on the API key and on a plan) names both.
     pub fn charge(&self) -> String {
         if self.house {
-            "—".into()
-        } else if self.lane.starts_with("api-key/") {
-            format!("API credit {}", money(self.spent))
-        } else if self.lane.starts_with("plan/") {
-            "plan".into()
-        } else if self.lane.starts_with("test/") {
-            "none (test lane)".into()
+            return "—".into();
+        }
+        let mut parts: Vec<String> = vec![];
+        if self.lanes.iter().any(|l| l.starts_with("api-key/")) {
+            parts.push(format!("API credit {}", money(self.spent_api)));
+        }
+        if self.lanes.iter().any(|l| l.starts_with("plan/")) {
+            parts.push("plan".into());
+        }
+        if self.lanes.iter().any(|l| l.starts_with("test/")) {
+            parts.push("none (test lane)".into());
+        }
+        parts.extend(self.lanes.iter().filter(|l| !["api-key/", "plan/", "test/"].iter().any(|p| l.starts_with(p))).cloned());
+        parts.join(" + ")
+    }
+
+    /// The name and the harness, without the effort (the chart's label).
+    pub fn name_with_harness(&self) -> String {
+        if self.house || self.harness.is_empty() || self.harness == "stand-in" {
+            self.name.clone()
         } else {
-            self.lane.clone()
+            format!("{} · {}", self.name, self.harness)
         }
     }
 
+    /// The lanes (login routes) the cell was played through: "api-key/claude, plan/claude".
+    pub fn lane_text(&self) -> String {
+        if self.house { "house bot".into() } else { self.lanes.iter().cloned().collect::<Vec<_>>().join(", ") }
+    }
+
+    /// "Opus 5.5 · medium · Claude Code": two harnesses are two players, so the harness is in the name.
     pub fn display_name(&self) -> String {
-        match &self.effort {
-            Some(e) => format!("{} · {e}", self.name),
-            None => self.name.clone(),
+        let mut n = self.name.clone();
+        if let Some(e) = &self.effort {
+            n = format!("{n} · {e}");
+        }
+        if !self.house && !self.harness.is_empty() && self.harness != "stand-in" {
+            n = format!("{n} · {}", self.harness);
+        }
+        n
+    }
+
+    /// The harness with the versions its matches recorded: "Claude Code 2.1.300".
+    pub fn harness_text(&self) -> String {
+        if self.house {
+            return "—".into();
+        }
+        let v: Vec<&str> = self.harness_versions.iter().map(String::as_str).filter(|v| !v.is_empty()).collect();
+        if v.is_empty() {
+            self.harness.clone()
+        } else if v.len() == 1 && self.harness.ends_with(&format!(" {}", v[0])) {
+            self.harness.clone()
+        } else {
+            format!("{} {}", self.harness, v.join(", "))
         }
     }
 }
@@ -121,12 +168,23 @@ pub struct Played {
     pub versions: [String; 3],
 }
 
-/// The cell a side plays as (design 5.2): its lane, model and effort, or the house bot.
+/// The cell a side plays as (design 5.2 and the neutral harness design 7.2): its harness, model and effort, or the
+/// house bot. The harness splits players; the lane (API key or plan) does not, and is a column.
 pub fn cell_key(spec: &Value) -> String {
     let s = |k: &str| spec.get(k).and_then(Value::as_str).unwrap_or("");
-    if s("kind") == "house" {
+    let Some(h) = Harness::of_spec(spec) else {
         return format!("house:{}", s("bot"));
+    };
+    match spec.get("effort").and_then(Value::as_str) {
+        Some(e) => format!("{}:{}:{e}", h.key, s("model")),
+        None => format!("{}:{}", h.key, s("model")),
     }
+}
+
+/// The key a cell had before the harness was part of it (lane, model, effort): a ratings file written then names its
+/// cells this way.
+pub fn legacy_cell_key(spec: &Value) -> String {
+    let s = |k: &str| spec.get(k).and_then(Value::as_str).unwrap_or("");
     match spec.get("effort").and_then(Value::as_str) {
         Some(e) => format!("{}:{}:{e}", s("lane"), s("model")),
         None => format!("{}:{}", s("lane"), s("model")),
@@ -404,8 +462,8 @@ pub fn count(dirs: &[PathBuf]) -> Result<(BTreeMap<String, Cell>, Vec<Played>), 
         let mut keys = [String::new(), String::new()];
         for (i, slot) in ["A", "B"].iter().enumerate() {
             let s = &res["sides"][*slot];
-            let spec = s.get("spec").or_else(|| m["sides"].get(*slot)).cloned().unwrap_or(Value::Null);
-            let (name, effort, how) = side_names(&spec);
+            let spec = crate::harness::side_spec(s, &m["sides"][*slot]);
+            let (name, effort, _how) = side_names(&spec);
             names[i] = match &effort {
                 Some(e) => format!("{name} · {e}"),
                 None => name.clone(),
@@ -414,9 +472,19 @@ pub fn count(dirs: &[PathBuf]) -> Result<(BTreeMap<String, Cell>, Vec<Played>), 
             let c = cells.entry(keys[i].clone()).or_default();
             c.name = name;
             c.effort = effort;
-            c.how = how;
-            c.lane = spec["lane"].as_str().unwrap_or("").to_string();
             c.house = spec["kind"].as_str() == Some("house");
+            c.legacy_keys.insert(legacy_cell_key(&spec));
+            if let Some(h) = Harness::of_spec(&spec) {
+                c.harness = h.cell_label();
+                c.harness_versions.insert(h.shown_version().to_string());
+                let lane = spec["lane"].as_str().unwrap_or("").to_string();
+                if lane.starts_with("api-key/") && !c.house {
+                    c.spent_api += s["usd"].as_f64().unwrap_or(0.0);
+                }
+                c.lanes.insert(lane);
+            }
+            // the match's line names the harness too: Opus 5.5 in two harnesses is two players
+            names[i] = c.display_name();
             c.played += 1;
             let label = s["label"].as_str().unwrap_or("");
             let completed = matches!(label, "completed" | "house");
@@ -818,9 +886,29 @@ pub fn ratings_mismatch(ratings: &Value, played: &[Played]) -> Option<String> {
     Some(format!("it was fitted from {} match{}, {extra} not in this page's {} and {missing} of them missing from it", have.len(), if have.len() == 1 { "" } else { "es" }, want.len()))
 }
 
+/// A ratings file written before the harness was part of the cell key names its cells by lane (`api-key/claude:model:
+/// effort`). Its entry is read as the cell's when the file has no entry under the new key and exactly one of the cell's old
+/// keys has one (the same harness through two lanes was two cells then: which one is the player is not for this to guess).
+pub fn upgrade_ratings(ratings: &Value, cells: &BTreeMap<String, Cell>) -> Value {
+    let mut r = ratings.clone();
+    let Some(file) = ratings["cells"].as_object() else { return r };
+    for (key, c) in cells.iter().filter(|(_, c)| !c.house) {
+        if file.contains_key(key) {
+            continue;
+        }
+        let old: Vec<&String> = c.legacy_keys.iter().filter(|k| file.contains_key(*k)).collect();
+        if let [one] = old.as_slice() {
+            r["cells"][key.as_str()] = file[*one].clone();
+        }
+    }
+    r
+}
+
 /// The page. With `out` (the folder the page goes to) a match is a link only when its replay page is there.
 pub fn page_in(dirs: &[PathBuf], ratings: Option<&Value>, title: &str, out: Option<&Path>) -> Result<String, String> {
     let (cells, played) = count(dirs)?;
+    let upgraded = ratings.map(|r| upgrade_ratings(r, &cells));
+    let ratings = upgraded.as_ref();
     let rating = |key: &str, k: &str| ratings.and_then(|r| r["cells"][key][k].as_f64());
     let made_up = ratings.is_some_and(|r| r["made_up"].as_bool() == Some(true));
 
@@ -872,7 +960,7 @@ pub fn page_in(dirs: &[PathBuf], ratings: Option<&Value>, title: &str, out: Opti
     }
 
     // The table (5.8).
-    h.push_str("<section><h2 class=\"cap\">The table</h2><div class=\"scroll\"><table><thead><tr><th>Cell</th><th>Rating (interval)</th><th>Matches W-L-D</th><th>Rounds W-L-D</th><th>$ per side</th><th>Points per $ (above still)</th><th>Build</th><th>Adapt</th><th>Completed</th><th>Limits hit</th></tr></thead><tbody>");
+    h.push_str("<section><h2 class=\"cap\">The table</h2><div class=\"scroll\"><table><thead><tr><th>Cell</th><th>Harness</th><th>Rating (interval)</th><th>Matches W-L-D</th><th>Rounds W-L-D</th><th>$ per side</th><th>Points per $ (above still)</th><th>Build</th><th>Adapt</th><th>Completed</th><th>Limits hit</th></tr></thead><tbody>");
     let mut points = vec![];
     let zero = ratings.and_then(|r| r["zero"].as_str());
     for (key, c) in &rows {
@@ -889,7 +977,7 @@ pub fn page_in(dirs: &[PathBuf], ratings: Option<&Value>, title: &str, out: Opti
         };
         write!(
             h,
-            "<tr><td><b>{name}</b><small>{how}</small></td><td class=\"num\" data-l=\"Rating (interval)\">{rt}</td><td class=\"num\" data-l=\"Matches W-L-D\">{}</td><td class=\"num\" data-l=\"Rounds W-L-D\">{}</td><td class=\"num\" data-l=\"$ per side\">{}</td><td class=\"num\" data-l=\"Points per $ (above still)\">{per}</td><td class=\"num\" data-l=\"Build\">{}</td><td class=\"num\" data-l=\"Adapt\">{adapt}</td><td data-l=\"Completed\">{} of {}{fails}</td><td data-l=\"Limits hit\">{}</td></tr>",
+            "<tr><td><b>{name}</b><small>{lane}</small></td><td data-l=\"Harness\">{harness}</td><td class=\"num\" data-l=\"Rating (interval)\">{rt}</td><td class=\"num\" data-l=\"Matches W-L-D\">{}</td><td class=\"num\" data-l=\"Rounds W-L-D\">{}</td><td class=\"num\" data-l=\"$ per side\">{}</td><td class=\"num\" data-l=\"Points per $ (above still)\">{per}</td><td class=\"num\" data-l=\"Build\">{}</td><td class=\"num\" data-l=\"Adapt\">{adapt}</td><td data-l=\"Completed\">{} of {}{fails}</td><td data-l=\"Limits hit\">{}</td></tr>",
             wld(c.matches),
             wld(c.rounds),
             usd.map(money).unwrap_or("—".into()),
@@ -897,13 +985,14 @@ pub fn page_in(dirs: &[PathBuf], ratings: Option<&Value>, title: &str, out: Opti
             c.completed,
             c.played,
             html_escape(&limits),
-            how = html_escape(&c.how),
+            lane = html_escape(&c.lane_text()),
+            harness = html_escape(&c.harness_text()),
             rt = html_escape(&rating_text(r, lo, hi, ratings.is_some_and(|x| x["cells"][key.as_str()]["fixed"].as_bool() == Some(true)), rating(key, "groups").map(|n| n as u64))),
         )
         .unwrap();
         if let (Some(r), Some(u)) = (r, usd) {
             if u > 0.0 {
-                points.push((c.name.clone(), c.effort.clone(), r, lo.unwrap_or(r), hi.unwrap_or(r), u));
+                points.push((c.name_with_harness(), c.effort.clone(), r, lo.unwrap_or(r), hi.unwrap_or(r), u));
             }
         }
     }
