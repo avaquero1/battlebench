@@ -395,3 +395,54 @@ fn a_turn_with_no_tool_calls_thinks_until_its_last_request() {
     assert_eq!((b["calls"].as_u64(), b["thinking_s"].as_f64()), (Some(0), Some(45.0)));
     assert_eq!(b["story"], "46 s: no tool calls; thinking 45 s");
 }
+
+fn plain(name: &str, cmd: &str, t: Option<&str>, r: Option<u64>) -> Value {
+    let mut v = json!({"type": "tool_use", "name": name, "input": {"command": cmd}});
+    if let Some(t) = t {
+        v["t"] = json!(t);
+    }
+    if let Some(r) = r {
+        v["r"] = json!(r);
+    }
+    v
+}
+
+#[test]
+fn the_neutral_harness_lines_with_a_time_are_timed_like_claude_codes() {
+    // request 1 asked for two calls, request 2 for one: `r` groups the calls of a reply, `t` is when each call ended
+    let out = [
+        plain("Bash", "cat rounds/1/summary.md", Some("2026-12-17T10:00:06.000Z"), Some(1)),
+        plain("Bash", "node sim.js", Some("2026-12-17T10:00:12.000Z"), Some(1)),
+        json!({"type": "bbn", "event": "request", "n": 2}),
+        plain("Bash", "arena check", Some("2026-12-17T10:00:30.000Z"), Some(2)),
+    ];
+    let reqs = ["2026-12-17T10:00:05.000Z", "2026-12-17T10:00:25.000Z", "2026-12-17T10:00:40.000Z"];
+    let res = json!({"sides": {"A": {"phases": [row("break-1", "A", 40.0, 0.1)]}}});
+    let d = one_break("neutral-times", &out, &reqs, &[]);
+    let b = &breaks::side(&d, "A", &res)[0];
+    assert_eq!(b["times"], true);
+    // thinking: 5 before the first reply, 13 before the second, 10 at the end; the calls: 1 + 6 + 5
+    assert_eq!((b["thinking_s"].as_f64(), b["tool_s"].as_f64()), (Some(28.0), Some(12.0)), "{b}");
+    // lines of an older folder, with no `t`, stay untimed
+    let old = [plain("Bash", "cat rounds/1/summary.md", None, None), plain("Bash", "node sim.js", None, None)];
+    let d = one_break("neutral-no-times", &old, &reqs, &[]);
+    let b = &breaks::side(&d, "A", &res)[0];
+    assert_eq!((b["times"].as_bool(), b["calls"].as_u64()), (Some(false), Some(2)));
+}
+
+#[test]
+fn a_compaction_is_counted_by_the_lines_own_type_not_by_text_that_quotes_it() {
+    let boundary = json!({"type": "system", "subtype": "compact_boundary", "compact_metadata": {"trigger": "auto"}});
+    // Codex's own compaction item, which a match on two event names alone does not know
+    let codex = json!({"type": "item.completed", "item": {"type": "context_compaction", "id": "item_9"}});
+    // a line that only has the event's name as a value is not a compaction
+    let decoy = json!({"type": "result", "subtype": "success", "result": "compact_boundary"});
+    let tail = assistant("m2", vec![json!({"type": "text", "text": "Done."})]);
+    let first = [assistant("m1", vec![bash("t1", "grep -r compact_boundary .")]), result("t1", "2026-12-17T10:00:06.000Z"), boundary, decoy, tail.clone()];
+    let reqs = ["2026-12-17T10:00:05.000Z", "2026-12-17T10:00:15.000Z"];
+    let res = json!({"sides": {"A": {"phases": [row("break-1", "A", 20.0, 0.1)]}}});
+    let d = one_break("compaction-by-type", &first, &reqs, &[]);
+    assert_eq!(breaks::side(&d, "A", &res)[0]["compactions"], 1, "Claude Code's boundary, not the line that only has its name as a value");
+    let d = one_break("compaction-codex", &[codex, tail], &reqs, &[]);
+    assert_eq!(breaks::side(&d, "A", &res)[0]["compactions"], 1, "Codex's compaction item");
+}

@@ -128,7 +128,8 @@ async function turn(o) {
             if (c.name === 'end_turn') { over = true; ended = 'end_turn'; results.push({ type: 'tool_result', tool_use_id: c.id, content: ENDED }); continue; }
             const log = tools.logLine(c.name, c.input);
             const t = await tools.run(c.name, c.input);
-            if (log) emit(Object.assign({ type: 'tool_use' }, log, t.isError ? { is_error: true } : {}));
+            // `t`: when the call ended; `r`: the request that asked for it (calls of one reply share it). The break story places the call in time by them.
+            if (log) emit(Object.assign({ type: 'tool_use' }, log, t.isError ? { is_error: true } : {}, { t: new Date().toISOString(), r: requests }));
             const res = { type: 'tool_result', tool_use_id: c.id, content: t.text };
             if (t.isError) res.is_error = true;
             results.push(res);

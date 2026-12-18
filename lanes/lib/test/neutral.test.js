@@ -216,6 +216,21 @@ test('the loop: every tool is called, end_turn ends the turn at once, and the re
     assert.deepStrictEqual(r.tool.map((l) => [l.name, !!l.is_error]), [['Write', false], ['Bash', false], ['Read', false], ['Edit', false], ['Edit', true], ['Bash', true]]);
     assert.strictEqual(r.tool[0].input.file_path, path.join(r.work, 'tank.js'));
     assert.deepStrictEqual(r.tool[1].input, { command: 'echo hi' });
+    // each line says when its call ended (`t`, the ledger's ISO form) and which request asked for it (`r`): six calls of one reply, one request
+    assert.ok(r.tool.every((l) => /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(l.t) && l.r === 1), JSON.stringify(r.tool));
+    assert.ok(r.tool.every((l, i) => i === 0 || l.t >= r.tool[i - 1].t), 'in the order the calls ran');
+    assert.ok(Math.abs(Date.parse(r.tool[0].t) - Date.now()) < 60000);
+});
+
+test('the tool log\'s `t` and `r` follow the calls: a later reply has the next request number and a later time', async () => {
+    const r = await run('tool-log-time', [
+        { blocks: [sh('sleep 0.3')] },
+        { blocks: [sh('echo two'), sh('echo three')] },
+        { blocks: [tc('end_turn', {})] },
+    ]);
+    assert.strictEqual(r.code, 0, r.err);
+    assert.deepStrictEqual(r.tool.map((l) => l.r), [1, 2, 2]);
+    assert.ok(Date.parse(r.tool[1].t) >= Date.parse(r.tool[0].t), r.tool.map((l) => l.t).join(' '));
 });
 
 test('the request: the fixed texts, five plain tools, adaptive thinking and the effort, cache points on the system prompt and the last message', async () => {
@@ -451,7 +466,8 @@ test('the same scripted turn on both protocols: the same work, results, tool log
     assert.deepStrictEqual(res.map((x) => !!x.is_error), [false, false, false, false, true, true, true, true]);
     assert.match(res[7].content, /^There is no tool named web_search\./);
     // the tool log and the ending are the same
-    assert.deepStrictEqual(o.tool, a.tool.map((l) => JSON.parse(JSON.stringify(l).split(a.work).join(o.work))));
+    const timeless = (l) => { const { t, ...rest } = l; return rest; }; // the time of a call is the run's own; its request number is the same on both
+    assert.deepStrictEqual(o.tool.map(timeless), a.tool.map((l) => timeless(JSON.parse(JSON.stringify(l).split(a.work).join(o.work)))));
     assert.deepStrictEqual(o.tool.map((l) => [l.name, !!l.is_error]), [['Write', false], ['Bash', false], ['Read', false], ['Edit', false], ['Edit', true], ['Bash', true], ['Read', true], ['Bash', false]]);
 
     // what went over the wire. The tool schemas: one text for every provider, only the format differs
@@ -603,6 +619,7 @@ test('every neutral lane pins the same harness, lets exactly the five tools thro
     for (const [k, n] of present) {
         const lane = readLane(k, n);
         assert.deepStrictEqual([lane.harness.name, lane.harness.version, lane.harness.sha256], [version.NAME, version.VERSION, version.sha256()], `${n}: node lanes/lib/neutral/version.js --pin lanes/*/neutral-*/lane.json`);
+        assert.strictEqual(lane.harness.key, `${version.NAME}-${version.VERSION}`, `${n}: the cell key splits bbn 1 from bbn 2 (a change to the prompt, tools or caps is a new player)`);
         assert.deepStrictEqual(lane.tools, texts.TOOL_NAMES, n);
         assert.ok(['anthropic', 'responses'].includes(lane.protocol), n);
         assert.deepStrictEqual(Object.keys(lane.effort_map).sort(), lane.models.slice().sort(), `${n}: an effort_map entry per model`);
@@ -636,7 +653,7 @@ function laneTurn(kind, name, model, effort, extra = {}) {
 
 test('an effort the lane does not know fails the lane (75, an infra line) and is never changed quietly; a known one gets past the check', () => {
     const cases = [['api-key', 'neutral-claude', 'claude-haiku-5-5', ['low', 'medium', 'high', 'xhigh', 'max']], ['api-key', 'neutral-openai', 'gpt-6.3-astra', ['low', 'medium', 'high', 'xhigh', 'max']],
-        ['plan', 'neutral-minimax', 'MiniMax-M4', ['low', 'medium', 'high', 'max']]].filter(([k, n]) => present.some(([pk, pn]) => pk === k && pn === n));
+        ['plan', 'neutral-minimax', 'MiniMax-M4', ['low', 'medium', 'high', 'xhigh', 'max']]].filter(([k, n]) => present.some(([pk, pn]) => pk === k && pn === n));
     for (const [k, n, model, levels] of cases) {
         for (const bad of ['ultra', 'minimal', 'MEDIUM', '', null]) {
             const r = laneTurn(k, n, model, bad);
@@ -655,6 +672,15 @@ test('an effort the lane does not know fails the lane (75, an infra line) and is
         assert.match(other.infra.join('\n'), /the lane has no effort_map for some-other-model/);
     }
     assert.ok(cases.length >= 2);
+});
+
+test('MiniMax\'s own models take xhigh on the Anthropic endpoint (its docs list low, medium, high, xhigh, max); the lane sends it as named', () => {
+    if (!present.some(([, n]) => n === 'neutral-minimax')) return; // a public copy has no plan lane
+    const map = readLane('plan', 'neutral-minimax').effort_map;
+    for (const m of ['MiniMax-M4', 'MiniMax-M3.1-Flash']) assert.deepStrictEqual(map[m], { low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max' }, m);
+    const r = laneTurn('plan', 'neutral-minimax', 'MiniMax-M3.1-Flash', 'xhigh');
+    assert.strictEqual(r.code, 75);
+    assert.doesNotMatch(r.infra.join('\n'), /effort/, 'xhigh gets past the effort check (it stops on the missing key)');
 });
 
 // ---- The trim and the context (N3; design 5.1, 5.3) ----
