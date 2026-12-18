@@ -49,7 +49,7 @@ pub fn price_request(row: &Value, tokens: &Map<String, Value>) -> (f64, bool) {
 /// A ledger added up. Lines (JSONL, written by the lane; `lanes/README.md`):
 /// `request` (model, effort, tokens, thinking; `usage: "missing"` when no token counts came), `retry` (s), `limit`, `infra` (what), `refused` (why), `plan-limit`
 /// (reset; with `hold`, the match holds), `meter` (a plan's usage window), `trim` (the neutral harness cut old tool results:
-/// results, chars), `blocked`; anything else counts as activity only.
+/// results, chars), `session-tampered` (what), `blocked`; anything else counts as activity only.
 #[derive(Debug, Default, Clone)]
 pub struct Sum {
     pub usd: f64,
@@ -82,6 +82,8 @@ pub struct Sum {
     pub trims: u64,
     pub trimmed_results: u64,
     pub trimmed_chars: u64,
+    /// `session-tampered` lines: the model changed (or removed) its copy of the session file in the box (what the lane said).
+    pub session_tampered: Vec<String>,
     pub lines: u64,
 }
 
@@ -93,6 +95,7 @@ impl Sum {
             "models": self.models, "thinking": self.thinking, "meters": self.meters,
             "context": {"first": self.context_first, "last": self.context_last, "largest": self.context_largest, "requests": self.context_requests},
             "trims": {"count": self.trims, "results": self.trimmed_results, "chars": self.trimmed_chars},
+            "session_tampered": self.session_tampered,
         })
     }
 }
@@ -147,6 +150,7 @@ pub fn sum_ledger(text: &str, prices: &Prices, test_price: Option<&Value>) -> Su
                 s.trimmed_results += e["results"].as_u64().unwrap_or(0);
                 s.trimmed_chars += e["chars"].as_u64().unwrap_or(0);
             }
+            "session-tampered" => s.session_tampered.push(e["what"].as_str().unwrap_or("the session file was changed").into()),
             "plan-limit" => {
                 s.plan_limit = Some(e.clone());
                 s.plan_limits += 1;
@@ -163,6 +167,18 @@ mod tests {
 
     fn prices() -> Prices {
         Prices::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("prices/2026-12-13.json")).unwrap()
+    }
+
+    #[test]
+    fn a_session_the_model_edited_is_kept_in_the_sum() {
+        let p = prices();
+        let text = "{\"type\":\"request\",\"model\":\"claude-haiku-5-5\",\"tokens\":{\"input\":10,\"output\":5}}\n\
+                    {\"type\":\"session-tampered\",\"what\":\"the session file in the box was changed\"}\n\
+                    {\"type\":\"session-tampered\",\"what\":\"the session file in the box was removed\"}\n";
+        let s = sum_ledger(text, &p, None);
+        assert_eq!(s.session_tampered, vec!["the session file in the box was changed", "the session file in the box was removed"]);
+        assert_eq!(s.json()["session_tampered"][1], "the session file in the box was removed");
+        assert!(sum_ledger("", &p, None).json()["session_tampered"].as_array().unwrap().is_empty());
     }
 
     #[test]

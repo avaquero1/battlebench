@@ -259,6 +259,14 @@ fn check_cell_key(out: &Path, model: &str) {
     assert_eq!(battlebench::season::cell_key(spec), format!("bbn-1:{model}:low"));
 }
 
+/// The model edited its copy of the session in the break: a flag of the side, in the phase where it happened.
+fn check_session_flag(out: &Path) {
+    let result: Value = serde_json::from_str(&std::fs::read_to_string(out.join("result.json")).unwrap()).unwrap();
+    let flags: Vec<&str> = result["sides"]["A"]["flags"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(flags.iter().any(|f| f.starts_with("break-1: session tampered: the session file in the box was changed")), "{flags:?}");
+    assert!(!flags.iter().any(|f| f.starts_with("build: session tampered")), "{flags:?}");
+}
+
 /// The tool log: each plain line says when the call ended (`t`) and which request asked for it (`r`), so the break story times the calls.
 fn check_tool_times(out: &Path) {
     let side = out.join("sides/A");
@@ -309,6 +317,7 @@ fn a_match_on_the_neutral_lane_plays_end_to_end() {
     assert_eq!(li["harness"], pinned["harness"], "the lane records the harness it ran, as pinned");
     check_version_ran(&r.out);
     check_cell_key(&r.out, "claude-haiku-5-5");
+    check_session_flag(&r.out);
     check_tool_times(&r.out);
     assert_eq!(li["login"], "env");
     assert_eq!(li["loginSha256"].as_str().unwrap(), &hex(&Sha256::digest(secret.as_bytes()))[..12]);
@@ -402,6 +411,7 @@ fn a_match_on_the_neutral_openai_lane_plays_end_to_end() {
     assert_eq!(li["harness"], pinned["harness"]);
     check_version_ran(&r.out);
     check_cell_key(&r.out, "gpt-6.3-astra");
+    check_session_flag(&r.out);
     check_tool_times(&r.out);
     assert_eq!((li["protocol"].as_str(), li["login"].as_str()), (Some("responses"), Some("env")));
     assert_eq!(li["effort"], json!({"asked": "low", "sent": "low"}));
