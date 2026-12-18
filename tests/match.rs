@@ -269,6 +269,27 @@ fn a_break_that_fails_on_our_side_past_its_resumes_voids_the_match_and_keeps_its
 }
 
 #[test]
+fn a_tool_the_proxy_refused_is_the_models_side_and_voids_nothing() {
+    // Review #7: a model can make its CLI ask for a tool the lane doesn't give (Claude Code's settings `env` or
+    // `advisorModel` in its own folders, Codex's session rollout: tools/settings-probe.js). Were that a void, the
+    // setting would void the resumes too, and then the match. The proxy's `blocked` line is a flag; the turn just ends.
+    let (out, r) = play("test/standin:blocked", "house:still", "blocked");
+    assert_ne!(r["label"], "void", "{r:#}");
+    assert_eq!(r["sides"]["A"]["label"], "completed", "{r:#}");
+    assert_eq!(r["rounds"].as_array().unwrap().len(), 5, "every round is played: {r:#}");
+    let phases = r["sides"]["A"]["phases"].as_array().unwrap().clone();
+    for k in ["break-1", "break-2"] {
+        let row = phases.iter().find(|p| p["phase"] == k).unwrap();
+        assert_eq!((row["ended"].as_str(), row["voids"].as_u64(), row["launches"].as_u64()), (Some("turn-ended"), Some(0), Some(1)), "{row:#}");
+        assert_eq!(row["ledger"]["blocked"][0], "provider-side or built-in tool advisor_20260301 (advisor)", "{row:#}");
+    }
+    let flags = r["sides"]["A"]["flags"].to_string();
+    assert!(flags.contains("break-1: the proxy refused 1 request for a tool the lane doesn't give (provider-side or built-in tool advisor_20260301 (advisor))"), "{flags}");
+    assert!(flags.contains("break-2: the proxy refused 1 request") && !flags.contains("our side failed"), "{flags}");
+    assert!(out.join("rounds/5").exists(), "the match went on after the refused breaks");
+}
+
+#[test]
 fn a_retry_after_failures_on_our_side_gets_the_check_message_and_is_not_voided() {
     // Review #13: the build fails on our side twice (both resumed), then hands in a script that fails the load check.
     // The retry shares the build's ledger: it must not count the two old failures again (a third void would end it).

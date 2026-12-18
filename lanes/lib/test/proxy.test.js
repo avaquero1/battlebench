@@ -44,6 +44,9 @@ test('proxy: provider-side tools, MCP servers and tools off the list are refused
     assert.match(proxy.refuseBody({ tools: [{ type: 'code_execution_20250825', name: 'code_execution' }] }, null), /code_execution/);
     assert.match(proxy.refuseBody({ tools: [tool('Bash'), tool('WebFetch')] }, ['Bash']), /WebFetch is not on the lane's list/);
     assert.match(proxy.refuseBody({ mcp_servers: [{ type: 'url', url: 'https://x' }] }, null), /MCP/);
+    // what Claude Code 2.1.300 sends when the model set its settings (review #7, tools/settings-probe.js): advisorModel, ENABLE_TOOL_SEARCH
+    assert.match(proxy.refuseBody({ tools: [tool('Bash'), { type: 'advisor_20260301', name: 'advisor', model: 'claude-opus-5-5' }] }, ['Bash']), /provider-side.*advisor_20260301/);
+    assert.match(proxy.refuseBody({ tools: [tool('Bash'), tool('DeferredToolPlaceholder')] }, ['Bash']), /DeferredToolPlaceholder is not on the lane's list/);
     assert.strictEqual(proxy.refuseBody({ tools: [tool('Bash'), { type: 'custom', name: 'Read' }] }, ['Bash', 'Read']), null);
 
     const fake = await startFake('p-tools', { steps: [{ text: 'hello' }] });
@@ -57,7 +60,7 @@ test('proxy: provider-side tools, MCP servers and tools off the list are refused
     assert.strictEqual(r.status, 404);
     assert.strictEqual(fake.log().length, 0, 'nothing was forwarded');
     const l = px.ledger();
-    assert.deepStrictEqual(l.map((x) => x.type), ['blocked', 'infra', 'blocked', 'infra']); // a void: our settings let it through
+    assert.deepStrictEqual(l.map((x) => x.type), ['blocked', 'blocked']); // the model's side (review #7): no infra, no void
     r = await call(px.sock, msg()); // an allowed request goes through
     assert.strictEqual(r.status, 200);
     assert.strictEqual(fake.log().length, 1);
