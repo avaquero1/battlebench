@@ -74,7 +74,9 @@ The season report's Grounded column (design 5.7) reads each turn's lane output (
 stdout) as JSON lines. A Claude lane's is Claude Code's stream-json; any other lane prints one line per tool call (the
 neutral lane prints it when the call is done): `{"type":"tool_use","name":"Bash","input":{"command":"…"}}` (an edit tool: `"name":"Edit"` and
 `"input":{"file_path":"…"}`; add `"is_error":true` for a call that failed). Other lines are ignored. The stand-in
-(`test/standin`) writes this plain form.
+(`test/standin`) writes this plain form. A line may add `"t"` (the ISO time the call ended) and `"r"` (the number of the
+request that asked for it; the calls of one reply share it): the neutral harness does, and the break story then times
+its calls as it does for Claude Code. A line with neither is counted but not timed.
 
 ## Kinds
 
