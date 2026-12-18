@@ -181,6 +181,53 @@ fn a_cap_of_ours_holds_the_whole_match_until_the_hook_lets_it_go_on_and_cuts_no_
 }
 
 #[test]
+fn a_limit_the_lane_exits_on_before_the_runner_sees_it_still_holds_or_pauses() {
+    // Codex ends its turn ~0.1 s after the plan's 429, so a runner slowed by load (in a hook call, or between polls)
+    // finds the lane already gone with the plan-limit line in its ledger. That is the same hold as one seen while the
+    // lane runs, not the end of the turn (the Codex lane's test failed this way in a release check, 12-18). The
+    // stand-in writes the line and exits at once.
+    let script = json!({"meter": [{"ok": true}], "hold": [{"wait": "test: the window is empty", "retry_s": 1}, {"go": true}]});
+    let (o, out, log) = play_with("hold-exit", "test/metered:hold-exit", "test/standin:held", json!({}), script, false);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let r = result(&out);
+    let runner_log = std::fs::read_to_string(out.join("runner.log")).unwrap();
+    assert_eq!(r["label"], "rated", "{r:#}");
+    let holds = r["holds"].as_array().unwrap();
+    assert_eq!(holds.len(), 1, "{r:#}\n{runner_log}");
+    assert!(holds[0]["why"].as_str().unwrap().contains("usage_limit_reached"), "{holds:#?}");
+    assert!(runner_log.contains("side A build: pause (hold: the lane exited on the plan's window)"), "{runner_log}");
+    assert_eq!(log.iter().filter(|x| x["event"] == "hold").count(), 2, "{log:#?}");
+    let resume = std::fs::read_to_string(repo().join("prompts/resume-pause.txt")).unwrap();
+    for s in ["A", "B"] {
+        let build = &r["sides"][s]["phases"][0];
+        assert_eq!((build["ended"].as_str(), build["launches"].as_u64()), (Some("turn-ended"), Some(2)), "side {s}: {build:#}");
+        assert_eq!(build["limits_hit"], json!([]), "side {s}: {build:#}");
+        assert!(build["held_s"].as_f64().unwrap() >= 0.9, "side {s}: {build:#}");
+        assert_eq!(std::fs::read_to_string(out.join("sides").join(s).join("phases/build/prompt-2.txt")).unwrap(), resume);
+        let ledger = std::fs::read_to_string(out.join("sides").join(s).join("phases/build/ledger.jsonl")).unwrap();
+        assert!(ledger.contains(r#""type":"pause-start""#) && ledger.contains("hold: the plan's usage window"), "side {s}: {ledger}");
+    }
+
+    // a limit that is not the plan's window: a pause of the side, which resumes when the limit resets (2 s later)
+    let (o, out, _) = play_with("pause-exit", "test/standin:pause-exit", "house:still", json!({}), json!({}), false);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let r = result(&out);
+    let build = &r["sides"]["A"]["phases"][0];
+    assert_eq!((build["ended"].as_str(), build["launches"].as_u64()), (Some("turn-ended"), Some(2)), "{build:#}");
+    assert_eq!(build["limits_hit"], json!([]));
+    assert!(build["paused_s"].as_f64().unwrap() >= 1.0 && build["held_s"] == 0.0, "{build:#}");
+    assert_eq!(r["holds"], json!([]));
+    let runner_log = std::fs::read_to_string(out.join("runner.log")).unwrap();
+    assert!(runner_log.contains("side A build: pause (a provider usage limit (the lane exited on it))"), "{runner_log}");
+    // past the deal's max_pauses it is the side's window-out, as when the runner cuts a running lane for it
+    let (o, out, _) = play_with("pause-exit-out", "test/standin:pause-exit", "house:still", json!({"max_pauses": 0}), json!({}), false);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let build = &result(&out)["sides"]["A"]["phases"][0];
+    assert_eq!((build["ended"].as_str(), build["launches"].as_u64()), (Some("window-out"), Some(1)), "{build:#}");
+    assert_eq!(build["limits_hit"], json!(["window-out"]));
+}
+
+#[test]
 fn a_hold_due_at_a_phases_start_launches_nothing_and_a_hold_past_its_limit_voids_the_match() {
     // The meter's first answer, before any lane starts, is a hold: no lane runs until the hook says go, and then each
     // starts with its own first message (not the resume message).
