@@ -852,6 +852,7 @@ test('the trim numbers sit under every lane model\'s context window (lanes/conte
     assert.ok(texts.CAPS.trimTo < texts.CAPS.trimAbove);
     const models = new Set();
     for (const kind of ['api-key', 'plan']) {
+        if (!fs.existsSync(path.join(ROOT, 'lanes', kind))) continue; // the public copy has no plan lanes
         for (const name of fs.readdirSync(path.join(ROOT, 'lanes', kind))) {
             const f = path.join(ROOT, 'lanes', kind, name, 'lane.json');
             if (!fs.existsSync(f)) continue;
