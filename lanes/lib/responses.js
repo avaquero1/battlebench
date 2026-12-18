@@ -10,6 +10,8 @@
 //     so the ledger's `input` is input_tokens less cached less cache-write tokens, `cacheRead` the cached tokens,
 //     `cacheWrite_30m` the cache-write tokens when the provider reports them, and `output` the output tokens, which
 //     include the reasoning tokens (also counted apart as `thinking`).
+//   - A stream cut before `response.completed` has no usage at all: the proxy writes its guess beside it (prices.js
+//     estimate), from the phase's last counted prompt and the deltas it saw stream by (sseUsage's `seen`).
 //   - The model the response reports is the `openai-model` response header (Codex reads that one), else the
 //     response's `model` field.
 const zlib = require('zlib');
@@ -113,9 +115,11 @@ function errorOf(e) {
     return { error: { type: e.type === 'error' ? (e.error && e.error.type) || e.code || 'error' : e.type, code: e.code || (e.error && e.error.code) || null, message: e.message || (e.error && e.error.message) || '' } };
 }
 
-/** Reads an SSE stream chunk by chunk and keeps the usage it carries (and a failure, if one comes). */
+/** Reads an SSE stream chunk by chunk and keeps the usage it carries (and a failure, if one comes). `seen` counts the
+ * characters of the deltas (text, reasoning summaries, tool arguments): a stream cut before its usage is estimated from
+ * them. */
 function sseUsage() {
-    let buf = '', tokens = {}, stop = null, model = null, error = null, thinking = null;
+    let buf = '', tokens = {}, stop = null, model = null, error = null, thinking = null, seen = 0;
     return {
         push(chunk) {
             buf += chunk;
@@ -125,6 +129,7 @@ function sseUsage() {
                 if (!line.startsWith('data:')) continue;
                 let e; try { e = JSON.parse(line.slice(5).trim()); } catch (err) { continue; }
                 const r = e.response;
+                if (typeof e.delta === 'string' && /\.delta$/.test(e.type || '')) seen += e.delta.length;
                 if (e.type === 'response.created' && r) model = r.model || model;
                 else if ((e.type === 'response.completed' || e.type === 'response.incomplete') && r) {
                     tokens = tokensOf(r.usage, tokens); thinking = thinkingOf(r.usage, thinking); model = r.model || model;
@@ -132,7 +137,7 @@ function sseUsage() {
                 } else if (e.type === 'response.failed' || e.type === 'error') error = errorOf(e);
             }
         },
-        get: () => ({ tokens, stop, model, error, thinking }),
+        get: () => ({ tokens, stop, model, error, thinking, seen }),
     };
 }
 

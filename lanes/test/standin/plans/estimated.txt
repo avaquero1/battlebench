@@ -1,0 +1,3 @@
+# The build: a cut stream whose estimate passes the money limit, so the runner cuts the turn for money (tests/match.rs).
+build main estimated
+build retry bad

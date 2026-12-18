@@ -146,10 +146,11 @@ test('responses: a failed stream is the provider failing (not the model\'s own e
     px.stop(); fake.stop();
 });
 
-test('responses: a stream cut before its usage came is a request line with usage "missing", and the sum counts it', async () => {
+test('responses: a stream cut before its usage came is a request line with usage "missing" and an estimate, and the sum counts both', async () => {
     const login = keyLogin('cut');
-    const fake = await fakeOf('cut', [{ cut: true }], { byCall: true });
-    const px = await proxyOf('cut', fake, login);
+    const fake = await fakeOf('cut', [{ text: 'first', usage: { input: 3000, cacheRead: 40000, output: 200 } }, { cut: true }], { byCall: true });
+    const px = await proxyOf('cut', fake, login, { usd: 5 });
+    assert.strictEqual((await post(px.sock, body())).status, 200);
     await new Promise((resolve) => {
         const data = Buffer.from(JSON.stringify(body()));
         const req = http.request({ socketPath: px.sock, method: 'POST', path: '/responses', headers: { 'content-type': 'application/json', 'content-length': data.length } }, (res) => {
@@ -157,13 +158,105 @@ test('responses: a stream cut before its usage came is a request line with usage
         });
         req.on('error', () => {}); req.on('close', resolve); req.end(data);
     });
-    for (let i = 0; i < 50 && !px.ledger().length; i++) await new Promise((r) => setTimeout(r, 50));
+    for (let i = 0; i < 50 && px.ledger().length < 2; i++) await new Promise((r) => setTimeout(r, 50));
     const l = px.ledger();
-    assert.deepStrictEqual(l.map((x) => [x.type, x.partial, x.usage]), [['request', true, 'missing']]);
+    assert.deepStrictEqual(l.map((x) => [x.type, x.partial, x.usage]), [['request', undefined, undefined], ['request', true, 'missing']]);
+    // the estimate: the phase's last counted prompt (same split), and the 20,000 characters that streamed by / 4
+    assert.deepStrictEqual(l[1].estimate, { input: 3000, cacheRead: 40000, output: 5000 });
     const prices = require('../prices');
     const P = prices.load(path.join(ROOT, 'prices', '2026-12-17.json'));
-    assert.strictEqual(prices.sumLedger(fs.readFileSync(path.join(px.dir, 'ledger.jsonl'), 'utf8'), (m) => prices.row(P, m)).noUsage, 1);
+    const sum = prices.sumLedger(fs.readFileSync(path.join(px.dir, 'ledger.jsonl'), 'utf8'), (m) => prices.row(P, m));
+    assert.strictEqual(sum.noUsage, 1);
+    assert.strictEqual(sum.estimated, 1);
+    const astra = prices.row(P, MODEL);
+    const want = (3000 * astra.input + 40000 * astra.cacheRead + 5000 * astra.output) / 1e6;
+    assert.ok(Math.abs(sum.estimateUsd - want) < 1e-6, `${sum.estimateUsd} vs ${want}`);
     px.stop(); fake.stop();
+});
+
+/** A request sent now, resolved with its status and when it ended (ms). */
+const timed = (sock, b) => { const t0 = Date.now(); return post(sock, b).then((r) => Object.assign(r, { end: Date.now(), ms: Date.now() - t0 })); };
+const proxyLog = (px) => fs.readFileSync(path.join(px.dir, 'proxy.log'), 'utf8').split('\n').filter(Boolean).map((x) => JSON.parse(x));
+
+test('responses: requests sent together reserve money: one is held while the other could reach the limit, then goes on or is refused', async () => {
+    // Each request in flight reserves its prompt (body / 4) and 8,000 output tokens: at Astra's $40/M, over $0.32.
+    // Limit $0.30: a second request waits for the first. A cheap first: the second goes on after it.
+    const login = keyLogin('together');
+    const fake = await fakeOf('together', [{ text: 'a', delayMs: 700, usage: { input: 100, cacheRead: 0, output: 10 } }, { text: 'b', usage: { input: 100, cacheRead: 0, output: 10 } }], { byCall: true });
+    const px = await proxyOf('together', fake, login, { usd: 0.3 });
+    const a = timed(px.sock, body());
+    await new Promise((r) => setTimeout(r, 150));
+    const b = timed(px.sock, body());
+    const [ra, rb] = await Promise.all([a, b]);
+    assert.deepStrictEqual([ra.status, rb.status], [200, 200]);
+    assert.ok(rb.end >= ra.end, 'the second request was answered after the first ended');
+    const fl = fake.log();
+    assert.strictEqual(fl.length, 2);
+    // the fake logs the first when it answers (after its 700 ms), the second when it comes: without the hold, 550 ms before
+    assert.ok(Date.parse(fl[1].t) >= Date.parse(fl[0].t), 'the upstream saw the second only once the first had ended');
+    const pl = proxyLog(px);
+    assert.ok(pl.some((x) => x.status === 'held' && /reserved by requests in flight/.test(x.why)), 'the hold is logged');
+    assert.ok(pl.some((x) => x.status === 'unheld'));
+    assert.deepStrictEqual(px.ledger().map((x) => x.type), ['request', 'request'], 'a hold writes nothing in the ledger');
+    px.stop(); fake.stop();
+
+    // A costly first ($0.40 of output): the held second is refused at the limit and never reaches the upstream.
+    const fake2 = await fakeOf('together-limit', [{ text: 'a', delayMs: 700, usage: { input: 100, cacheRead: 0, output: 10000 } }, { text: 'never' }], { byCall: true });
+    const px2 = await proxyOf('together-limit', fake2, login, { usd: 0.3 });
+    const a2 = timed(px2.sock, body());
+    await new Promise((r) => setTimeout(r, 150));
+    const [ra2, rb2] = await Promise.all([a2, timed(px2.sock, body())]);
+    assert.deepStrictEqual([ra2.status, rb2.status], [200, 400]);
+    assert.match(rb2.body, /money limit is used up/);
+    assert.strictEqual(fake2.log().length, 1, 'the upstream saw one request');
+    assert.deepStrictEqual(px2.ledger().map((x) => x.type), ['request', 'limit']);
+    px2.stop(); fake2.stop();
+});
+
+test('responses: a held request is refused once the runner closes the turn', async () => {
+    const login = keyLogin('held-closed');
+    const fake = await fakeOf('held-closed', [{ text: 'a', delayMs: 1500 }], { byCall: true });
+    const px = await proxyOf('held-closed', fake, login, { usd: 0.3 });
+    const a = timed(px.sock, body());
+    await new Promise((r) => setTimeout(r, 150));
+    const b = timed(px.sock, body());
+    await new Promise((r) => setTimeout(r, 300));
+    fs.writeFileSync(path.join(px.dir, 'control', 'closed'), 'the turn ended (time)');
+    const rb = await b;
+    assert.strictEqual(rb.status, 400);
+    assert.match(rb.body, /stopped requests for this turn: the turn ended \(time\)/);
+    assert.ok(rb.ms < 1300, `refused while the first was still in flight (${rb.ms} ms)`);
+    assert.strictEqual((await a).status, 200);
+    assert.strictEqual(fake.log().length, 1);
+    px.stop(); fake.stop();
+});
+
+test('responses: at SIGTERM every request in flight writes its line, with an estimate, before the proxy exits', async () => {
+    // One stream mid-way (output came, no usage yet) and one with no answer yet: both may be charged.
+    const login = keyLogin('shutdown');
+    const fake = await fakeOf('shutdown', [{ text: 'first', usage: { input: 2000, cacheRead: 10000, output: 100 } }, { cut: true }, { text: 'late', delayMs: 5000 }], { byCall: true });
+    const px = await proxyOf('shutdown', fake, login, { usd: 5 });
+    assert.strictEqual((await post(px.sock, body())).status, 200);
+    const open = (b) => new Promise((resolve) => {
+        const data = Buffer.from(JSON.stringify(b));
+        const req = http.request({ socketPath: px.sock, method: 'POST', path: '/responses', headers: { 'content-type': 'application/json', 'content-length': data.length } }, (res) => { res.on('data', () => {}); res.on('error', () => {}); res.on('close', resolve); });
+        req.on('error', resolve); req.end(data);
+    });
+    const streams = [open(body())];
+    await new Promise((r) => setTimeout(r, 200));
+    streams.push(open(body()));
+    for (let i = 0; i < 40 && fake.log().length < 3; i++) await new Promise((r) => setTimeout(r, 50));
+    await new Promise((r) => setTimeout(r, 100));
+    const gone = new Promise((r) => px.child.on('exit', r));
+    px.stop();
+    await gone;
+    await Promise.all(streams);
+    const l = px.ledger();
+    assert.deepStrictEqual(l.map((x) => [x.type, x.partial || false, x.usage || null]), [['request', false, null], ['request', true, 'missing'], ['request', true, 'missing']]);
+    const cut = l.slice(1).sort((x, y) => y.estimate.output - x.estimate.output);
+    assert.deepStrictEqual(cut[0].estimate, { input: 2000, cacheRead: 10000, output: 5000 }, 'the stream mid-way: the last prompt and what streamed by');
+    assert.deepStrictEqual(cut[1].estimate, { input: 2000, cacheRead: 10000, output: 0 }, 'no answer yet: the prompt only');
+    fake.stop();
 });
 
 test('responses: a body of the wrong shape, too big or a decompression bomb gets a 400 or 413, and the proxy keeps serving', async () => {
