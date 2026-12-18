@@ -433,7 +433,7 @@ fn the_neutral_harness_lines_with_a_time_are_timed_like_claude_codes() {
 #[test]
 fn a_compaction_is_counted_by_the_lines_own_type_not_by_text_that_quotes_it() {
     let boundary = json!({"type": "system", "subtype": "compact_boundary", "compact_metadata": {"trigger": "auto"}});
-    // Codex's own compaction item, which a match on two event names alone does not know
+    // the compaction item an earlier step guessed for Codex
     let codex = json!({"type": "item.completed", "item": {"type": "context_compaction", "id": "item_9"}});
     // a line that only has the event's name as a value is not a compaction
     let decoy = json!({"type": "result", "subtype": "success", "result": "compact_boundary"});
@@ -443,6 +443,11 @@ fn a_compaction_is_counted_by_the_lines_own_type_not_by_text_that_quotes_it() {
     let res = json!({"sides": {"A": {"phases": [row("break-1", "A", 20.0, 0.1)]}}});
     let d = one_break("compaction-by-type", &first, &reqs, &[]);
     assert_eq!(breaks::side(&d, "A", &res)[0]["compactions"], 1, "Claude Code's boundary, not the line that only has its name as a value");
-    let d = one_break("compaction-codex", &[codex, tail], &reqs, &[]);
-    assert_eq!(breaks::side(&d, "A", &res)[0]["compactions"], 1, "Codex's compaction item");
+    // Codex 0.178.0 prints no compaction event (the item name an earlier step guessed no longer counts): its compaction is
+    // the request the proxy marked in the ledger
+    let d = one_break("compaction-codex-guessed", &[codex.clone(), tail.clone()], &reqs, &[]);
+    assert_eq!(breaks::side(&d, "A", &res)[0]["compactions"], 0, "a guessed event name");
+    let marked = format!("{}{}\n", ledger(&reqs), json!({"t": "2026-12-17T10:00:10.000Z", "type": "request", "model": "gpt-6.3-astra", "effort": "high", "tokens": {"input": 10, "output": 5}, "compaction": true}));
+    let d = one_break("compaction-codex", &[codex, tail], &reqs, &[("sides/A/phases/break-1/ledger.jsonl", &marked)]);
+    assert_eq!(breaks::side(&d, "A", &res)[0]["compactions"], 1, "Codex's marked compaction request");
 }
