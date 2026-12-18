@@ -27,7 +27,7 @@ const path = require('path');
 
 const { writeHostFile, readHostFile } = require('./hostfile');
 const sockets = require('./sock');
-const { expand, laneCfg, proxyModelArgs, descendants } = require('./claude-turn');
+const { expand, laneCfg, proxyModelArgs, descendants, meterGate } = require('./claude-turn');
 const version = require('./neutral/version');
 
 const LIB = __dirname;
@@ -79,14 +79,31 @@ function harnessCheck() {
     return { sum };
 }
 
-/** One turn. `login` is the lane's, as claude-turn.js has it: { auth, secret: {env} | {file} | {error}, boxEnv, oneModel }. */
+/**
+ * The provider's own level for the side's effort, from lane.json `effort_map` (model -> asked level -> sent level; `"*"` is
+ * for a model not listed; a level sent as null is no level: the request carries none). A level the map doesn't have is
+ * never changed quietly: it is `{ error }` and the turn fails (design 4).
+ */
+function effortFor(model, asked) {
+    const maps = lane.effort_map;
+    const map = maps && (Object.prototype.hasOwnProperty.call(maps, model) ? maps[model] : maps['*']);
+    if (!map) return { error: `the lane has no effort_map for ${model} (lane.json)` };
+    const a = asked || '';
+    if (!Object.prototype.hasOwnProperty.call(map, a)) return { error: `the lane has no effort "${a}" for ${model} (lane.json effort_map: ${Object.keys(map).map((k) => k || 'none').join(', ')})` };
+    return { sent: map[a] };
+}
+
+/** One turn. `login` is the lane's, as claude-turn.js has it: { auth, secret: {env} | {file} | {error}, boxEnv, oneModel, meter }. */
 async function turn(login) {
     const fail = (what) => { ledger({ type: 'infra', what }); note(`our side failed: ${what}`); return 75; };
     const hc = harnessCheck();
     if (hc.error) return fail(hc.error);
+    const ef = effortFor(E.BB_MODEL, E.BB_EFFORT);
+    if (ef.error) return fail(ef.error);
     if (login.secret.error) return fail(login.secret.error);
     const lg = login.secret.env ? { args: ['--token-env', login.secret.env], from: 'env' } : { args: ['--token-file', expand(login.secret.file)], from: 'file' };
     const upstream = E.BB_CLAUDE_UPSTREAM || laneCfg.upstream || lane.upstream;
+    if (await meterGate(login, upstream, lg)) return 0; // a plan's window nearly empty: the match is held before any request
 
     // The proxy, outside the box. Its socket folder holds the socket only (the box sees that folder as /run/proxy).
     let sk;
@@ -128,11 +145,11 @@ async function turn(login) {
     const resumed = messages.length > 0;
     fs.writeFileSync(path.join(STATE, 'lane-info.json'), JSON.stringify({
         harness: { name: version.NAME, version: version.VERSION, sha256: hc.sum }, tools: lane.tools, protocol: lane.protocol || 'anthropic',
-        upstream: up.upstream || null, login: lg.from, loginSha256: up.tokenSha256 || null, maxTokens: 64000,
+        effort: { asked: E.BB_EFFORT || null, sent: ef.sent }, upstream: up.upstream || null, login: lg.from, loginSha256: up.tokenSha256 || null, maxTokens: 64000,
     }, null, 1) + '\n');
 
-    const boxEnv = [`BB_MODEL=${E.BB_MODEL}`, `BB_RESUME=${resumed ? 1 : 0}`, `BB_BBN_BASE=http://127.0.0.1:${lane.bridgePort}`, `BB_BRIDGE_PORT=${lane.bridgePort}`,
-        ...(E.BB_EFFORT ? [`BB_EFFORT=${E.BB_EFFORT}`] : []), ...(E.BB_BBN_RETRY_S ? [`BB_BBN_RETRY_S=${E.BB_BBN_RETRY_S}`] : []), ...login.boxEnv].flatMap((kv) => ['--env', kv]);
+    const boxEnv = [`BB_MODEL=${E.BB_MODEL}`, `BB_BBN_PROTOCOL=${lane.protocol || 'anthropic'}`, `BB_RESUME=${resumed ? 1 : 0}`, `BB_BBN_BASE=http://127.0.0.1:${lane.bridgePort}`, `BB_BRIDGE_PORT=${lane.bridgePort}`,
+        ...(ef.sent ? [`BB_EFFORT=${ef.sent}`] : []), ...(E.BB_BBN_RETRY_S ? [`BB_BBN_RETRY_S=${E.BB_BBN_RETRY_S}`] : []), ...login.boxEnv].flatMap((kv) => ['--env', kv]);
     const args = ['box', E.BB_SIDE, '--ro-at', sockDir, '/run/proxy', '--ro-at', path.join(LIB, 'box'), '/opt/lane', '--ro-at', path.join(LIB, 'neutral'), '/opt/bbn',
         ...boxEnv, '--', '/bin/bash', '/opt/lane/bbn-inbox.sh'];
     const child = cp.spawn(E.BB_BOX_EXE, args, { stdio: [fs.openSync(E.BB_PROMPT, 'r'), 'pipe', 'inherit'] });
@@ -204,4 +221,4 @@ function run(login) {
     });
 }
 
-module.exports = { run, readMessages, sessionText };
+module.exports = { run, readMessages, sessionText, effortFor };

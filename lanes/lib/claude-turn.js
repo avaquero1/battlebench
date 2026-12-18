@@ -119,6 +119,24 @@ function readMeter(login, upstream, lg, at) {
 }
 
 /**
+ * The plan's meter around a turn (a lane with `login.meter` and a key file). Before the turn the window's reading goes to the
+ * ledger; a window nearly empty holds the match before any request: a `plan-limit` hold line, then it waits for the runner's
+ * SIGINT. Gives true when it held (the turn must not start: exit 0). Otherwise it reads the meter again when the process exits.
+ */
+async function meterGate(login, upstream, lg) {
+    if (!(login.meter && login.secret.file)) return false;
+    const m = readMeter(login, upstream, lg, 'start');
+    if (m && m.left_pct < login.meter.holdBelowLeftPct) {
+        ledger({ type: 'plan-limit', hold: true, code: null, why: `the window has ${m.left_pct}% left (the lane holds below ${login.meter.holdBelowLeftPct}%)`, reset_unix: null, reset: null, claim: 'five-hour window' });
+        note(`the plan's window has ${m.left_pct}% left: not starting; waiting for the runner's hold`);
+        await new Promise((r) => process.on('SIGINT', r));
+        return true;
+    }
+    process.on('exit', () => readMeter(login, upstream, lg, 'end'));
+    return false;
+}
+
+/**
  * One turn. `login` is the lane's: { auth: its auth module's path, secret: {env: NAME} or {file: PATH} or {error},
  * boxEnv: ['K=placeholder', ...] (what the CLI in the box sees in place of a login), and oneModel (the proxy forwards
  * requests for BB_MODEL only, and every model setting of the CLI is BB_MODEL: modelEnv; every lane sets it), meter: {holdBelowLeftPct} (the plan's meter is read before and after the
@@ -132,17 +150,7 @@ async function turn(login) {
     if (login.secret.error) return fail(login.secret.error);
     const lg = login.secret.env ? { args: ['--token-env', login.secret.env], from: 'env' } : { args: ['--token-file', expand(login.secret.file)], from: 'file' };
     const upstream = E.BB_CLAUDE_UPSTREAM || laneCfg.upstream || lane.upstream;
-    if (login.meter && login.secret.file) {
-        // before the turn: the window's reading goes to the ledger; a window nearly empty holds the match before any request
-        const m = readMeter(login, upstream, lg, 'start');
-        if (m && m.left_pct < login.meter.holdBelowLeftPct) {
-            ledger({ type: 'plan-limit', hold: true, code: null, why: `the window has ${m.left_pct}% left (the lane holds below ${login.meter.holdBelowLeftPct}%)`, reset_unix: null, reset: null, claim: 'five-hour window' });
-            note(`the plan's window has ${m.left_pct}% left: not starting; waiting for the runner's hold`);
-            await new Promise((r) => process.on('SIGINT', r));
-            return 0;
-        }
-        process.on('exit', () => readMeter(login, upstream, lg, 'end'));
-    }
+    if (await meterGate(login, upstream, lg)) return 0;
     // The workbench image may lack librt, which the CLI needs: then the box gets the host's (same glibc required).
     const box = JSON.parse(fs.readFileSync(path.join(E.BB_SIDE, 'box.json'), 'utf8'));
     const librt = box.system && !fs.existsSync(path.join(box.system, 'usr', 'lib', 'librt.so.1'));
@@ -248,4 +256,4 @@ function run(login) {
     });
 }
 
-module.exports = { run, expand, laneCfg, modelEnv, loginBoxEnv, proxyModelArgs, descendants };
+module.exports = { run, expand, laneCfg, cfg, modelEnv, loginBoxEnv, proxyModelArgs, descendants, meterGate };

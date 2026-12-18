@@ -13,6 +13,8 @@ const texts = require('../neutral/texts');
 const { Tools, cutMiddle } = require('../neutral/tools');
 const version = require('../neutral/version');
 const anthropic = require('../neutral/anthropic');
+const responses = require('../neutral/responses');
+const prices = require('../prices');
 
 const BBN = path.join(__dirname, '..', 'neutral', 'bbn.js');
 const TOOLS = texts.TOOL_NAMES.join(',');
@@ -29,8 +31,11 @@ const step = (...blocks) => ({ blocks });
  * Returns the process (`child`), a promise for its end (`done`), and what it left: stdout lines, the fake's log, the ledger.
  */
 async function start(name, steps, o = {}) {
-    const fake = await startFake(name, Object.assign({ steps, byCall: true, logBodies: true }, o.script || {}));
-    const px = await startProxy(name, fake, { tools: TOOLS, model: 'claude-haiku-5-5', usd: o.usd || 1 });
+    const oa = o.protocol === 'responses'; // the OpenAI lane's fake and login (the proxy speaks Responses)
+    const model = oa ? 'gpt-6.3-astra' : 'claude-haiku-5-5';
+    const fake = await startFake(name, Object.assign({ steps, byCall: true, logBodies: true }, oa ? { model: null } : {}, o.script || {}), oa ? 'fake-responses.js' : undefined);
+    const px = await startProxy(name, fake, Object.assign({ tools: TOOLS, model, usd: o.usd || 1 },
+        oa ? { auth: path.join(ROOT, 'lanes/api-key/codex/auth.js'), protocol: 'responses', prices: '2026-12-17.json' } : {}));
     const work = path.join(TMP, name, 'work');
     fs.mkdirSync(work, { recursive: true });
     for (const [f, c] of Object.entries(o.files || {})) fs.writeFileSync(path.join(work, f), c);
@@ -38,7 +43,7 @@ async function start(name, steps, o = {}) {
     if (o.session) fs.writeFileSync(session, JSON.stringify({ format: 'bbn-session/1', messages: o.session }));
     if (o.sessionRaw) fs.writeFileSync(session, o.sessionRaw);
     const env = Object.assign({}, process.env, {
-        BB_MODEL: 'claude-haiku-5-5', BB_BBN_BASE: `unix:${px.sock}`, BB_BBN_WORK: work, BB_BBN_SESSION: session, BB_BBN_RETRY_S: '0.01',
+        BB_MODEL: model, BB_BBN_PROTOCOL: oa ? 'responses' : 'anthropic', BB_BBN_BASE: `unix:${px.sock}`, BB_BBN_WORK: work, BB_BBN_SESSION: session, BB_BBN_RETRY_S: '0.01',
         BB_RESUME: o.session ? '1' : '0', TMPDIR: path.join(TMP, name),
     }, o.effort === null ? {} : { BB_EFFORT: o.effort || 'medium' }, o.env || {});
     const child = cp.spawn(NODE, [BBN], { env, stdio: ['pipe', 'pipe', 'pipe'] });
@@ -405,4 +410,249 @@ test('the beta flags are a subset of the ones the pinned Claude Code sends', () 
     const known = ['interleaved-thinking-2025-05-14', 'thinking-token-count-2026-05-13', 'context-management-2025-06-27', 'prompt-caching-scope-2026-01-05', 'claude-code-20250219',
         'per-turn-control-2026-07-01', 'mid-conversation-tool-changes-2026-07-01', 'effort-2025-11-24', 'thinking-display-updates-2026-08-18'];
     assert.ok(anthropic.BETAS.every((b) => known.includes(b)));
+});
+
+// ---- the Responses adapter (OpenAI) -----------------------------------------------------------------------------------
+
+const runOA = (name, steps, o) => run(name, steps, Object.assign({ protocol: 'responses' }, o));
+const fn = (name, input) => ({ type: 'function_call', name, input });
+const itemsStep = (...items) => ({ items });
+const outputsOf = (req) => req.body.input.filter((x) => x.type === 'function_call_output');
+
+/** One scripted turn in the harness's own terms, played on either protocol: a reply is { think, text, calls: [[name, input]] }. */
+const SCENARIO = [
+    { think: true, text: 'Start.', calls: [['write_file', { path: 'tank.js', content: 'let n = 1;\nlet m = 2;\n' }], ['shell', { command: 'echo hi' }], ['read_file', { path: 'tank.js' }],
+        ['edit_file', { path: 'tank.js', old_text: 'n = 1', new_text: 'n = 5' }], ['edit_file', { path: 'tank.js', old_text: 'zzz', new_text: 'q' }], ['shell', { command: 'false' }],
+        ['read_file', { path: 'nope.txt' }], ['web_search', { q: 'x' }]] },
+    { text: 'Next I will run the series.', calls: [] },
+    { think: true, calls: [['shell', { command: 'cd /work && cat tank.js | head -c 20; echo' }]] },
+    { calls: [['end_turn', {}], ['shell', { command: 'echo not-run > after.txt' }]] },
+];
+const forAnthropic = (sc) => sc.map((x) => ({ blocks: [...(x.think ? [{ type: 'thinking', thinking: 'plan', signature: 'SIG-1' }] : []), ...(x.text ? [{ type: 'text', text: x.text }] : []), ...x.calls.map(([n, i]) => tc(n, i))] }));
+const forResponses = (sc) => sc.map((x) => ({ items: [...(x.think ? [{ type: 'reasoning', encrypted_content: 'ENC-1' }] : []), ...(x.text ? [{ type: 'message', text: x.text }] : []), ...x.calls.map(([n, i]) => fn(n, i))] }));
+
+test('the same scripted turn on both protocols: the same work, results, tool log, texts and tool schemas', async () => {
+    const a = await run('both-a', forAnthropic(SCENARIO), { prompt: 'THE TASK TEXT' });
+    const o = await runOA('both-o', forResponses(SCENARIO), { prompt: 'THE TASK TEXT' });
+    for (const r of [a, o]) {
+        assert.strictEqual(r.code, 0, r.err);
+        assert.strictEqual(r.end.ended, 'end_turn');
+        assert.strictEqual(r.end.requests, 4);
+        assert.ok(!fs.existsSync(path.join(r.work, 'after.txt')), 'a call after end_turn in the same reply is not run');
+    }
+    assert.strictEqual(fs.readFileSync(path.join(o.work, 'tank.js'), 'utf8'), fs.readFileSync(path.join(a.work, 'tank.js'), 'utf8'));
+    assert.strictEqual(fs.readFileSync(path.join(o.work, 'tank.js'), 'utf8'), 'let n = 5;\nlet m = 2;\n');
+    // what the model was told: the same tool results and the same fixed texts, message for message (the session is the harness's own format)
+    const tell = (r) => r.messages.map((m) => (m.role === 'user' ? (typeof m.content === 'string' ? m.content : m.content.map((b) => { const { tool_use_id, ...rest } = b; return rest; })) : m.content.filter((b) => b.type === 'tool_use').map((b) => [b.name, b.input])));
+    assert.deepStrictEqual(tell(o), tell(a));
+    const texts4 = o.messages.filter((m) => m.role === 'user').flatMap((m) => (typeof m.content === 'string' ? [m.content] : m.content.filter((b) => b.type === 'text').map((b) => b.text)));
+    assert.deepStrictEqual(texts4, ['THE TASK TEXT', texts.NUDGE]);
+    const res = o.messages[2].content;
+    assert.deepStrictEqual(res.map((x) => !!x.is_error), [false, false, false, false, true, true, true, true]);
+    assert.match(res[7].content, /^There is no tool named web_search\./);
+    // the tool log and the ending are the same
+    assert.deepStrictEqual(o.tool, a.tool.map((l) => JSON.parse(JSON.stringify(l).split(a.work).join(o.work))));
+    assert.deepStrictEqual(o.tool.map((l) => [l.name, !!l.is_error]), [['Write', false], ['Bash', false], ['Read', false], ['Edit', false], ['Edit', true], ['Bash', true], ['Read', true], ['Bash', false]]);
+
+    // what went over the wire. The tool schemas: one text for every provider, only the format differs
+    const qa = mainReqs(a)[0].body, qo = mainReqs(o)[0].body;
+    const asOf = (t) => ({ name: t.name, description: t.description, schema: t.input_schema || t.parameters });
+    assert.deepStrictEqual(qo.tools.map(asOf), qa.tools.map(asOf));
+    assert.deepStrictEqual(qo.tools.map(asOf), texts.TOOLS.map((t) => ({ name: t.name, description: t.description, schema: t.parameters })));
+    assert.ok(qo.tools.every((t) => t.type === 'function' && t.strict === false), 'function tools');
+    assert.strictEqual(qo.instructions, texts.SYSTEM);
+    assert.strictEqual(qa.system[0].text, texts.SYSTEM, 'the same system prompt');
+    assert.deepStrictEqual(qo.input[0], { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'THE TASK TEXT' }] });
+    // the results as the last request carries them: the same texts
+    const lastA = mainReqs(a)[3].body.messages, lastO = mainReqs(o)[3].body.input;
+    const resultsA = lastA.filter((m) => m.role === 'user').flatMap((m) => (typeof m.content === 'string' ? [] : m.content.filter((b) => b.type === 'tool_result').map((b) => b.content)));
+    const resultsO = lastO.filter((x) => x.type === 'function_call_output').map((x) => x.output);
+    assert.deepStrictEqual(resultsO, resultsA);
+    assert.strictEqual(resultsO.length, 8 + 1, 'every call has its result, in the order given');
+    assert.ok(lastO.filter((x) => x.type === 'function_call_output').every((x) => Object.keys(x).sort().join() === 'call_id,output,type'));
+    // every call of a reply is answered by id, in order
+    const calls = lastO.filter((x) => x.type === 'function_call').map((x) => x.call_id);
+    assert.deepStrictEqual(lastO.filter((x) => x.type === 'function_call_output').map((x) => x.call_id), calls);
+});
+
+test('the Responses request: store off, encrypted reasoning back, the effort as named, the output cap, no sampling', async () => {
+    const r = await runOA('oa-shape', [itemsStep(fn('end_turn', {}))], { prompt: 'T', effort: 'high' });
+    const q = mainReqs(r)[0];
+    const b = q.body;
+    assert.deepStrictEqual(Object.keys(b).sort(), ['include', 'input', 'instructions', 'max_output_tokens', 'model', 'reasoning', 'store', 'stream', 'tool_choice', 'tools']);
+    assert.strictEqual(b.store, false);
+    assert.deepStrictEqual(b.include, ['reasoning.encrypted_content']);
+    assert.deepStrictEqual(b.reasoning, { effort: 'high', summary: 'auto' });
+    assert.strictEqual(b.max_output_tokens, 64000);
+    assert.strictEqual(b.stream, true);
+    assert.strictEqual(b.model, 'gpt-6.3-astra');
+    assert.strictEqual(q.path, '/responses');
+    assert.deepStrictEqual([q.authOk, q.authScheme, q.apiKeyHeader], [true, 'Bearer', false], 'the proxy put the login on it; the box held none');
+    const reqs = r.ledger.filter((x) => x.type === 'request');
+    assert.deepStrictEqual(reqs.map((x) => [x.model, x.modelReported, x.effort, x.maxTokens]), [['gpt-6.3-astra', 'gpt-6.3-astra', 'high', 64000]]);
+    assert.deepStrictEqual(r.ledger.filter((x) => x.type !== 'request'), []);
+    // an effort left out is left out
+    const r2 = await runOA('oa-no-effort', [itemsStep(fn('end_turn', {}))], { effort: null });
+    assert.deepStrictEqual(mainReqs(r2)[0].body.reasoning, { summary: 'auto' });
+    // no model name, vendor or scoring word reaches the model in the OpenAI request either
+    assert.strictEqual(/claude|anthropic|openai|gpt|opus|sonnet|haiku|fable|minimax|battle|bench|score|rating|2026|2027/i.exec(JSON.stringify([b.instructions, b.tools, b.input])), null);
+});
+
+test('the Responses session: reasoning items and calls go back as the provider sent them, in a resume too', async () => {
+    const first = await runOA('oa-resume-1', [
+        itemsStep({ type: 'reasoning', encrypted_content: 'ENC-ONE', summary: [{ type: 'summary_text', text: 'thinking' }] }, { type: 'message', text: 'Working.' }, fn('shell', { command: 'echo one' })),
+        itemsStep({ type: 'reasoning', encrypted_content: 'ENC-TWO' }, fn('end_turn', {})),
+    ], { prompt: 'THE BUILD PROMPT' });
+    assert.strictEqual(first.end.ended, 'end_turn');
+    assert.deepStrictEqual(first.messages[1].content.map((b) => b.type), ['reasoning', 'text', 'tool_use']);
+    const second = mainReqs(first)[1].body.input;
+    assert.deepStrictEqual(second.map((x) => x.type), ['message', 'reasoning', 'message', 'function_call', 'function_call_output']);
+    assert.strictEqual(second[1].encrypted_content, 'ENC-ONE', 'the encrypted reasoning went back in the next request');
+    assert.deepStrictEqual(second[1], first.messages[1].content[0].item, 'unchanged: the id and the summary too');
+    assert.deepStrictEqual(second[3], first.messages[1].content[2].item);
+    assert.strictEqual(second[3].call_id, first.messages[1].content[2].id);
+    // a new process with the session (a break): everything of the first turn, as it was, then the break message
+    const next = await runOA('oa-resume-2', [itemsStep(fn('end_turn', {}))], { session: first.messages, prompt: 'THE BREAK PROMPT' });
+    assert.strictEqual(next.code, 0);
+    const sent = mainReqs(next)[0].body.input;
+    assert.deepStrictEqual(sent.slice(0, -1), responses.inputOf(first.messages));
+    assert.deepStrictEqual(sent[sent.length - 1], { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'THE BREAK PROMPT' }] });
+    assert.ok(sent.some((x) => x.type === 'reasoning' && x.encrypted_content === 'ENC-TWO'));
+    // a session that ends with a call nobody answered is closed with the fixed text, as on the Messages protocol
+    const open = await runOA('oa-resume-3', [itemsStep(fn('end_turn', {}))], { session: first.messages.slice(0, 2), prompt: 'AGAIN' });
+    const s3 = mainReqs(open)[0].body.input;
+    assert.deepStrictEqual(s3.slice(-2).map((x) => x.type), ['function_call_output', 'message']);
+    assert.strictEqual(s3[s3.length - 2].output, texts.NOT_RUN);
+});
+
+test('the Responses reply cut by the output cap: the continue text, a reasoning item with nothing after it and a half call are dropped', async () => {
+    const r = await runOA('oa-max', [
+        { items: [{ type: 'reasoning', encrypted_content: 'ENC-CUT' }], incomplete: 'max_output_tokens' },
+        { items: [{ type: 'reasoning', encrypted_content: 'ENC-OK' }, { type: 'message', text: 'Part of a long reply' }], incomplete: 'max_output_tokens' },
+        { items: [fn('shell', { command: 'echo ok' }), { type: 'function_call', name: 'write_file', input: { path: 'big.txt', content: 'x'.repeat(40) }, cut: true }], incomplete: 'max_output_tokens' },
+        itemsStep(fn('end_turn', {})),
+    ]);
+    assert.strictEqual(r.end.ended, 'end_turn');
+    const q = mainReqs(r);
+    assert.strictEqual(q.length, 4);
+    const text = (x) => x.content[0].text;
+    // the first reply was only reasoning: nothing of it is kept, and the continue text follows the prompt
+    assert.deepStrictEqual(q[1].body.input.map((x) => x.type), ['message', 'message']);
+    assert.strictEqual(text(q[1].body.input[1]), texts.CONTINUE);
+    // the second kept its reasoning (a message follows it), then the continue text
+    assert.deepStrictEqual(q[2].body.input.map((x) => x.type), ['message', 'message', 'reasoning', 'message', 'message']);
+    assert.strictEqual(text(q[2].body.input[4]), texts.CONTINUE);
+    // the third: the whole call ran, the cut one is not in the session, and the continue text follows the result
+    assert.deepStrictEqual(q[3].body.input.slice(5).map((x) => x.type), ['function_call', 'function_call_output', 'message']);
+    assert.strictEqual(text(q[3].body.input[7]), texts.CONTINUE);
+    assert.ok(!fs.existsSync(path.join(r.work, 'big.txt')));
+    assert.strictEqual(r.ledger.filter((x) => x.type === 'max-tokens').length, 3, 'the proxy counted all three');
+});
+
+test('Responses: a reply with no tool call is nudged once, a refusal ends the turn', async () => {
+    let r = await runOA('oa-nudge', [{ text: 'Next I will run the series.' }, { text: 'Done.' }]);
+    assert.strictEqual(r.end.ended, 'no-tool-reply');
+    assert.strictEqual(outputsOf(mainReqs(r)[1]).length, 0);
+    assert.strictEqual(mainReqs(r)[1].body.input[2].content[0].text, texts.NUDGE);
+    r = await runOA('oa-refusal', [{ items: [{ type: 'message', text: 'I cannot do that.', refusal: true }] }, itemsStep(fn('end_turn', {}))]);
+    assert.strictEqual(r.end.ended, 'refusal');
+    assert.strictEqual(mainReqs(r).length, 1);
+});
+
+test('Responses: a failing provider is a retry (5 retries, then 75), an error inside the stream too; a request\'s own error ends the turn', async () => {
+    const fail = { status: 500, body: { error: { type: 'server_error', message: 'busy' } } };
+    let r = await runOA('oa-fail-6', Array(8).fill(fail));
+    assert.strictEqual(r.code, 75);
+    assert.strictEqual(r.end.ended, 'infra');
+    assert.strictEqual(mainReqs(r).length, 6, 'the first try and five retries');
+    r = await runOA('oa-fail-recover', [fail, { status: 429 }, { failed: { code: 'server_error', message: 'busy' } }, itemsStep(fn('end_turn', {}))]);
+    assert.strictEqual(r.code, 0);
+    assert.strictEqual(r.end.ended, 'end_turn');
+    assert.strictEqual(mainReqs(r).length, 4);
+    assert.deepStrictEqual(r.messages.map((m) => m.role), ['user', 'assistant', 'user'], 'a failed request leaves nothing in the session');
+    r = await runOA('oa-fail-own', [{ failed: { code: 'context_length_exceeded', message: 'too long' } }, itemsStep(fn('end_turn', {}))]);
+    assert.strictEqual(r.code, 0);
+    assert.strictEqual(r.end.ended, 'request-refused');
+    assert.strictEqual(mainReqs(r).length, 1);
+    r = await runOA('oa-cut', [{ truncated: true }, itemsStep(fn('end_turn', {}))]);
+    assert.strictEqual(r.end.ended, 'end_turn', 'a stream that stops with no end is a retry');
+});
+
+test('Responses: SIGINT in the middle of a request ends the turn within 5 s', async () => {
+    const s = await start('oa-sigint', [itemsStep(fn('write_file', { path: 'tank.js', content: 'kept' })), { text: 'slow', delayMs: 60000 }], { protocol: 'responses' });
+    await waitFor(() => s.lines().some((l) => l.type === 'tool_use'));
+    await sleep(500);
+    const t0 = Date.now();
+    s.child.kill('SIGINT');
+    const r = await s.finish();
+    assert.ok(Date.now() - t0 < 5000, `ended ${Date.now() - t0} ms after SIGINT`);
+    assert.deepStrictEqual([r.code, r.end.ended], [0, 'cut']);
+    assert.strictEqual(fs.readFileSync(path.join(r.work, 'tank.js'), 'utf8'), 'kept');
+});
+
+// ---- the lanes: the pin, the models, the effort -----------------------------------------------------------------------------
+
+const LANES = [['api-key', 'neutral-claude'], ['api-key', 'neutral-openai'], ['plan', 'neutral-minimax']];
+const laneDir = (kind, name) => path.join(ROOT, 'lanes', kind, name);
+const readLane = (kind, name) => JSON.parse(fs.readFileSync(path.join(laneDir(kind, name), 'lane.json'), 'utf8'));
+const present = LANES.filter(([k, n]) => fs.existsSync(path.join(laneDir(k, n), 'lane.json'))); // plan lanes are private: a public copy has none
+
+test('every neutral lane pins the same harness, lets exactly the five tools through, and has an effort level for each of its models and a price', () => {
+    assert.ok(present.length >= 2);
+    const P = prices.load(path.join(ROOT, 'prices', '2026-12-17.json'));
+    for (const [k, n] of present) {
+        const lane = readLane(k, n);
+        assert.deepStrictEqual([lane.harness.name, lane.harness.version, lane.harness.sha256], [version.NAME, version.VERSION, version.sha256()], `${n}: node lanes/lib/neutral/version.js --pin lanes/*/neutral-*/lane.json`);
+        assert.deepStrictEqual(lane.tools, texts.TOOL_NAMES, n);
+        assert.ok(['anthropic', 'responses'].includes(lane.protocol), n);
+        assert.deepStrictEqual(Object.keys(lane.effort_map).sort(), lane.models.slice().sort(), `${n}: an effort_map entry per model`);
+        for (const m of lane.models) {
+            assert.ok(prices.row(P, m), `${n}: ${m} has a price row`);
+            assert.ok(Object.values(lane.effort_map[m]).every((v) => typeof v === 'string' && v), `${n}: ${m}: a level maps to a level the provider names`);
+        }
+    }
+    const oa = readLane('api-key', 'neutral-openai');
+    assert.deepStrictEqual([oa.protocol, oa.upstream], ['responses', 'https://api.openai.com/v1']);
+    if (present.some(([, n]) => n === 'neutral-minimax')) {
+        const mm = readLane('plan', 'neutral-minimax');
+        assert.deepStrictEqual([mm.protocol, mm.upstream], ['anthropic', 'https://api.minimax.io/anthropic']);
+    }
+});
+
+/** Runs a lane's lane.js with the least a turn needs to get to its effort check; gives its exit code, its ledger and its log. */
+function laneTurn(kind, name, model, effort, extra = {}) {
+    const dir = path.join(TMP, `lane-${name}-${model}-${effort || 'none'}`);
+    fs.mkdirSync(path.join(dir, 'state'), { recursive: true });
+    const ledger = path.join(dir, 'ledger.jsonl'), log = path.join(dir, 'lane.log');
+    fs.writeFileSync(ledger, ''); fs.writeFileSync(log, '');
+    const env = Object.assign({}, process.env, {
+        BB_LANE: `${kind}/${name}`, BB_LANE_DIR: laneDir(kind, name), BB_MODEL: model, BB_EFFORT: effort || '', BB_STATE: path.join(dir, 'state'), BB_LEDGER: ledger, BB_LOG: log,
+        BB_SIDE: path.join(dir, 'side'), BB_PROMPT: '/dev/null', BB_LIMIT_USD: '1', BB_PHASE: 'build', BB_TURN: 'main', BB_RESUME: '0',
+    }, extra);
+    for (const k of ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'BB_MINIMAX_KEY_FILE', 'BB_CONFIG']) if (!(k in extra)) delete env[k];
+    const r = cp.spawnSync(NODE, [path.join(laneDir(kind, name), 'lane.js')], { env, encoding: 'utf8', timeout: 20000 });
+    return { code: r.status, infra: readJsonl(ledger).filter((x) => x.type === 'infra').map((x) => x.what), log: fs.readFileSync(log, 'utf8'), err: r.stderr };
+}
+
+test('an effort the lane does not know fails the lane (75, an infra line) and is never changed quietly; a known one gets past the check', () => {
+    const cases = [['api-key', 'neutral-claude', 'claude-haiku-5-5', ['low', 'medium', 'high', 'xhigh', 'max']], ['api-key', 'neutral-openai', 'gpt-6.3-astra', ['low', 'medium', 'high', 'xhigh', 'max']],
+        ['plan', 'neutral-minimax', 'MiniMax-M4', ['low', 'medium', 'high', 'max']]].filter(([k, n]) => present.some(([pk, pn]) => pk === k && pn === n));
+    for (const [k, n, model, levels] of cases) {
+        for (const bad of ['ultra', 'minimal', 'MEDIUM', '', null]) {
+            const r = laneTurn(k, n, model, bad);
+            assert.strictEqual(r.code, 75, `${n} ${bad}`);
+            assert.ok(r.infra.join('\n').includes(`has no effort "${bad || ''}" for ${model} (lane.json effort_map: ${levels.join(', ')})`), `${n} ${bad}: ${r.infra}`);
+            assert.match(r.log, /our side failed: the lane has no effort/);
+        }
+        for (const ok of levels) {
+            const r = laneTurn(k, n, model, ok);
+            assert.strictEqual(r.code, 75);
+            assert.doesNotMatch(r.infra.join('\n'), /effort/, `${n} ${ok} gets past the effort check (it stops on the missing login)`);
+            assert.match(r.infra.join('\n'), /no (API )?key/);
+        }
+        // a model the lane has no effort levels for
+        const other = laneTurn(k, n, 'some-other-model', 'high');
+        assert.match(other.infra.join('\n'), /the lane has no effort_map for some-other-model/);
+    }
+    assert.ok(cases.length >= 2);
 });

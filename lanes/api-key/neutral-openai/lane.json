@@ -1,0 +1,19 @@
+{
+ "format": "bb1-lane/1",
+ "kind": "api-key",
+ "name": "neutral-openai",
+ "note": "OpenAI models through the Battle Bench neutral harness (bbn, lanes/lib/neutral), on the user's own OpenAI API key (OPENAI_API_KEY at run time), behind the per-turn proxy (lanes/lib/proxy.js --protocol responses). The same loop, prompt and five tools for every model.",
+ "launch": "launch.sh",
+ "models": ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6-luna"],
+ "secret_env": ["OPENAI_API_KEY"],
+ "harness": { "name": "bbn", "version": "1", "sha256": "03d5d21e1e94e2585f871e51d0d6ec007f6c3891f04e04891f5ad3141ee96a48" },
+ "protocol": "responses",
+ "effort_map": {
+  "gpt-6.3-astra": { "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max" },
+  "gpt-6.2-sol": { "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max" },
+  "gpt-6-luna": { "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max" }
+ },
+ "tools": ["shell", "read_file", "write_file", "edit_file", "end_turn"],
+ "bridgePort": 8377,
+ "upstream": "https://api.openai.com/v1"
+}

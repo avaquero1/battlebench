@@ -13,16 +13,19 @@
 // (BB_BBN_SESSION) is read once, here, at the start.
 // Exit: 0 when the turn ended (any way in design 1.4), 75 when our side failed (the provider kept failing, the login was
 // refused, the session can't be read), 70 on a bug in the harness.
-// Environment (the lane sets it; none of it is secret): BB_MODEL, BB_EFFORT, BB_RESUME, BB_BBN_BASE (the proxy: http://127.0.0.1:PORT
+// Environment (the lane sets it; none of it is secret): BB_MODEL, BB_EFFORT (the provider's own level), BB_BBN_PROTOCOL (anthropic,
+// the default, or responses), BB_RESUME, BB_BBN_BASE (the proxy: http://127.0.0.1:PORT
 // or unix:PATH), BB_BBN_SESSION (default /home/model/.bbn/session.json), BB_BBN_WORK (default /work), BB_BBN_RETRY_S (the
 // first retry's wait, default 2). The prompt is on stdin.
 const fs = require('fs');
 const { Anthropic } = require('./anthropic');
+const { Responses } = require('./responses');
 const { Tools } = require('./tools');
 const { SYSTEM, NUDGE, CONTINUE, NOT_RUN, ENDED, CAPS } = require('./texts');
 const version = require('./version');
 
 const E = process.env;
+const ADAPTERS = { anthropic: Anthropic, responses: Responses }; // the provider's protocol (lane.json "protocol"): one adapter each
 const emit = (o) => process.stdout.write(`${JSON.stringify(o)}\n`);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -134,7 +137,9 @@ async function main() {
         return 75;
     }
     const tools = new Tools({ work: E.BB_BBN_WORK || '/work' });
-    const api = new Anthropic({ base: E.BB_BBN_BASE, model, effort: E.BB_EFFORT, system: SYSTEM });
+    const protocol = E.BB_BBN_PROTOCOL || 'anthropic';
+    if (!ADAPTERS[protocol]) throw new Error(`bbn: BB_BBN_PROTOCOL ${protocol} is not one of ${Object.keys(ADAPTERS).join(', ')}`);
+    const api = new ADAPTERS[protocol]({ base: E.BB_BBN_BASE, model, effort: E.BB_EFFORT, system: SYSTEM });
     const o = { tools, api, prompt, messages };
     process.on('SIGINT', () => (o.onInterrupt ? o.onInterrupt() : process.exit(0)));
     process.on('SIGTERM', () => (o.onInterrupt ? o.onInterrupt() : process.exit(0)));
