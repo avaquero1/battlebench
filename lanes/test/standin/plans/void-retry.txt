@@ -1,0 +1,4 @@
+# void-retry: the build fails twice on our side, then hands in a script that fails the check; the retry gets the
+# check-failed message and is not voided by the main turn's old failures (review #13)
+build main void2-bad
+build retry ok

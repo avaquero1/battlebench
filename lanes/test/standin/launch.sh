@@ -15,6 +15,10 @@ req() { led '{"type":"request","model":"standin","effort":"none","tokens":{"inpu
 echo "standin lane: $BB_PHASE $BB_TURN launch $n: $what (resume $BB_RESUME)"
 case "$what" in
   void) if [ "$n" = 1 ]; then led '{"type":"infra","what":"the stand-in plays a failure on our side"}'; exit 75; fi; what=ok ;;
+  void-always) led "{\"type\":\"infra\",\"what\":\"the stand-in plays failure $n on our side\"}"; exit 75 ;;
+  void2-bad)   # two failures on our side, then a script that fails the load check (its retry is the plan's next line)
+    if [ "$n" -le 2 ]; then led "{\"type\":\"infra\",\"what\":\"the stand-in plays failure $n on our side\"}"; exit 75; fi
+    what=bad ;;
   pause)
     if [ "$n" = 1 ]; then
       led "{\"type\":\"plan-limit\",\"status\":429,\"reset_unix\":$(( $(date +%s) + 2 ))}"
