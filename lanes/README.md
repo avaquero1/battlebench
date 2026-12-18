@@ -45,8 +45,8 @@ reason (a full disk) stops the match as void, with the rounds played so far and 
 ## The tool log
 
 The season report's Grounded column (design 5.7) reads each turn's lane output (`phases/<phase>/lane.out`, the lane's
-stdout) as JSON lines. A Claude lane's is Claude Code's stream-json; any other lane prints one line per tool call
-before it runs it: `{"type":"tool_use","name":"Bash","input":{"command":"…"}}` (an edit tool: `"name":"Edit"` and
+stdout) as JSON lines. A Claude lane's is Claude Code's stream-json; any other lane prints one line per tool call (the
+neutral lane prints it when the call is done): `{"type":"tool_use","name":"Bash","input":{"command":"…"}}` (an edit tool: `"name":"Edit"` and
 `"input":{"file_path":"…"}`; add `"is_error":true` for a call that failed). Other lines are ignored. The stand-in
 (`test/standin`) writes this plain form.
 
@@ -54,6 +54,9 @@ before it runs it: `{"type":"tool_use","name":"Bash","input":{"command":"…"}}`
 
 - **`api-key/`** (public): the CLI unmodified, on the user's own key from the environment (`ANTHROPIC_API_KEY`). The
   key goes to the lane's proxy alone; the box gets a placeholder.
+- **`api-key/neutral-claude`** (public): Claude models in the Battle Bench neutral harness (`lib/neutral/`, bbn) instead
+  of Claude Code: the same loop, system prompt and five tools for every model, so the harness is not the thing that
+  differs between players. It runs in the same box and reaches the model only through the same proxy. How: `api-key/neutral-claude/README.md`.
 - **`api-key/codex`** (public): OpenAI's Codex CLI, unmodified, on the user's own key (`OPENAI_API_KEY`), through the
   same proxy speaking the Responses API (`lib/proxy.js --protocol responses`, `lib/responses.js`). The box has no network
   and gets a placeholder bearer; `lib/codex-turn.js` runs the turn. How Codex's harness differs from Claude Code's:
@@ -69,7 +72,7 @@ before it runs it: `{"type":"tool_use","name":"Bash","input":{"command":"…"}}`
   limit, and with `--model` any model but the side's; forwards under the upstream's own path; the login is the lane's
   `auth.js`, which may also say which errors are a plan's window and how to read its meter, `proxy.js --meter`), `prices.js`, `claude-turn.js` (one Claude Code turn in the box), `sock.js`
   (where a lane's unix socket goes: a socket path must fit in 107 bytes, so a deep match folder's socket goes in a short
-  temp folder for the turn; a proxy that can't listen ends the turn at once, as our side's, with the reason), `box/`.
+  temp folder for the turn; a proxy that can't listen ends the turn at once, as our side's, with the reason), `box/`, `neutral-turn.js` and `neutral/` (one turn of a neutral lane, and the harness it runs in the box).
 
 ## The hook
 
