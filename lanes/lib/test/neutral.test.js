@@ -619,6 +619,7 @@ test('every neutral lane pins the same harness, lets exactly the five tools thro
     for (const [k, n] of present) {
         const lane = readLane(k, n);
         assert.deepStrictEqual([lane.harness.name, lane.harness.version, lane.harness.sha256], [version.NAME, version.VERSION, version.sha256()], `${n}: node lanes/lib/neutral/version.js --pin lanes/*/neutral-*/lane.json`);
+        assert.strictEqual(lane.harness.key, `${version.NAME}-${version.VERSION}`, `${n}: the cell key splits bbn 1 from bbn 2 (a change to the prompt, tools or caps is a new player)`);
         assert.deepStrictEqual(lane.tools, texts.TOOL_NAMES, n);
         assert.ok(['anthropic', 'responses'].includes(lane.protocol), n);
         assert.deepStrictEqual(Object.keys(lane.effort_map).sort(), lane.models.slice().sort(), `${n}: an effort_map entry per model`);

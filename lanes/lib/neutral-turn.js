@@ -154,7 +154,7 @@ async function turn(login) {
     const resumed = messages.length > 0;
     fs.writeFileSync(path.join(STATE, 'lane-info.json'), JSON.stringify({
         // `version` is the one the harness really is, as claude-turn.js and codex-turn.js write the CLI's: the runner compares it with lane.json
-        version: version.VERSION, harness: { name: version.NAME, version: version.VERSION, sha256: hc.sum }, tools: lane.tools, protocol: lane.protocol || 'anthropic',
+        version: version.VERSION, harness: { name: version.NAME, version: version.VERSION, ...(lane.harness.key ? { key: lane.harness.key } : {}), sha256: hc.sum }, tools: lane.tools, protocol: lane.protocol || 'anthropic',
         effort: { asked: E.BB_EFFORT || null, sent: ef.sent }, upstream: up.upstream || null, login: lg.from, loginSha256: up.tokenSha256 || null, maxTokens: 64000,
     }, null, 1) + '\n');
 

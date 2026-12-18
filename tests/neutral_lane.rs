@@ -251,6 +251,14 @@ fn check_version_ran(out: &Path) {
     assert!(!flags.iter().any(|f| f.starts_with("harness:")), "the lane ran the version it declares: {flags:?}");
 }
 
+/// The cell is the harness's key, the model and the effort; the page says "Battle Bench harness 1".
+fn check_cell_key(out: &Path, model: &str) {
+    let result: Value = serde_json::from_str(&std::fs::read_to_string(out.join("result.json")).unwrap()).unwrap();
+    let spec = &result["sides"]["A"]["spec"];
+    assert_eq!((spec["harness"]["key"].as_str(), spec["harness"]["label"].as_str()), (Some("bbn-1"), Some("Battle Bench harness 1")), "{spec}");
+    assert_eq!(battlebench::season::cell_key(spec), format!("bbn-1:{model}:low"));
+}
+
 /// The tool log: each plain line says when the call ended (`t`) and which request asked for it (`r`), so the break story times the calls.
 fn check_tool_times(out: &Path) {
     let side = out.join("sides/A");
@@ -300,6 +308,7 @@ fn a_match_on_the_neutral_lane_plays_end_to_end() {
     let pinned: Value = serde_json::from_str(&std::fs::read_to_string(repo().join("lanes/api-key/neutral-claude/lane.json")).unwrap()).unwrap();
     assert_eq!(li["harness"], pinned["harness"], "the lane records the harness it ran, as pinned");
     check_version_ran(&r.out);
+    check_cell_key(&r.out, "claude-haiku-5-5");
     check_tool_times(&r.out);
     assert_eq!(li["login"], "env");
     assert_eq!(li["loginSha256"].as_str().unwrap(), &hex(&Sha256::digest(secret.as_bytes()))[..12]);
@@ -392,6 +401,7 @@ fn a_match_on_the_neutral_openai_lane_plays_end_to_end() {
     let pinned: Value = serde_json::from_str(&std::fs::read_to_string(repo().join("lanes/api-key/neutral-openai/lane.json")).unwrap()).unwrap();
     assert_eq!(li["harness"], pinned["harness"]);
     check_version_ran(&r.out);
+    check_cell_key(&r.out, "gpt-6.3-astra");
     check_tool_times(&r.out);
     assert_eq!((li["protocol"].as_str(), li["login"].as_str()), (Some("responses"), Some("env")));
     assert_eq!(li["effort"], json!({"asked": "low", "sent": "low"}));

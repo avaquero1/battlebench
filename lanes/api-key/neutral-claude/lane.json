@@ -6,7 +6,7 @@
  "launch": "launch.sh",
  "models": ["claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"],
  "secret_env": ["ANTHROPIC_API_KEY"],
- "harness": { "name": "bbn", "version": "1", "sha256": "8ef3451b49cb722c0060e548ba92aae1feca1a8e943406559c6f0fd38d2af55b" },
+ "harness": { "name": "bbn", "version": "1", "key": "bbn-1", "sha256": "8ef3451b49cb722c0060e548ba92aae1feca1a8e943406559c6f0fd38d2af55b" },
  "protocol": "anthropic",
  "effort_map": {
   "claude-fable-5-2": { "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max" },
