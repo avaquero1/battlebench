@@ -1177,6 +1177,9 @@ impl Runner {
             "time_limit_s": t.limit_s,
             "money_limit_usd": t.limit_usd,
             "ledger": t.sum.json(),
+            // how often the model's own harness compacted its conversation in this turn (Claude Code, Codex); the
+            // neutral harness trims instead, and its trims are in the ledger's sum
+            "compactions": std::fs::read(t.dir.join("lane.out")).map_or(0, |o| crate::diag::compactions(&String::from_utf8_lossy(&o))),
             "limits_hit": t.limits_hit,
             // A limit is a threshold the runner checks while the turn runs, not a ceiling: the lane gets `grace_s` after
             // the cut, and a request that was already running is charged when it ends. This is how far past each limit

@@ -656,3 +656,213 @@ test('an effort the lane does not know fails the lane (75, an infra line) and is
     }
     assert.ok(cases.length >= 2);
 });
+
+// ---- The trim and the context (N3; design 5.1, 5.3) ----
+
+const { trim, sizeOf, isStub } = require('../neutral/trim');
+const BIG = (n) => `head -c ${n} /dev/zero | tr '\\0' a`; // a command whose output is n characters
+const stubOf = (n) => texts.STUB(n);
+
+/** A conversation of `n` calls with a result each, in the session's format: result k has `size(k)` characters. */
+function convo(n, size, extra = {}) {
+    const messages = [{ role: 'user', content: 'THE TASK' }];
+    for (let k = 0; k < n; k++) {
+        messages.push({ role: 'assistant', content: [
+            ...(extra.think ? [{ type: 'thinking', thinking: `plan ${k}`, signature: `SIG-${k}` }] : []),
+            ...(extra.reasoning ? [{ type: 'reasoning', item: { type: 'reasoning', id: `rs_${k}`, encrypted_content: `ENC-${k}` } }] : []),
+            { type: 'text', text: `reply ${k}` }, { type: 'tool_use', id: `t${k}`, name: 'shell', input: { command: `step ${k}` } }] });
+        messages.push({ role: 'user', content: [{ type: 'tool_result', tool_use_id: `t${k}`, content: 'x'.repeat(size(k)) }] });
+    }
+    return messages;
+}
+
+test('the trim: under the line it does nothing; over it, the oldest results go first, to a stub, and the rest of the conversation is as it was', () => {
+    const messages = convo(20, () => 5000, { think: true });
+    const chars = sizeOf(messages);
+    assert.strictEqual(trim(messages, null), null, 'no request yet');
+    assert.strictEqual(trim(messages, { context: 160000, chars }), null, 'at the line is not past it');
+    assert.strictEqual(trim(messages, { context: 90000, chars }), null);
+    const before = JSON.parse(JSON.stringify(messages));
+    // 20 results of 5,000 characters, and the request that was sent cost 1.8 tokens a character: 190k tokens
+    const last = { context: Math.round(chars * 1.8), chars };
+    assert.ok(last.context > 160000);
+    const t = trim(messages, last);
+    assert.ok(t.reached && t.after < 120000 && t.before > 160000, JSON.stringify(t));
+    // the estimate: each cut character is worth the request's tokens per character, less the stub's own
+    const cutEach = 5000 - stubOf(5000).length;
+    assert.strictEqual(t.chars, t.results * cutEach);
+    assert.strictEqual(t.after, Math.round(t.before - t.chars * (last.context / chars)));
+    // the oldest first, and no more than needed: one result fewer would not have got under the line
+    assert.ok(t.before - (t.results - 1) * cutEach * (last.context / chars) >= 120000);
+    const stubbed = messages.flatMap((m, i) => (Array.isArray(m.content) && m.content.some((b) => b.type === 'tool_result' && isStub(b.content)) ? [i] : []));
+    assert.deepStrictEqual(stubbed, Array.from({ length: t.results }, (_, k) => 2 + 2 * k), 'results 1, 2, 3 ... in order');
+    assert.deepStrictEqual(t.changed, stubbed);
+    assert.strictEqual(messages[2].content[0].content, stubOf(5000));
+    assert.strictEqual(messages[2].content[0].tool_use_id, 't0', 'the result keeps its call');
+    // nothing else changed: same messages, same blocks, the user's text, every reply, the newest 10 results
+    assert.strictEqual(messages.length, before.length);
+    messages.forEach((m, i) => {
+        if (stubbed.includes(i)) { assert.deepStrictEqual(Object.keys(m.content[0]).sort(), Object.keys(before[i].content[0]).sort()); return; }
+        assert.deepStrictEqual(m, before[i], `message ${i}`);
+    });
+    const results = messages.flatMap((m) => (Array.isArray(m.content) ? m.content.filter((b) => b.type === 'tool_result') : []));
+    assert.ok(results.slice(-10).every((b) => b.content.length === 5000), 'the 10 newest results are never touched');
+    // a second pass with the new size: under the line, nothing to do; and a result already cut is not cut again
+    assert.strictEqual(trim(messages, { context: t.after, chars: sizeOf(messages) }), null);
+    const again = trim(messages, { context: 200000, chars: sizeOf(messages) });
+    assert.ok(again === null || again.changed.every((i) => !stubbed.includes(i)));
+});
+
+test('the trim: fewer than 11 results cannot be cut; a result no longer than its stub is left; what cannot be cut is said (reached: false)', () => {
+    const few = convo(10, () => 50000);
+    assert.strictEqual(trim(few, { context: 500000, chars: sizeOf(few) }), null, 'the 10 newest are protected, so with 10 there is nothing');
+    const small = convo(14, (k) => (k < 3 ? 20 : 10000));
+    const t = trim(small, { context: Math.round(sizeOf(small) * 2), chars: sizeOf(small) });
+    assert.ok(t && !t.reached, 'everything that could be cut was, and it is still over the line');
+    assert.strictEqual(t.results, 1, 'the 20-character results are shorter than their stub: left alone; of 4 eligible only result 3 is long');
+    assert.strictEqual(small[2].content[0].content, 'x'.repeat(20));
+    assert.strictEqual(small[8].content[0].content, stubOf(10000));
+});
+
+test('the trim: reasoning items and thinking stay with what follows them; a tool result in a block list is cut as its text', () => {
+    const messages = convo(14, () => 10000, { reasoning: true });
+    const reasoningBefore = JSON.stringify(messages.flatMap((m) => (Array.isArray(m.content) ? m.content.filter((b) => b.type === 'reasoning') : [])));
+    const t = trim(messages, { context: 400000, chars: sizeOf(messages) });
+    assert.ok(t.results >= 1);
+    const reasoningAfter = JSON.stringify(messages.flatMap((m) => (Array.isArray(m.content) ? m.content.filter((b) => b.type === 'reasoning') : [])));
+    assert.strictEqual(reasoningAfter, reasoningBefore);
+    for (const m of messages) if (m.role === 'assistant') assert.strictEqual(m.content[0].type, 'reasoning'), assert.strictEqual(m.content[1].type, 'text');
+    const blocks = [{ role: 'user', content: 'T' }, { role: 'assistant', content: [{ type: 'tool_use', id: 'a', name: 'shell', input: {} }] },
+        { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'a', content: [{ type: 'text', text: 'y'.repeat(5000) }], is_error: true }] }, ...convo(10, () => 100).slice(1)];
+    const b = trim(blocks, { context: 400000, chars: sizeOf(blocks) });
+    assert.ok(b);
+    assert.match(blocks[2].content[0].content, /^\[output removed to save room: \d+ characters\]$/);
+    assert.strictEqual(blocks[2].content[0].is_error, true, 'what else the block says is kept');
+});
+
+/** A turn of `n` long results with the fake's usage following the request's size; the reply after the last one ends the turn. */
+const longTurn = (n, size) => [...Array.from({ length: n }, () => ({ calls: [['shell', { command: BIG(size) }]] })), { calls: [['end_turn', {}]] }];
+
+test('a fake turn past 160k tokens gets trimmed under 120k, keeps what is protected and tells the lane; Messages', async () => {
+    const r = await run('trim-a', forAnthropic(longTurn(24, 20000)), { script: { tokensPerChar: 0.5 }, usd: 50 });
+    assert.strictEqual(r.code, 0, r.err);
+    const reqs = mainReqs(r);
+    const ctx = reqs.map((x) => x.usage.input);
+    const events = r.lines.filter((l) => l.type === 'bbn' && l.event === 'trim');
+    assert.ok(events.length >= 1, `a trim happened (the contexts: ${ctx.join(' ')})`);
+    // a request line for every answered request, carrying its context
+    const rq = r.lines.filter((l) => l.type === 'bbn' && l.event === 'request');
+    assert.deepStrictEqual(rq.map((l) => l.context), ctx, 'the harness read the context from the usage the provider sent');
+    // the request that followed a trim was under 120k, the one before it was past 160k
+    const at = r.lines.findIndex((l) => l === events[0]);
+    const n = r.lines.slice(0, at).filter((l) => l.event === 'request').length; // requests answered before the trim
+    assert.ok(ctx[n - 1] > 160000, `the request before the trim: ${ctx[n - 1]}`);
+    assert.ok(ctx[n] < 120000, `the request after the trim: ${ctx[n]}`);
+    assert.ok(events[0].reached && events[0].before > 160000 && events[0].after < 120000);
+    assert.ok(Math.abs(events[0].after - ctx[n]) < 6000, `the estimate (${events[0].after}) is near what the request then cost (${ctx[n]})`);
+    // never past the line for long: the biggest context of the turn
+    assert.ok(Math.max(...ctx) < 190000, `the largest context ${Math.max(...ctx)}`);
+    // what the model was sent after the trim: stubs for the oldest results, the 10 newest whole, same number of messages and calls
+    const sent = reqs[n].body.messages;
+    const res = sent.filter((m) => m.role === 'user' && typeof m.content !== 'string').flatMap((m) => m.content.filter((b) => b.type === 'tool_result'));
+    assert.strictEqual(res.length, n, 'every call still has its result');
+    const cut = res.filter((b) => isStub(b.content));
+    assert.strictEqual(cut.length, events[0].results);
+    assert.ok(res.slice(0, cut.length).every((b) => isStub(b.content)), 'the oldest ones');
+    assert.ok(res.slice(-10).every((b) => !isStub(b.content) && b.content.length > 20000 - 30));
+    assert.match(cut[0].content, /^\[output removed to save room: 2\d\d\d\d characters\]$/);
+    assert.match(JSON.stringify(sent[0].content), /Do the task\./);
+    // the session the lane keeps is the trimmed one: its last version of a message line is the stub
+    const final = r.messages.filter((m) => m.role === 'user' && typeof m.content !== 'string').flatMap((m) => m.content.filter((b) => b.type === 'tool_result'));
+    assert.ok(final.filter((b) => isStub(b.content)).length >= events[0].results);
+    assert.strictEqual(r.end.ended, 'end_turn');
+});
+
+test('the trim is the same on both protocols: the same results are cut, the same words are left, from the same counts', async () => {
+    // scripted counts: request k reports 20,000 tokens more than the one before, so the line is crossed at the same request
+    const sc = longTurn(14, 10000);
+    const withUsage = (steps) => steps.map((s, k) => Object.assign({}, s, { usage: { input: 30000 + 12500 * k, cacheRead: 0, cacheWrite_5m: 0, cacheWrite_1h: 0, cacheWrite: 0 } }));
+    const a = await run('trim-both-a', withUsage(forAnthropic(sc)), { usd: 50 });
+    const o = await runOA('trim-both-o', withUsage(forResponses(sc)), { usd: 50 });
+    for (const r of [a, o]) assert.strictEqual(r.code, 0, r.err);
+    const ev = (r) => r.lines.filter((l) => l.event === 'trim').map(({ before, after, reached, results, chars }) => ({ before, after, reached, results, chars }));
+    assert.ok(ev(a).length >= 1);
+    assert.deepStrictEqual(ev(o), ev(a), 'the same trims, with the same numbers');
+    const results = (r) => r.messages.filter((m) => m.role === 'user' && typeof m.content !== 'string').flatMap((m) => m.content.filter((b) => b.type === 'tool_result').map((b) => b.content));
+    assert.deepStrictEqual(results(o), results(a));
+    assert.ok(results(a).some(isStub));
+    // and what each provider was sent: the stub in the tool result's place
+    const lastA = mainReqs(a).pop().body.messages.filter((m) => m.role === 'user' && typeof m.content !== 'string').flatMap((m) => m.content.filter((b) => b.type === 'tool_result').map((b) => b.content));
+    const lastO = outputsOf(mainReqs(o).pop()).map((x) => x.output);
+    assert.deepStrictEqual(lastO, lastA);
+    assert.ok(lastO.some(isStub));
+});
+
+test('the context is read from each provider\'s usage: input + cache read + cache write on Messages, input_tokens on Responses', async () => {
+    const a = await run('ctx-a', [{ calls: [['shell', { command: 'echo 1' }]], }, { calls: [['end_turn', {}]] }].map((s) => forAnthropic([s])[0]).map((s, k) => Object.assign(s, { usage: [{ input: 100, cacheRead: 2000, cacheWrite_5m: 30, cacheWrite_1h: 4 }, { input: 7, cacheRead: 0, cacheWrite_5m: 0, cacheWrite_1h: 0 }][k] })));
+    assert.deepStrictEqual(a.lines.filter((l) => l.event === 'request').map((l) => [l.n, l.context]), [[1, 2134], [2, 7]]);
+    const o = await runOA('ctx-o', [{ calls: [['shell', { command: 'echo 1' }]], }, { calls: [['end_turn', {}]] }].map((s) => forResponses([s])[0]).map((s, k) => Object.assign(s, { usage: [{ input: 100, cacheRead: 2000 }, { input: 7, cacheRead: 0 }][k] })));
+    assert.deepStrictEqual(o.lines.filter((l) => l.event === 'request').map((l) => [l.n, l.context]), [[1, 2100], [2, 7]]);
+    assert.ok(a.lines.filter((l) => l.event === 'request').every((l) => l.chars > 0 && !l.estimated));
+});
+
+test('a resume starts from the context of the turn before: a break whose first request would be past the line is trimmed first', async () => {
+    const messages = convo(20, () => 5000);
+    const chars = sizeOf(messages);
+    const r = await run('trim-resume', [{ tool: 'end_turn', input: {} }], { session: messages, prompt: 'THE BREAK', env: { BB_BBN_CONTEXT: `${Math.round(chars * 1.8)}:${chars}` } });
+    assert.strictEqual(r.code, 0, r.err);
+    const t = r.lines.filter((l) => l.event === 'trim');
+    assert.strictEqual(t.length, 1, 'before the first request of the turn');
+    assert.ok(t[0].before > 160000 && t[0].after < 120000);
+    const sent = mainReqs(r)[0].body.messages;
+    assert.ok(sent.some((m) => m.role === 'user' && typeof m.content !== 'string' && m.content.some((b) => b.type === 'tool_result' && isStub(b.content))));
+    assert.strictEqual(sent[sent.length - 1].content[0].text, 'THE BREAK', 'the break message is the one it was');
+    // with no carried count, or a bad one, nothing is trimmed (a first turn, an old session)
+    const none = await run('trim-resume-2', [{ tool: 'end_turn', input: {} }], { session: messages, prompt: 'THE BREAK', env: { BB_BBN_CONTEXT: 'nonsense' } });
+    assert.strictEqual(none.lines.filter((l) => l.event === 'trim').length, 0);
+});
+
+test('a stream with no token counts gets an estimate from the last count, and is said to be one', async () => {
+    assert.strictEqual(anthropic.assemble().result().context, null);
+    assert.strictEqual(responses.assemble().result().context, null);
+    const a = anthropic.assemble();
+    a.push('data: {"type":"message_start","message":{"usage":{"input_tokens":12,"cache_read_input_tokens":3000,"cache_creation_input_tokens":40,"output_tokens":1}}}\n');
+    a.push('data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":0,"output_tokens":9}}\n');
+    assert.strictEqual(a.result().context, 3052, 'a later 0 does not erase the count');
+    // bbn with an adapter that gives no count: 4 requests, the estimate follows the conversation's size
+    const { turn } = require('../neutral/bbn');
+    const work = path.join(TMP, 'ctx-est');
+    fs.mkdirSync(work, { recursive: true });
+    const out = [];
+    const write = process.stdout.write;
+    process.stdout.write = (c) => { out.push(String(c)); return true; };
+    try {
+        let k = 0;
+        const api = { abort() {}, request: async () => ({ kind: 'ok', stopReason: 'tool_use', context: k++ === 0 ? 1000 : null, content: [{ type: 'tool_use', id: `c${k}`, name: k < 3 ? 'shell' : 'end_turn', input: { command: 'echo 12345' } }] }) };
+        await turn({ tools: new Tools({ work }), api, prompt: 'P', messages: [], last: null });
+    } finally { process.stdout.write = write; }
+    const rq = out.join('').split('\n').filter((l) => l.startsWith('{"type":"bbn"')).map((l) => JSON.parse(l)).filter((l) => l.event === 'request');
+    assert.deepStrictEqual(rq.map((l) => !!l.estimated), [false, true, true]);
+    assert.ok(rq[1].context > 1000 && rq[2].context > rq[1].context, JSON.stringify(rq));
+});
+
+test('the trim numbers sit under every lane model\'s context window (lanes/context-windows.json), and the file has every model a lane runs (the ones this copy has)', () => {
+    const w = JSON.parse(fs.readFileSync(path.join(ROOT, 'lanes', 'context-windows.json'), 'utf8'));
+    assert.deepStrictEqual(w.trim, { above: texts.CAPS.trimAbove, to: texts.CAPS.trimTo }, 'the file says what the harness does');
+    assert.ok(texts.CAPS.trimTo < texts.CAPS.trimAbove);
+    const models = new Set();
+    for (const kind of ['api-key', 'plan']) {
+        if (!fs.existsSync(path.join(ROOT, 'lanes', kind))) continue; // the public copy has no plan lanes
+        for (const name of fs.readdirSync(path.join(ROOT, 'lanes', kind))) {
+            const f = path.join(ROOT, 'lanes', kind, name, 'lane.json');
+            if (!fs.existsSync(f)) continue;
+            for (const m of JSON.parse(fs.readFileSync(f, 'utf8')).models || []) models.add(m);
+        }
+    }
+    assert.ok(models.size >= 7); // the public copy has no plan lane: Claude's four and OpenAI's three
+    for (const m of models) {
+        assert.ok(w.models[m] && Number.isInteger(w.models[m].window) && w.models[m].source, `a window and its source for ${m}`);
+        // room above the line for the reply and the results that follow it: at least a third of the window
+        assert.ok(w.models[m].window >= texts.CAPS.trimAbove * 1.5, `${m}: ${w.models[m].window}`);
+    }
+});

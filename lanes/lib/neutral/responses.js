@@ -117,7 +117,10 @@ function assemble() {
                 else if (incomplete) stopReason = 'incomplete';
                 else stopReason = content.some((b) => b.type === 'tool_use') ? 'tool_use' : 'end_turn';
             }
-            return { content, stopReason, done, error, dropped };
+            // the request's context: input_tokens counts the cached tokens too; null when the response had no usage
+            const u = final && final.usage;
+            const context = u && Number.isFinite(u.input_tokens) ? u.input_tokens : null;
+            return { content, stopReason, done, error, dropped, context };
         },
     };
 }
@@ -151,7 +154,7 @@ class Responses {
                     return { kind: own ? 'refused' : 'retry', status: 200, why: `${r.error.code || r.error.type}: ${r.error.message || ''}`.slice(0, 300) };
                 }
                 if (!r.done) return { kind: 'retry', status: 200, why: 'the stream ended before the reply was complete' };
-                return { kind: 'ok', content: r.content, stopReason: r.stopReason, dropped: r.dropped };
+                return { kind: 'ok', content: r.content, stopReason: r.stopReason, dropped: r.dropped, context: r.context };
             },
         });
     }

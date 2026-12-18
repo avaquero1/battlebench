@@ -160,7 +160,11 @@ fn play_on(lane: Lane, name: &str, steps: Value, build_s: u32) -> Option<(Run, S
                     // each call comes with a reasoning item, as a reasoning model's replies do: its encrypted content must go back
                     if let Some(t) = st.as_object_mut().and_then(|o| o.remove("tool")) {
                         let call = json!({"type": "function_call", "name": t, "input": st["input"].clone()});
+                        let usage = st.get("usage").cloned();
                         st = json!({"items": [{"type": "reasoning", "encrypted_content": format!("ENC-{i}")}, call]});
+                        if let Some(u) = usage {
+                            st["usage"] = u;
+                        }
                     }
                     st
                 })
@@ -408,6 +412,94 @@ fn a_match_on_the_neutral_openai_lane_plays_end_to_end() {
     assert!(!ps.lines().any(|l| l.contains(id) || l.contains(&r.dir.to_string_lossy().to_string())), "left running:\n{ps}");
 }
 
+/// A build of 14 calls with results of 3,000 characters whose last request reports 170,000 tokens of context, and a break
+/// that resumes it: the break's first request must be trimmed before it is sent (the lane carries the count over).
+fn long_build() -> Value {
+    let mut s = vec![json!({"tool": "shell", "input": {"command": "cp example/tank.js tank.js && arena check"}})];
+    for _ in 0..13 {
+        s.push(json!({"tool": "shell", "input": {"command": "head -c 3000 /dev/zero | tr '\\0' a"}}));
+    }
+    s.push(json!({"tool": "end_turn", "input": {}, "usage": {"input": 170_000, "cacheRead": 0, "cacheWrite_5m": 0, "cacheWrite_1h": 0, "cacheWrite": 0, "output": 50}}));
+    s.push(json!({"tool": "read_file", "input": {"path": "/work/rounds/1/summary.md"}, "usage": {"input": 60_000, "cacheRead": 0, "cacheWrite_5m": 0, "cacheWrite_1h": 0, "cacheWrite": 0, "output": 50}}));
+    s.push(json!({"tool": "end_turn", "input": {}}));
+    Value::Array(s)
+}
+
+fn a_long_session_is_trimmed_and_the_record_says_so(lane: Lane, name: &str) {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((r, _)) = play_on(lane, name, long_build(), 120) else { return };
+    assert_eq!(r.result["label"], "rated", "{:#}", r.result);
+    let side = r.out.join("sides/A");
+    let a = &r.result["sides"]["A"];
+    let (build, brk) = (&a["phases"][0], &a["phases"][1]);
+    // the build: 15 requests, the last one at 170,000; nothing was trimmed in it (it never went past the line before its last request)
+    assert_eq!(build["ledger"]["context"]["requests"], 15);
+    assert_eq!(build["ledger"]["context"]["last"], 170_000);
+    assert_eq!(build["ledger"]["context"]["largest"], 170_000);
+    assert_eq!(build["ledger"]["trims"]["count"], 0);
+    assert_eq!(build["compactions"], 0);
+    // the break: the lane carried 170,000 over, so bbn cut the oldest results before its first request, and the lane wrote a
+    // `trim` line (with a time) in the ledger
+    let ledger = jsonl(&side.join("phases/break-1/ledger.jsonl"));
+    let trims: Vec<&Value> = ledger.iter().filter(|x| x["type"] == "trim").collect();
+    assert_eq!(trims.len(), 1, "{trims:?}");
+    let t = trims[0];
+    assert!(t["t"].as_str().is_some_and(|s| s.ends_with('Z')), "{t}");
+    assert!(t["before"].as_u64().unwrap() > 160_000, "{t}");
+    // 15 results in the build (the check, 13 of 3,000 characters, end_turn's): the 10 newest are kept, so 5 are cut: the
+    // check's (shorter) and the first 4 long ones
+    assert_eq!(t["results"], 5, "{t}");
+    assert_eq!(brk["ledger"]["trims"]["count"], 1);
+    assert_eq!(brk["ledger"]["trims"]["results"], t["results"]);
+    assert_eq!(brk["ledger"]["context"]["first"], 60_000);
+    assert_eq!(brk["ledger"]["context"]["requests"], 2);
+    // the first request of the break was sent with stubs in the old results, and every call still had its result
+    let main: Vec<&Value> = r.fake_log.iter().filter(|x| x["main"] == true).collect();
+    let first_break = main[15];
+    let sent = match lane {
+        Lane::Claude => first_break["body"]["messages"].to_string(),
+        Lane::OpenAi => first_break["body"]["input"].to_string(),
+    };
+    assert_eq!(sent.matches("[output removed to save room: 30").count(), 4, "{sent}");
+    assert_eq!(sent.matches("[output removed to save room: ").count(), 5, "{sent}");
+    // the session the lane keeps has the stubs too, and its context count is the last request's
+    let host = std::fs::read_to_string(side.join("lane/session/messages.jsonl")).unwrap();
+    // (the file keeps a line for the message as it was, and a later line that replaces it: the lane's reader takes the last)
+    let kept = battlebench_session(&host);
+    assert_eq!(kept.matches("[output removed to save room: ").count(), 5);
+    let ctx: Value = serde_json::from_str(&std::fs::read_to_string(side.join("lane/session/context.json")).unwrap()).unwrap();
+    assert_eq!(ctx["context"], brk["ledger"]["context"]["last"], "the lane keeps the last request's count for the next resume");
+    // lane.out carries a request line for each request and the trim, and the sheet's reader counts the trim in the break
+    let out_text = std::fs::read_to_string(side.join("phases/break-1/lane.out")).unwrap();
+    assert_eq!(out_text.lines().filter(|l| l.contains("\"event\":\"request\"")).count(), 2);
+    assert_eq!(out_text.lines().filter(|l| l.contains("\"event\":\"trim\"")).count(), 1);
+}
+
+/// The session as the lane reads it from its file: line i sets message i, a later line for the same i replaces it.
+fn battlebench_session(host: &str) -> String {
+    let mut msgs: Vec<Value> = vec![];
+    for l in host.lines() {
+        let Ok(x) = serde_json::from_str::<Value>(l) else { continue };
+        let i = x["i"].as_u64().unwrap() as usize;
+        if i < msgs.len() {
+            msgs[i] = x["message"].clone();
+        } else {
+            msgs.push(x["message"].clone());
+        }
+    }
+    Value::Array(msgs).to_string()
+}
+
+#[test]
+fn a_long_session_on_the_neutral_claude_lane_is_trimmed_and_the_record_says_so() {
+    a_long_session_is_trimmed_and_the_record_says_so(Lane::Claude, "trim-claude");
+}
+
+#[test]
+fn a_long_session_on_the_neutral_openai_lane_is_trimmed_and_the_record_says_so() {
+    a_long_session_is_trimmed_and_the_record_says_so(Lane::OpenAi, "trim-openai");
+}
+
 #[test]
 fn a_time_cut_reaches_the_harness_in_the_box() {
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
@@ -440,5 +532,5 @@ fn the_neutral_harness_tests_pass() {
     };
     let out = String::from_utf8_lossy(&o.stdout);
     assert!(o.status.success(), "{out}{}", String::from_utf8_lossy(&o.stderr));
-    assert!(out.contains("pass 25") && out.contains("fail 0"), "{out}");
+    assert!(out.contains("pass 33") && out.contains("fail 0"), "{out}");
 }

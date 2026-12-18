@@ -48,7 +48,8 @@ pub fn price_request(row: &Value, tokens: &Map<String, Value>) -> (f64, bool) {
 
 /// A ledger added up. Lines (JSONL, written by the lane; `lanes/README.md`):
 /// `request` (model, effort, tokens, thinking; `usage: "missing"` when no token counts came), `retry` (s), `limit`, `infra` (what), `refused` (why), `plan-limit`
-/// (reset; with `hold`, the match holds), `meter` (a plan's usage window), `blocked`; anything else counts as activity only.
+/// (reset; with `hold`, the match holds), `meter` (a plan's usage window), `trim` (the neutral harness cut old tool results:
+/// results, chars), `blocked`; anything else counts as activity only.
 #[derive(Debug, Default, Clone)]
 pub struct Sum {
     pub usd: f64,
@@ -71,6 +72,16 @@ pub struct Sum {
     pub thinking: u64,
     /// A plan's meter readings (`meter` lines: the lane reads the plan's usage window before and after each turn).
     pub meters: Vec<Value>,
+    /// The context (input + cache read + cache write) of the first and the last request that had token counts, the
+    /// largest, and how many had them (design 5.3).
+    pub context_first: Option<u64>,
+    pub context_last: Option<u64>,
+    pub context_largest: Option<u64>,
+    pub context_requests: u64,
+    /// The neutral harness's trims (design 5.1): `trim` lines, the old tool results cut by them, the characters cut.
+    pub trims: u64,
+    pub trimmed_results: u64,
+    pub trimmed_chars: u64,
     pub lines: u64,
 }
 
@@ -80,6 +91,8 @@ impl Sum {
             "usd": (self.usd * 1e6).round() / 1e6, "requests": self.requests, "no_usage": self.no_usage, "tokens": self.tokens, "retry_s": self.retry_s,
             "infra": self.infra, "refused": self.refused, "limit": self.limit, "unpriced": self.unpriced, "efforts": self.efforts,
             "models": self.models, "thinking": self.thinking, "meters": self.meters,
+            "context": {"first": self.context_first, "last": self.context_last, "largest": self.context_largest, "requests": self.context_requests},
+            "trims": {"count": self.trims, "results": self.trimmed_results, "chars": self.trimmed_chars},
         })
     }
 }
@@ -107,6 +120,13 @@ pub fn sum_ledger(text: &str, prices: &Prices, test_price: Option<&Value>) -> Su
                 s.thinking += e["thinking"].as_u64().unwrap_or(0);
                 let empty = Map::new();
                 let tokens = e["tokens"].as_object().unwrap_or(&empty);
+                if e["tokens"].is_object() && e["usage"] != "missing" {
+                    let c = crate::diag::request_context(&e);
+                    s.context_first.get_or_insert(c);
+                    s.context_last = Some(c);
+                    s.context_largest = Some(s.context_largest.map_or(c, |m| m.max(c)));
+                    s.context_requests += 1;
+                }
                 for (k, v) in tokens {
                     let n = s.tokens.get(k).and_then(Value::as_u64).unwrap_or(0) + v.as_u64().unwrap_or(0);
                     s.tokens.insert(k.clone(), n.into());
@@ -122,6 +142,11 @@ pub fn sum_ledger(text: &str, prices: &Prices, test_price: Option<&Value>) -> Su
             "infra" => s.infra.push(e["what"].as_str().unwrap_or("infra").into()),
             "refused" => s.refused = s.refused.take().or(Some(e["why"].as_str().unwrap_or("refused").into())),
             "meter" => s.meters.push(e.clone()),
+            "trim" => {
+                s.trims += 1;
+                s.trimmed_results += e["results"].as_u64().unwrap_or(0);
+                s.trimmed_chars += e["chars"].as_u64().unwrap_or(0);
+            }
             "plan-limit" => {
                 s.plan_limit = Some(e.clone());
                 s.plan_limits += 1;
@@ -171,5 +196,22 @@ mod tests {
         assert_eq!(s.retry_s, 2.5);
         assert_eq!(s.infra, vec!["x"]);
         assert_eq!(s.unpriced, vec!["nobody"]);
+    }
+
+    #[test]
+    fn context_and_trims_of_a_phase() {
+        let p = prices();
+        let req = |input: u64, cache: u64| format!("{{\"type\":\"request\",\"model\":\"claude-opus-5-5\",\"tokens\":{{\"input\":{input},\"cacheRead\":{cache},\"cacheWrite_5m\":10,\"output\":5}}}}\n");
+        let text = format!(
+            "{}{}{{\"type\":\"trim\",\"t\":\"2026-12-18T10:00:00Z\",\"before\":170000,\"after\":110000,\"results\":7,\"chars\":90000}}\n{}{{\"type\":\"request\",\"model\":\"claude-opus-5-5\",\"tokens\":{{}},\"usage\":\"missing\"}}\n{{\"type\":\"trim\"}}\n",
+            req(100, 1000), req(150, 169_000), req(50, 100_000)
+        );
+        let j = sum_ledger(&text, &p, None).json();
+        assert_eq!(j["context"], serde_json::json!({"first": 1110, "last": 100_060, "largest": 169_160, "requests": 3}), "a request with no counts is not a context of 0");
+        assert_eq!(j["trims"], serde_json::json!({"count": 2, "results": 7, "chars": 90_000}));
+        // a ledger with no requests, or from before the trim and the context were recorded, has nulls and zeros
+        let none = sum_ledger("{\"type\":\"retry\",\"s\":1}\n", &p, None).json();
+        assert_eq!(none["context"], serde_json::json!({"first": null, "last": null, "largest": null, "requests": 0}));
+        assert_eq!(none["trims"]["count"], 0);
     }
 }

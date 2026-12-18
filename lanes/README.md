@@ -20,7 +20,7 @@ the model's turn ends, with 75 when our side failed. Ledger lines: `request` (mo
 `upstream-error`, `limit`, `infra` (our side failed: the turn is void and resumed), `refused`, `plan-limit` (a plan's
 usage window: the runner pauses the turn and resumes it; with `"hold": true` the window is empty, and the runner holds
 the whole match instead, both clocks stopped, until the hook says the window has room), `meter` (a plan's meter read
-before and after a turn: `used_pct`, `left_pct`, `window_end`), `off-model` (the proxy refused a request for a model
+before and after a turn: `used_pct`, `left_pct`, `window_end`), `trim` (the neutral harness cut old tool results to keep its context under the line: `before`, `after`, `reached`, `results`, `chars`; `result.json` counts them per phase), `off-model` (the proxy refused a request for a model
 other than the side's: every Claude Code lane runs one model per side, the CLI's model settings and the proxy's rule both set by `oneModel`
 in `claude-turn.js`). Each `request` line also has the model the response reports (`modelReported`), the
 `max_tokens` sent and, when the provider counts them apart, the `thinking` tokens. A `request` line with no token counts
