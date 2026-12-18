@@ -25,6 +25,30 @@ API key: a ChatGPT plan sign-in is for Codex (the lead's answer, 2026-12-17).
 Tokens, cost and the reported model are counted by the proxy as for Codex (`lib/responses.js`): `input` less cached,
 `cacheRead`, `output` with the reasoning tokens (`thinking`); the reported model is the `openai-model` header.
 
+## Where bbn differs from Codex
+
+Codex's side is measured in `api-key/codex/README.md` (the real 0.178.0 against `lib/test/fake-responses.js`). bbn's side is
+measured by the dry run (`tests/neutral_dry.rs`, `a_dry_match_between_the_neutral_harness_on_both_protocols`): the first
+request's compact JSON body is 5,674 bytes, with `gpt-6.3-astra` at `medium`.
+
+| | Codex 0.178.0 (`api-key/codex`) | bbn 1 (`api-key/neutral-openai`) |
+|---|---|---|
+| Tools the model sees | One freeform `exec` tool (code mode: a V8 isolate, with `exec_command`, `apply_patch` and the like inside it), plus `wait` and two messaging tools nobody answers | Five `function` tools: `shell`, `read_file`, `write_file`, `edit_file`, `end_turn` (2,299 bytes of schema) |
+| Editing files | `apply_patch` (a patch text) or a shell redirect | `edit_file` (one exact old text to a new one; fails when it is not unique) or `write_file` |
+| Instructions | A long "You are Codex, an agent based on GPT-6" message (about 21 KB before the task) with a personality, a commentary rule and a writing style | `instructions` of 359 characters, the same five lines as on the Messages protocol |
+| Sandbox | Its own turned off (the box is the sandbox); its prompt says "Network access is enabled", which the box contradicts | The box only; the prompt says there is no network |
+| Transport | Streamed HTTP (`supports_websockets = false`) | Streamed HTTP |
+| Request | Codex's own: `reasoning.effort` from the lane's map | `store: false`, `include: ["reasoning.encrypted_content"]`, `reasoning: {effort, summary: "auto"}`, `max_output_tokens` 64,000, `tool_choice: "auto"`, no other field |
+| Reasoning | Codex's own handling (not measured here) | Every reasoning item of a reply goes back unchanged (also after a break) |
+| Headers | Codex's own (not measured here) | `authorization` and the plain ones only |
+| When the turn ends | When a reply has no tool call | `end_turn`; two replies with no call in a row (the first gets a fixed nudge) |
+| Long sessions | Codex compacts on its own (the event's name is not yet seen in a real stream) | The trim, past 160,000 tokens |
+| Resume | `codex exec resume <thread id>` | The conversation kept outside the box |
+
+The dry run's OpenAI side played the same scripted turns as the Messages side through the Responses adapter: 19 requests,
+every one with the test key as `authorization`, effort `medium`, the five tools and a reasoning item back in each later
+request.
+
 ## Tests
 
 `lanes/lib/test/neutral.test.js` (the same scripted turn on both protocols with a test that compares the tool schemas

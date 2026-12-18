@@ -20,6 +20,34 @@ bridge to the proxy, runs the model's tool calls as plain processes in `/work`, 
 | Results | at most 30,000 characters each; past that the middle is cut and the cut is marked |
 | Context | the whole conversation is sent every time, and never summarised. When a request's context (input + cache read + cache write, from the provider's own usage) passed 160,000 tokens, the next request is sent after the **trim**: the bodies of the oldest tool results become `[output removed to save room: N characters]` until the estimate is under 120,000. The 10 newest results, every user text and every reply of the model are never touched (`lib/neutral/trim.js`; the numbers are `CAPS.trimAbove`, `trimTo`, `keepResults`). Each trim is a `trim` ledger line. The windows of the lane's models are in `lanes/context-windows.json` |
 
+## Where bbn differs from Claude Code (this is the variable the neutral track changes)
+
+Measured by the dry run (`tests/neutral_dry.rs`, `a_dry_match_between_claude_code_and_the_neutral_harness`): the real Claude Code
+2.1.300 in the box and bbn on the same model, `claude-opus-5-5` at `medium`, each against its own fake upstream
+(`lib/test/fake-anthropic.js`, request bodies logged). Both got the same `TASK.md`. Numbers are the first main request,
+in bytes of its compact JSON body (a model's token counts will differ).
+
+| | Claude Code 2.1.300 (`api-key/claude`) | bbn 1 (`api-key/neutral-claude`) |
+|---|---|---|
+| Tools the model sees | Bash, Read, Write, Edit, Glob, Grep: 10,385 bytes of schema | `shell`, `read_file`, `write_file`, `edit_file`, `end_turn`: 2,144 bytes. No Glob or Grep (`rg` and `find` in the shell); an explicit `end_turn` |
+| System prompt | Three blocks: a billing-header line, "You are a Claude agent, built on Anthropic's Claude Agent SDK.", and 3.4 KB of the CLI's own rules (a security policy, how its tools and permissions work, a code-style line, a pronoun rule, how to report outcomes, a context-management paragraph) | One block of 359 characters of text (five lines: where the files are, that nobody answers, no network, call `end_turn`) |
+| Added to the conversation | A system-role message of 1.4 KB after the task: working folder, platform, shell, **the host's kernel version**, a note on untrusted downloads, **"You are powered by the model named Opus 5.5. The exact model ID is claude-opus-5-5. Assistant knowledge cutoff is June 2026."**, a paragraph on the Bash tool, **today's date**, and a token budget. After every tool result it adds `<total_tokens>N tokens left</total_tokens>`, counted down from 15,000,000: a budget that is not the deal's $15 | Nothing but the task, word for word. No model name, no date, no budget |
+| First request | 18,826 bytes | 5,528 bytes (of which `TASK.md` is 2.7 KB in both) |
+| Reply cap | `max_tokens` 128,000 | 64,000 |
+| Thinking | `adaptive` with `display: "updates"`, and `context_management` that keeps all thinking | `adaptive` |
+| Effort | `output_config.effort` (`medium` here) | The same field and level |
+| Headers | `anthropic-beta` with nine flags, `x-app`, `x-claude-code-session-id`, the SDK's `x-stainless-*`, a `metadata.user_id` | `anthropic-beta` with three flags (`interleaved-thinking`, `effort`, `thinking-token-count`) and nothing else of its own |
+| Cache points | On the system blocks and the last message | On the system block and the last message |
+| When the turn ends | When a reply has no tool call (Claude Code: "done") | `end_turn`; two replies with no call in a row (the first gets a fixed nudge) |
+| Long sessions | The CLI compacts on its own with a model-written summary (counted in the sheet's Compactions) | No summary: the trim cuts old tool results to a stub past 160,000 tokens (counted as Trims) |
+| Resume across breaks | `--resume <session id>`; the transcript is in the box (`home/.claude`), where the model can write | The conversation is kept outside the box and put back before each break; a change the model made to its copy is flagged and undone |
+| Tool log | Claude Code's stream-json (times from its timestamps) | One `tool_use` line a call, with `t` and `r`, so the break story times the calls the same way |
+
+What the dry run showed on both sides: the same 19 requests for the same scripted calls, the same costs at the fake's flat
+prices (so the harness itself adds no requests), rated matches, no flag, and a break story that names the same kinds of
+work for both (practice battles, self-play, edits, reading the record). The table above is the reason the two are two
+players: Claude Code tells the model its name and a token budget, and sends a first request 3.4 times the size of bbn's.
+
 ## What the lane keeps
 
 - `lane/session/messages.jsonl`: the conversation, one line per message (`{"i": N, "message": {...}}`; line N sets message
