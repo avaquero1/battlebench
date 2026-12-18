@@ -1,0 +1,24 @@
+{
+ "format": "bb1-context-windows/1",
+ "read": "2026-12-18",
+ "note": "The context window of every model a lane runs, in tokens, and where each number came from (the neutral harness design, 5.1 and open question 3). The neutral harness's trim (lanes/lib/neutral/texts.js CAPS trimAbove, trimTo) must sit under the smallest window with room to spare: a test checks it. Measured by reading, not by a request: no model was called.",
+ "trim": { "above": 160000, "to": 120000 },
+ "models": {
+  "claude-opus-5-5":    { "window": 1000000, "source": "claude-code 2.1.300's model table (id claude-opus-5-5: context.window 1e6, native_1m), the program itself", "price_tier": "none" },
+  "claude-sonnet-5-5":  { "window": 1000000, "source": "claude-code 2.1.300's model table (native_1m)", "price_tier": "none" },
+  "claude-haiku-5-5":   { "window": 1000000, "source": "claude-code 2.1.300's model table (native_1m)", "price_tier": "a request over 100,000 prompt tokens is priced at the long tier (prices/2026-12-17.json): 5 times the input rate" },
+  "claude-fable-5-2":   { "window": 1000000, "source": "not in claude-code 2.1.300's table (its newest Fable is 5.1, 1e6, native_1m); prices/2026-12-17.json says 'the 1M context is at the standard price'. Not read from a request", "price_tier": "none" },
+  "gpt-6.3-astra":      { "window": 272000, "max_window": 872000, "source": "codex 0.179.0's bundled model catalog (context_window 272000, max_context_window 872000); prices/2026-12-17.json prices a prompt over 272,000 at the long tier", "price_tier": "over 272,000: about 2x input, 1.5x output" },
+  "gpt-6.2-sol":        { "window": 500000, "max_window": 872000, "source": "codex 0.179.0's bundled model catalog (context_window 500000, max_context_window 872000); the price file's long tier starts at 272,000", "price_tier": "over 272,000: about 2x input, 1.5x output" },
+  "gpt-6-luna":         { "window": 272000, "max_window": 872000, "source": "codex 0.179.0's bundled model catalog (context_window 272000, max_context_window 872000); the price file's long tier starts at 272,000", "price_tier": "over 272,000: about 2x input, 1.5x output" },
+  "MiniMax-M4":         { "window": 1000000, "source": "https://platform.minimax.io/docs/api-reference/text-anthropic-api, Official Models table (1,000,000); text-models-matrix: 1M, output default 128K, max 256K", "price_tier": "none listed" },
+  "MiniMax-M3.1-Flash": { "window": 1000000, "source": "https://platform.minimax.io/docs/api-reference/text-anthropic-api, Official Models table (1,000,000); text-models-matrix: 1M, output default 128K, max 512K", "price_tier": "none listed" },
+  "DeepSeek-Flash":     { "window": 1000000, "source": "https://platform.minimax.io/docs/api-reference/text-anthropic-api, Third-Party Models table (1,000,000); text-models-matrix: 1M", "price_tier": "none listed" }
+ },
+ "reading": [
+  "The smallest window is 272,000 tokens (gpt-6.3-astra and gpt-6-luna). 160,000 is 59% of it, and it leaves 112,000 tokens for the next reply and its results.",
+  "Past 272,000 an OpenAI model is priced at the long tier. The trim keeps the neutral OpenAI lane well under that.",
+  "Haiku 5.5's long tier starts at 100,000 tokens, under the trim line: its requests from 100,000 to 160,000 cost the long rate. That is a cost, not a window. The trim numbers are the same for every model, so this is left as it is and reported.",
+  "Codex's and Claude Code's own compaction points follow their own settings and these windows. Both are counted (compactions in result.json), not changed."
+ ]
+}
