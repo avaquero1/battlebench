@@ -96,6 +96,37 @@ fn a_match_page_is_self_contained_small_and_where_the_settings_say() {
 }
 
 #[test]
+fn a_page_written_elsewhere_is_not_linked() {
+    let (a, _) = matches();
+    let (config, views, links) = settings("scratch");
+    // The real page first: linked, as the settings say.
+    run(&["view", a.to_str().unwrap()], &config);
+    let real = std::path::absolute(views.join("standin-vs-house.html")).unwrap();
+    let real_sheet = std::path::absolute(views.join("standin-vs-house-sheet.html")).unwrap();
+    assert_eq!(std::fs::read_link(links.join("standin-vs-house.html")).unwrap(), real);
+    assert_eq!(std::fs::read_link(links.join("standin-vs-house-sheet.html")).unwrap(), real_sheet);
+    // A scratch copy (--out elsewhere) writes its pages there and leaves the links to the real ones alone.
+    let scratch = views.parent().unwrap().join("scratch-out");
+    let out = run(&["view", a.to_str().unwrap(), "--out", scratch.to_str().unwrap()], &config);
+    assert!(out.contains("scratch-out/standin-vs-house.html"), "{out}");
+    assert!(scratch.join("standin-vs-house.html").is_file() && scratch.join("standin-vs-house-sheet.html").is_file());
+    assert_eq!(std::fs::read_link(links.join("standin-vs-house.html")).unwrap(), real);
+    assert_eq!(std::fs::read_link(links.join("standin-vs-house-sheet.html")).unwrap(), real_sheet);
+    assert_eq!(std::fs::read_link(links.join("OFL.txt")).unwrap(), std::path::absolute(views.join("OFL.txt")).unwrap());
+    // The season page and the sheet command follow the same rule.
+    run(&["season", a.to_str().unwrap(), "--out", scratch.to_str().unwrap(), "--name", "scratch-season.html"], &config);
+    run(&["sheet", a.to_str().unwrap(), "--out", scratch.to_str().unwrap()], &config);
+    assert!(scratch.join("scratch-season.html").is_file());
+    assert!(!links.join("scratch-season.html").exists());
+    assert_eq!(std::fs::read_link(links.join("standin-vs-house-sheet.html")).unwrap(), real_sheet);
+    // --out naming the views folder itself (spelt another way) is the real place, so it links.
+    std::fs::remove_file(links.join("standin-vs-house.html")).unwrap();
+    let same = views.join("..").join("views");
+    run(&["view", a.to_str().unwrap(), "--out", same.to_str().unwrap()], &config);
+    assert_eq!(std::fs::canonicalize(links.join("standin-vs-house.html")).unwrap(), std::fs::canonicalize(&real).unwrap());
+}
+
+#[test]
 fn the_page_holds_the_record_exactly() {
     let (a, _) = matches();
     let (page, d) = battlebench::viewer::match_page(a).unwrap();

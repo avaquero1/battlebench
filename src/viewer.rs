@@ -743,13 +743,21 @@ pub fn links_dir() -> Option<PathBuf> {
     crate::boxes::Config::load(&root).ok()?.path("/view_links")
 }
 
-/// Writes `name` into `out` (and OFL.txt beside it), and links it into the links folder when there is one.
+/// The links folder for pages written into `out`: only when `out` is the views folder itself (`out_dir(None)`). A page
+/// written elsewhere (a scratch `--out`) is not linked, so it never re-points a link to the real page.
+fn links_for(out: &Path) -> Option<PathBuf> {
+    let links = links_dir()?;
+    let same = |a: &Path| std::fs::canonicalize(a).or_else(|_| std::path::absolute(a));
+    (same(out).ok()? == same(&out_dir(None).ok()?).ok()?).then_some(links)
+}
+
+/// Writes `name` into `out` (and OFL.txt beside it), and links it into the links folder when `out` is the views folder.
 pub fn write_page(out: &Path, name: &str, page: &str) -> Result<PathBuf, String> {
     std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
     let file = out.join(name);
     std::fs::write(&file, page).map_err(|e| format!("{}: {e}", file.display()))?;
     std::fs::write(out.join("OFL.txt"), OFL).map_err(|e| format!("{}: {e}", out.display()))?;
-    if let Some(links) = links_dir() {
+    if let Some(links) = links_for(out) {
         std::fs::create_dir_all(&links).map_err(|e| format!("{}: {e}", links.display()))?;
         let abs = std::path::absolute(&file).map_err(|e| e.to_string())?;
         let link = links.join(name);
@@ -771,8 +779,9 @@ pub fn page_name(d: &Value, dir: &Path) -> String {
 
 const VIEW_USAGE: &str = "battlebench view MATCH_DIR... [--out DIR] [--open]
     Writes one replay page per match folder (design 6) to DIR (default: the settings' \"views\", else views/), with
-    OFL.txt beside it, and links it into the settings' \"view_links\" folder when that is set. --open opens the page
-    (BB_OPEN, else xdg-open).";
+    OFL.txt beside it, and links it into the settings' \"view_links\" folder when that is set and DIR is the
+    \"views\" folder (a page written elsewhere by --out is not linked). --open opens the page (BB_OPEN, else
+    xdg-open).";
 
 /// `battlebench view MATCH_DIR... [--out DIR] [--open]`.
 pub fn main(args: &[String]) -> Result<(), String> {
