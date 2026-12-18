@@ -20,6 +20,7 @@
 // 5-hour window, 100 when unset).
 // The step is chosen by the number of the fake's own tool calls already in the request (so a resumed session goes on
 // where it stopped). Requests from the CLI that aren't the main loop (no tools: titles, quota checks) get a short text answer.
+// "tokensPerChar": K (script level): each request's input tokens are its body's length times K (no cache), so the context grows with the conversation.
 // With "logBodies": true in the script, each request's log line also has its `body` (the whole request, to read what a harness sends).
 // Every request is logged to the script's log (JSON lines) WITHOUT any header value: for the login it logs only
 // whether the bearer token's (or else the x-api-key's) sha256 equals the expected one (authOk), and the header names.
@@ -162,6 +163,8 @@ const server = http.createServer((req, res) => {
             fs.writeFileSync(sc.meterFile, JSON.stringify(m));
         }
         const u = Object.assign({}, DEFAULT_USAGE, sc.usage || {}, step.usage || {});
+        // script.tokensPerChar: the request's input is the size of its body times this, so the context follows what the harness sends
+        if (sc.tokensPerChar && !(step.usage && step.usage.input !== undefined)) Object.assign(u, { input: Math.round(body.length * sc.tokensPerChar), cacheRead: 0, cacheWrite_5m: 0, cacheWrite_1h: 0 });
         if (step.status) {
             log(Object.assign(entry, { main, step: n, answer: step.status }));
             res.writeHead(step.status, Object.assign({ 'content-type': 'application/json' }, step.headers || {}));

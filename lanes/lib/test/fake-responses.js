@@ -24,6 +24,7 @@
 // script.byCall (with perModel): the step is the number of main requests so far (one count per model).
 // GET <script.meterPath || /backend-api/wham/usage> answers the plan's meter from meterFile ("left": percent left of the
 // 5-hour window, 100 when unset; "weekLeft").
+// "tokensPerChar": K (script level): each request's input tokens are its body's length times K (no cache), so the context grows with the conversation.
 // With "logBodies": true in the script, each request's log line also has its `body` (the whole request, to read what a harness sends).
 // Every request is logged (JSON lines) WITHOUT any header value: for the login it logs only whether the bearer token's
 // sha256 equals the expected one (authOk), whether the account id header is the expected one (accountOk), and the
@@ -177,6 +178,8 @@ const server = http.createServer((req, res) => {
         } else step = { text: 'ok', usage: { input: 50, cacheRead: 0, output: 5 } };
         if (step.delayMs) await new Promise((r) => setTimeout(r, step.delayMs));
         const u = Object.assign({}, DEFAULT_USAGE, sc.usage || {}, step.usage || {});
+        // script.tokensPerChar: the request's input is the size of its body times this, so the context follows what the harness sends
+        if (sc.tokensPerChar && !(step.usage && step.usage.input !== undefined)) Object.assign(u, { input: Math.round(body.length * sc.tokensPerChar), cacheRead: 0, cacheWrite: 0 });
         if (step.status) {
             log(Object.assign(entry, { main, step: n, answer: step.status }));
             res.writeHead(step.status, Object.assign({ 'content-type': 'application/json' }, step.headers || {}));
