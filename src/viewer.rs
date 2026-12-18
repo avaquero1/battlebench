@@ -4,6 +4,7 @@
 //! a sandboxed frame that can't fetch files. The match data is packed (`pack`): each tank's position, headings and
 //! armour per tick as small integer steps, written as text of 6-bit digits.
 
+use crate::harness::Harness;
 use serde_json::{json, Map as JMap, Value};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -120,18 +121,15 @@ pub fn side_names(spec: &Value) -> (String, Option<String>, String) {
     if s("kind") == "house" {
         return (s("bot").to_string(), None, "house bot".into());
     }
-    let lane = s("lane");
     let effort = spec.get("effort").and_then(Value::as_str).map(String::from);
-    let (name, how) = if lane.starts_with("test/") {
+    // the harness under the name (neutral-harness design 7.2); an old folder's is worked out from its lane
+    let h = Harness::of_spec(spec).expect("a model side has a harness");
+    let (name, how) = if h.name == "standin" {
         // the plan's name, once: plan "stand-in" is "stand-in", plan "ok" is "stand-in ok"
         let m = s("model");
         (if m == "stand-in" || m.starts_with("stand-in ") { m.to_string() } else { format!("stand-in {m}") }, "stand-in lane (no model)".to_string())
-    } else if lane.ends_with("/claude") {
-        (model_name(s("model")), "Claude Code".to_string())
-    } else if lane.ends_with("/codex") {
-        (model_name(s("model")), "Codex CLI".to_string())
     } else {
-        (model_name(s("model")), lane.to_string())
+        (model_name(s("model")), h.label())
     };
     (name, effort, how)
 }
@@ -368,12 +366,12 @@ pub fn match_data(dir: &Path) -> Result<Value, String> {
     let mut names = vec![];
     for slot in ["A", "B"] {
         let s = &res["sides"][slot];
-        let spec = s.get("spec").or_else(|| m["sides"].get(slot)).cloned().unwrap_or(Value::Null);
+        let spec = crate::harness::side_spec(s, &m["sides"][slot]);
         let (name, effort, how) = side_names(&spec);
         let lane = spec.get("lane").and_then(Value::as_str).unwrap_or("");
         names.push(name.clone());
         sides.push(json!({
-            "slot": slot, "name": name, "effort": effort, "how": how, "cell": cell_key(&spec),
+            "slot": slot, "name": name, "effort": effort, "how": how, "cell": cell_key(&spec), "harness": Harness::of_spec(&spec).map(|h| h.json()).unwrap_or(Value::Null), "lane": lane,
             "house": spec.get("kind").and_then(Value::as_str) == Some("house"),
             "plan": lane.starts_with("plan/"),
             "label": s.get("label").cloned().unwrap_or(Value::Null),
@@ -645,13 +643,19 @@ pub fn round_score_text(a: u64, b: u64) -> String {
 fn plain_summary(d: &Value, sheet: Option<&str>) -> String {
     let name = |i: usize| html_escape(d["sides"][i]["name"].as_str().unwrap_or(""));
     let mut s = format!(
-        "<p><b>{}</b> {} : {} <b>{}</b> · {}</p><ul>",
+        "<p><b>{}</b> {} : {} <b>{}</b> · {}</p>",
         name(0),
         d["score"][0],
         d["score"][1],
         name(1),
         html_escape(d["label"].as_str().unwrap_or(""))
     );
+    // the harness of each model side (neutral-harness design 7.2)
+    let hs: Vec<String> = (0..2).filter(|&i| !d["sides"][i]["harness"].is_null()).map(|i| format!("{} {}", name(i), html_escape(d["sides"][i]["how"].as_str().unwrap_or("")))).collect();
+    if !hs.is_empty() {
+        s.push_str(&format!("<p>Harness: {}</p>", hs.join(" · ")));
+    }
+    s.push_str("<ul>");
     let rounds: Vec<&Value> = d["rounds"].as_array().into_iter().flatten().collect();
     for (j, r) in rounds.iter().enumerate() {
         let who = match r["winner"].as_u64() {

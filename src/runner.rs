@@ -38,6 +38,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::boxes::{self, Config, ModelBox};
 use crate::hostfile;
 use crate::sandbox::Limits;
+use crate::harness::Harness;
 use crate::prices::{sum_ledger, Prices, Sum};
 
 pub const SIDE_NAMES: [&str; 2] = ["A", "B"];
@@ -325,7 +326,15 @@ impl Lane {
         if v["kind"].as_str() != Some(kind) {
             return Err(format!("{}: its kind is not {kind:?}", f.display()));
         }
+        // the harness is a variable of every result (neutral-harness design 7.1): every lane names it
+        if Harness::from_json(&v["harness"]).is_none_or(|h| h.version.is_empty()) {
+            return Err(format!("{}: no \"harness\": {{\"name\", \"version\"}} (the harness that runs the model is named in every lane, lanes/README.md)", f.display()));
+        }
         Ok(Lane { dir, v, name: name.to_string() })
+    }
+    /// The harness this lane declares (`load` checked it is there).
+    fn harness(&self) -> Harness {
+        Harness::from_json(&self.v["harness"]).expect("a lane with a harness")
     }
     fn secret_env(&self) -> Vec<String> {
         self.v["secret_env"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default()
@@ -431,6 +440,22 @@ struct Side {
     records_refused: Option<u32>,
     flags: Vec<String>,
     scripts: Vec<Value>,
+}
+
+impl Side {
+    /// The side as match.json and result.json record it: what was asked, and the harness its lane declares. With `ran`,
+    /// the version the lane wrote in its lane-info.json (what it really ran), when it wrote one.
+    fn spec_json(&self, ran: bool) -> Value {
+        let mut j = self.spec.json();
+        if let Some(l) = &self.lane {
+            let mut h = l.harness();
+            if ran {
+                h.seen = hostfile::read_host_text(&self.dir, "lane/lane-info.json", 64 * 1024).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|v| v["version"].as_str().filter(|s| !s.is_empty()).map(String::from));
+            }
+            j["harness"] = h.json();
+        }
+        j
+    }
 }
 
 pub struct Runner {
@@ -601,7 +626,7 @@ impl Runner {
         let mut seen_caps = BTreeMap::new();
         for i in 0..2 {
             let s = &self.sides[i];
-            let mut sj = s.spec.json();
+            let mut sj = s.spec_json(false);
             if let Some(l) = &s.lane {
                 sj["lane_json"] = l.v.clone();
             }
@@ -1458,7 +1483,7 @@ impl Runner {
         // the hook may hold the start (a quiet machine, a plan's night window)
         loop {
             let sides: Vec<Value> = self.sides.iter().map(|s| {
-                let mut j = s.spec.json();
+                let mut j = s.spec_json(false);
                 j["metered"] = json!(s.lane.as_ref().is_some_and(Lane::plan));
                 j
             }).collect();
@@ -1756,12 +1781,16 @@ impl Runner {
             // requests whose token counts never came (a cut stream): their cost is unknown, so `usd` is a lower bound
             let no_usage: u64 = by_phase.values().map(|v| v.1).sum();
             let mut flags = s.flags.clone();
+            let spec = s.spec_json(true);
+            if let Some(why) = Harness::of_spec(&spec).and_then(|h| h.mismatch()) {
+                flags.push(format!("harness: {why}"));
+            }
             if no_usage > 0 {
                 flags.push(format!("{no_usage} request{} without token counts: the cost is a lower bound", if no_usage == 1 { "" } else { "s" }));
             }
             let secs: f64 = s.phases.iter().map(|p| p["time_s"].as_f64().unwrap_or(0.0)).sum::<f64>() + 0.0;
             sides.insert(SIDE_NAMES[i].into(), json!({
-                "spec": s.spec.json(),
+                "spec": spec,
                 "label": labels[i],
                 "failed": failed(&labels[i]),
                 "usd": (usd * 1e4).round() / 1e4,
@@ -1972,7 +2001,11 @@ pub fn summary_md(v: &Value) -> String {
     for n in SIDE_NAMES {
         let sd = &v["sides"][n];
         let spec = &sd["spec"];
-        let who = if spec["kind"] == "house" { format!("house bot {}", spec["bot"].as_str().unwrap_or("")) } else { format!("{} ({} lane)", spec["model"].as_str().unwrap_or(""), spec["lane"].as_str().unwrap_or("")) };
+        // "claude-opus-5-5 · medium · Claude Code 2.1.300 (api-key/claude)": the harness is a variable (design 7.2)
+        let who = match Harness::of_spec(spec) {
+            None => format!("house bot {}", spec["bot"].as_str().unwrap_or("")),
+            Some(h) => format!("{}{} · {} ({})", spec["model"].as_str().unwrap_or(""), spec["effort"].as_str().map(|e| format!(" · {e}")).unwrap_or_default(), h.label(), spec["lane"].as_str().unwrap_or("")),
+        };
         s += &format!("- Side {n}: {who}: {}, ${:.4}, {:.0} s", sd["label"].as_str().unwrap_or(""), sd["usd"].as_f64().unwrap_or(0.0), sd["time_s"].as_f64().unwrap_or(0.0));
         let flags: Vec<String> = sd["flags"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
         if !flags.is_empty() {

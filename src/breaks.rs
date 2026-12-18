@@ -814,11 +814,19 @@ pub fn phase(p: &PhaseIn) -> Value {
     let text = read_host_text(p.dir, format!("sides/{}/phases/{}/lane.out", p.slot, p.sub), READ_MAX).unwrap_or_default();
     let phase_name = p.row["phase"].as_str().unwrap_or("").to_string();
     let ledger = read_host_text(p.dir, format!("sides/{}/phases/{}/ledger.jsonl", p.slot, phase_name), READ_MAX).unwrap_or_default();
-    let mut requests: Vec<f64> = ledger.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).filter(|v| v["type"] == "request").filter_map(|v| v["t"].as_str().and_then(parse_iso)).collect();
+    let lines: Vec<Value> = ledger.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).collect();
     let start = phase_start(p.dir, p.slot, &p.sub);
     // this turn's own requests: a retry's are in the same ledger
-    requests.retain(|&q| start.is_none_or(|s| q >= s - 0.001) && p.until.is_none_or(|u| q < u));
+    let mine = |t: Option<f64>| t.is_some_and(|q| start.is_none_or(|s| q >= s - 0.001) && p.until.is_none_or(|u| q < u));
+    let mut requests: Vec<f64> = lines.iter().filter(|v| v["type"] == "request").filter_map(|v| v["t"].as_str().and_then(parse_iso)).filter(|&q| mine(Some(q))).collect();
     requests.sort_by(f64::total_cmp);
+    // the context at each of this turn's requests (input + cache read + cache write), in order, and what trimmed the
+    // conversation: the neutral harness's own `trim` lines in the ledger, Claude Code's compact boundaries in its output
+    // (a request line with no time, as a stand-in writes it, cannot be told from a retry's: it is this turn's)
+    let mut contexts: Vec<(f64, u64)> = lines.iter().filter(|v| v["type"] == "request").filter(|v| v["tokens"].is_object()).map(|v| (v["t"].as_str().and_then(parse_iso), crate::diag::request_context(v))).filter(|(q, _)| q.is_none() || mine(*q)).map(|(q, c)| (q.unwrap_or(0.0), c)).collect();
+    contexts.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let trims = lines.iter().filter(|v| v["type"] == "trim" && mine(v["t"].as_str().and_then(parse_iso))).count();
+    let compactions = text.lines().filter(|l| l.contains("\"compact_boundary\"") || l.contains("\"context_compacted\"")).count();
     let stops = stops(p.dir, p.slot, &phase_name, &ledger, (start, p.until), p.row["paused_s"].as_f64().unwrap_or(0.0));
     let cs = calls(&text);
     let tm = times(&cs, &requests, start, &stops);
@@ -1069,6 +1077,9 @@ pub fn phase(p: &PhaseIn) -> Value {
             "thinking": l["thinking"],
         },
         "requests": l["requests"],
+        "context": {"first": contexts.first().map(|c| c.1), "last": contexts.last().map(|c| c.1), "largest": contexts.iter().map(|c| c.1).max(), "requests": contexts.len()},
+        "trims": trims,
+        "compactions": compactions,
         "story": story,
         "calls": cs.len(),
         "calls_failed": failed,
