@@ -9,6 +9,7 @@ const test = require('node:test');
 const assert = require('node:assert');
 const path = require('path');
 const fs = require('fs');
+const http = require('http');
 const { ROOT, TMP, TOKEN, startFake, startProxy, call } = require('./helpers');
 const responses = require('../responses');
 const turn = (() => { process.env.BB_LANE_DIR = path.join(ROOT, 'lanes/api-key/codex'); return require('../codex-turn'); })();
@@ -116,4 +117,75 @@ test('the tool log: a command is a Bash line before it runs, a file change an Ed
     assert.deepStrictEqual(turn.toolLines(fc).map((x) => [x.name, x.input.file_path]), [['Edit', '/work/tank.js'], ['Write', '/work/notes/round-1.md']]);
     assert.strictEqual(turn.toolLines({ type: 'item.completed', item: Object.assign({}, fc.item, { status: 'failed' }) })[0].is_error, true);
     assert.deepStrictEqual(turn.toolLines({ type: 'item.completed', item: { type: 'agent_message', text: 'x' } }), []);
+});
+
+/** Raw bytes to the proxy's socket (any body, any headers): what a model with a shell in the box can send. */
+const rawPost = (sock, buf, headers = {}, pathName = '/responses') => new Promise((resolve) => {
+    const req = http.request({ socketPath: sock, method: 'POST', path: pathName, headers: Object.assign({ 'content-type': 'application/json', 'content-length': buf.length }, headers) }, (res) => {
+        let b = ''; res.on('data', (d) => { b += d; }); res.on('end', () => resolve({ status: res.statusCode, body: b }));
+    });
+    req.on('error', (e) => resolve({ error: e.code || e.message }));
+    req.end(buf);
+});
+
+test('responses: a failed stream is the provider failing (not the model\'s own error), and a 401 or 403 is our login: infra', async () => {
+    const login = keyLogin('failures');
+    const fake = await fakeOf('failures', [
+        { failed: { code: 'context_length_exceeded', message: 'too long' } }, { failed: { code: 'server_error', message: 'boom' } },
+        { status: 401, body: { error: { message: 'bad key' } } }, { status: 403, body: { error: { message: 'no access' } } }, { text: 'ok' },
+    ], { byCall: true });
+    const px = await proxyOf('failures', fake, login);
+    for (const want of [200, 200, 401, 403, 200]) assert.strictEqual((await post(px.sock, body())).status, want);
+    const l = px.ledger();
+    assert.deepStrictEqual(l.map((x) => x.type), ['request', 'request', 'upstream-error', 'retry', 'infra', 'infra', 'request']);
+    assert.deepStrictEqual([l[0].streamError, l[0].usage], ['too long', 'missing'], 'the model\'s own error: a request line only');
+    assert.deepStrictEqual([l[2].status, l[2].code, l[2].what], [200, 'server_error', 'boom']);
+    assert.match(l[4].what, /refused the benchmark's login \(401: bad key\)/);
+    assert.match(l[5].what, /\(403: no access\)/);
+    assert.strictEqual(l[6].usage, undefined, 'a request with usage is not flagged');
+    px.stop(); fake.stop();
+});
+
+test('responses: a stream cut before its usage came is a request line with usage "missing", and the sum counts it', async () => {
+    const login = keyLogin('cut');
+    const fake = await fakeOf('cut', [{ cut: true }], { byCall: true });
+    const px = await proxyOf('cut', fake, login);
+    await new Promise((resolve) => {
+        const data = Buffer.from(JSON.stringify(body()));
+        const req = http.request({ socketPath: px.sock, method: 'POST', path: '/responses', headers: { 'content-type': 'application/json', 'content-length': data.length } }, (res) => {
+            res.once('data', () => setTimeout(() => req.destroy(), 100));
+        });
+        req.on('error', () => {}); req.on('close', resolve); req.end(data);
+    });
+    for (let i = 0; i < 50 && !px.ledger().length; i++) await new Promise((r) => setTimeout(r, 50));
+    const l = px.ledger();
+    assert.deepStrictEqual(l.map((x) => [x.type, x.partial, x.usage]), [['request', true, 'missing']]);
+    const prices = require('../prices');
+    const P = prices.load(path.join(ROOT, 'prices', '2026-12-17.json'));
+    assert.strictEqual(prices.sumLedger(fs.readFileSync(path.join(px.dir, 'ledger.jsonl'), 'utf8'), (m) => prices.row(P, m)).noUsage, 1);
+    px.stop(); fake.stop();
+});
+
+test('responses: a body of the wrong shape, too big or a decompression bomb gets a 400 or 413, and the proxy keeps serving', async () => {
+    const zlib = require('zlib');
+    const login = keyLogin('shapes');
+    const fake = await fakeOf('shapes', [{ text: 'ok' }], { byCall: true });
+    const px = await proxyOf('shapes', fake, login);
+    const j = (x) => Buffer.from(JSON.stringify(x));
+    const bad = [
+        ['null', Buffer.from('null'), 400], ['a list', j([1]), 400], ['tools [null]', j({ model: MODEL, tools: [null] }), 400],
+        ['input 5', j({ model: MODEL, input: 5 }), 400], ['model 5', j({ model: 5 }), 400],
+        ['additional_tools [null]', j({ model: MODEL, input: [{ type: 'additional_tools', tools: [null] }] }), 400],
+        ['a namespace of [3]', j({ model: MODEL, tools: [{ type: 'namespace', name: 'n', tools: [3] }] }), 400],
+        ['not JSON', Buffer.from('{'), 400],
+        ['over 32 MB', Buffer.alloc(33 * 1024 * 1024, 32), 413],
+    ];
+    for (const [what, buf, want] of bad) assert.strictEqual((await rawPost(px.sock, buf)).status, want, what);
+    const bomb = zlib.gzipSync(Buffer.alloc(70 * 1024 * 1024, 32));
+    assert.strictEqual((await rawPost(px.sock, bomb, { 'content-encoding': 'gzip' })).status, 400, 'a gzip body over 64 MB once open');
+    assert.strictEqual(px.child.exitCode, null, 'the proxy is still up');
+    assert.strictEqual((await post(px.sock, body())).status, 200, 'and serves the next request');
+    assert.deepStrictEqual(px.ledger().map((x) => x.type), ['request'], 'nothing in the ledger for the bad bodies: they void nothing');
+    assert.strictEqual(fake.log().length, 1, 'none of them reached the upstream');
+    px.stop(); fake.stop();
 });

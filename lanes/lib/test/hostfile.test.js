@@ -45,3 +45,25 @@ test('a FIFO, a path out of the folder and an absolute path are refused', () => 
   assert.throws(() => writeHostFile(home, '../x', 'x'), /leaves the folder/);
   assert.throws(() => writeHostFile(home, '/tmp/x', 'x'), /absolute/);
 });
+
+test('.claude swapped for a link between the check and the open: refused, and the host file is not emptied', () => {
+  const { hooks } = require('../hostfile');
+  const home = tmp();
+  const host = tmp();
+  fs.writeFileSync(path.join(host, 'settings.json'), 'ORIGINAL');
+  fs.mkdirSync(path.join(home, '.claude'));
+  fs.writeFileSync(path.join(home, '.claude/settings.json'), 'old');
+  const swap = () => { fs.renameSync(path.join(home, '.claude'), path.join(home, '.claude-was')); fs.symlinkSync(host, path.join(home, '.claude')); };
+  hooks.beforeOpen = swap;
+  try {
+    assert.throws(() => writeHostFile(home, '.claude/settings.json', 'EVIL'), /\.claude\/settings\.json: changed while it was opened/);
+    assert.strictEqual(fs.readFileSync(path.join(host, 'settings.json'), 'utf8'), 'ORIGINAL');
+    // the file wasn't there at the check: the open makes a new file only, so an existing host file is never reached
+    fs.rmSync(path.join(home, '.claude')); fs.rmSync(path.join(home, '.claude-was'), { recursive: true });
+    fs.mkdirSync(path.join(home, '.claude'));
+    assert.throws(() => writeHostFile(home, '.claude/settings.json', 'EVIL'), /\.claude\/settings\.json: EEXIST/);
+    assert.strictEqual(fs.readFileSync(path.join(host, 'settings.json'), 'utf8'), 'ORIGINAL');
+  } finally { hooks.beforeOpen = null; }
+  writeHostFile(home, 'x/y.txt', 'fine');
+  assert.strictEqual(fs.readFileSync(path.join(home, 'x/y.txt'), 'utf8'), 'fine');
+});

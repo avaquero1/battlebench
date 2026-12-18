@@ -47,12 +47,15 @@ pub fn price_request(row: &Value, tokens: &Map<String, Value>) -> (f64, bool) {
 }
 
 /// A ledger added up. Lines (JSONL, written by the lane; `lanes/README.md`):
-/// `request` (model, effort, tokens, thinking), `retry` (s), `limit`, `infra` (what), `refused` (why), `plan-limit`
+/// `request` (model, effort, tokens, thinking; `usage: "missing"` when no token counts came), `retry` (s), `limit`, `infra` (what), `refused` (why), `plan-limit`
 /// (reset; with `hold`, the match holds), `meter` (a plan's usage window), `blocked`; anything else counts as activity only.
 #[derive(Debug, Default, Clone)]
 pub struct Sum {
     pub usd: f64,
     pub requests: u64,
+    /// Requests with no token counts (a stream cut before its usage, a failed stream): their cost is unknown, so `usd`
+    /// is a lower bound when this is not 0.
+    pub no_usage: u64,
     pub tokens: Map<String, Value>,
     pub retry_s: f64,
     pub infra: Vec<String>,
@@ -74,7 +77,7 @@ pub struct Sum {
 impl Sum {
     pub fn json(&self) -> Value {
         serde_json::json!({
-            "usd": (self.usd * 1e6).round() / 1e6, "requests": self.requests, "tokens": self.tokens, "retry_s": self.retry_s,
+            "usd": (self.usd * 1e6).round() / 1e6, "requests": self.requests, "no_usage": self.no_usage, "tokens": self.tokens, "retry_s": self.retry_s,
             "infra": self.infra, "refused": self.refused, "limit": self.limit, "unpriced": self.unpriced, "efforts": self.efforts,
             "models": self.models, "thinking": self.thinking, "meters": self.meters,
         })
@@ -91,6 +94,9 @@ pub fn sum_ledger(text: &str, prices: &Prices, test_price: Option<&Value>) -> Su
         match e["type"].as_str().unwrap_or("") {
             "request" => {
                 s.requests += 1;
+                if e["usage"] == "missing" {
+                    s.no_usage += 1;
+                }
                 let model = e["model"].as_str().unwrap_or("");
                 if let Some(eff) = e["effort"].as_str() {
                     let n = s.efforts.get(eff).and_then(Value::as_u64).unwrap_or(0);
@@ -154,11 +160,14 @@ mod tests {
         let text = concat!(
             "{\"type\":\"request\",\"model\":\"claude-opus-5-5\",\"effort\":\"high\",\"tokens\":{\"input\":1000000,\"output\":100000}}\n",
             "{\"type\":\"retry\",\"s\":2.5}\n{\"type\":\"infra\",\"what\":\"x\"}\n{\"type\":\"request\",\"model\":\"nobody\",\"tokens\":{\"input\":5}}\n",
+            "{\"type\":\"request\",\"model\":\"claude-opus-5-5\",\"tokens\":{},\"partial\":true,\"usage\":\"missing\"}\n",
             "{\"type\":\"request\",\"model\":\"claude-opus"
         );
         let s = sum_ledger(text, &p, None);
         assert!((s.usd - 6.0).abs() < 1e-9, "{}", s.usd);
-        assert_eq!(s.requests, 2);
+        assert_eq!(s.requests, 3);
+        assert_eq!(s.no_usage, 1, "a request with no token counts is counted apart");
+        assert_eq!(s.json()["no_usage"], 1);
         assert_eq!(s.retry_s, 2.5);
         assert_eq!(s.infra, vec!["x"]);
         assert_eq!(s.unpriced, vec!["nobody"]);
