@@ -1,4 +1,4 @@
-//! The neutral Claude lane end to end: the Battle Bench neutral harness (lanes/lib/neutral, bbn) in the model's box,
+//! The neutral lanes end to end (api-key/neutral-claude, api-key/neutral-openai): the Battle Bench neutral harness (lanes/lib/neutral, bbn) in the model's box,
 //! through the lane's proxy, against a FAKE Anthropic upstream (lanes/lib/test/fake-anthropic.js, on a unix socket). No
 //! model is called, no network is used, and the login is a random test secret in a test folder. The harness's own
 //! behaviour (each tool, how a turn ends, a cut, a resume, a failing provider) is tested in
@@ -94,9 +94,48 @@ struct Run {
     runner_out: String,
 }
 
+/// The lane a match plays on: its name, model, the fake upstream and its protocol, the variable the key goes in.
+#[derive(Clone, Copy)]
+enum Lane {
+    Claude,
+    OpenAi,
+}
+
+impl Lane {
+    fn spec(self) -> &'static str {
+        match self {
+            Lane::Claude => "api-key/neutral-claude:claude-haiku-5-5:low",
+            Lane::OpenAi => "api-key/neutral-openai:gpt-6.3-astra:low",
+        }
+    }
+    fn model(self) -> &'static str {
+        match self {
+            Lane::Claude => "claude-haiku-5-5",
+            Lane::OpenAi => "gpt-6.3-astra",
+        }
+    }
+    fn fake(self) -> &'static str {
+        match self {
+            Lane::Claude => "lanes/lib/test/fake-anthropic.js",
+            Lane::OpenAi => "lanes/lib/test/fake-responses.js",
+        }
+    }
+    fn key_env(self) -> &'static str {
+        match self {
+            Lane::Claude => "ANTHROPIC_API_KEY",
+            Lane::OpenAi => "OPENAI_API_KEY",
+        }
+    }
+}
+
 /// Plays one match: side A on the neutral lane against the fake, side B `house:still`. `steps` are the fake's answers,
-/// one per main request in order (byCall). The build has `build_s` seconds; the match has two rounds, so one break.
+/// one per main request in order (byCall); a step's `tool` is a function call after a reasoning item on the OpenAI fake. The build has
+/// `build_s` seconds; the match has two rounds, so one break.
 fn play(name: &str, steps: Value, build_s: u32) -> Option<(Run, String)> {
+    play_on(Lane::Claude, name, steps, build_s)
+}
+
+fn play_on(lane: Lane, name: &str, steps: Value, build_s: u32) -> Option<(Run, String)> {
     if !have("node") || !have("bwrap") {
         eprintln!("no node or bwrap: skipped");
         return None;
@@ -108,13 +147,33 @@ fn play(name: &str, steps: Value, build_s: u32) -> Option<(Run, String)> {
     std::fs::File::open("/dev/urandom").unwrap().read_exact(&mut raw).unwrap();
     let secret = format!("bb1test-{}", hex(&raw));
 
+    let steps = match lane {
+        Lane::Claude => steps,
+        Lane::OpenAi => Value::Array(
+            steps
+                .as_array()
+                .unwrap()
+                .iter()
+                .enumerate()
+                .map(|(i, st)| {
+                    let mut st = st.clone();
+                    // each call comes with a reasoning item, as a reasoning model's replies do: its encrypted content must go back
+                    if let Some(t) = st.as_object_mut().and_then(|o| o.remove("tool")) {
+                        let call = json!({"type": "function_call", "name": t, "input": st["input"].clone()});
+                        st = json!({"items": [{"type": "reasoning", "encrypted_content": format!("ENC-{i}")}, call]});
+                    }
+                    st
+                })
+                .collect(),
+        ),
+    };
     let sock = dir.join("fake.sock");
     let script = json!({
         "log": dir.join("fake.log"), "tokenSha256": hex(&Sha256::digest(secret.as_bytes())),
-        "model": "claude-haiku-5-5", "byCall": true, "steps": steps, "meterFile": dir.join("meter.json"), "logBodies": true,
+        "model": lane.model(), "byCall": true, "steps": steps, "meterFile": dir.join("meter.json"), "logBodies": true,
     });
     std::fs::write(dir.join("script.json"), script.to_string()).unwrap();
-    let mut child = Command::new("node").arg(repo().join("lanes/lib/test/fake-anthropic.js")).arg(dir.join("script.json")).arg(&sock).stdout(Stdio::piped()).spawn().unwrap();
+    let mut child = Command::new("node").arg(repo().join(lane.fake())).arg(dir.join("script.json")).arg(&sock).stdout(Stdio::piped()).spawn().unwrap();
     let mut first = String::new();
     BufReader::new(child.stdout.take().unwrap()).read_line(&mut first).unwrap();
     assert_eq!(first.trim(), "ready");
@@ -132,14 +191,14 @@ fn play(name: &str, steps: Value, build_s: u32) -> Option<(Run, String)> {
 
     let out = dir.join("match");
     let o = Command::new("nice")
-        .args(["-n", "19", env!("CARGO_BIN_EXE_battlebench"), "match", "--a", "api-key/neutral-claude:claude-haiku-5-5:low", "--b", "house:still", "--deal"])
+        .args(["-n", "19", env!("CARGO_BIN_EXE_battlebench"), "match", "--a", lane.spec(), "--b", "house:still", "--deal"])
         .arg(dir.join("deal.json"))
         .arg("--out")
         .arg(&out)
         .env("BB_QUIET", "1")
         .env("BB_CONFIG", dir.join("config.json"))
         .env("BB_CLAUDE_UPSTREAM", format!("unix:{}", sock.display()))
-        .env("ANTHROPIC_API_KEY", &secret)
+        .env(lane.key_env(), &secret)
         .env_remove("BB_HOOK")
         .output()
         .unwrap();
@@ -266,6 +325,90 @@ fn a_match_on_the_neutral_lane_plays_end_to_end() {
 }
 
 #[test]
+fn a_match_on_the_neutral_openai_lane_plays_end_to_end() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((r, secret)) = play_on(Lane::OpenAi, "openai-e2e", steps(None), 120) else { return };
+    let a = &r.result["sides"]["A"];
+    assert_eq!(r.result["label"], "rated", "{:#}", r.result);
+    assert_eq!(a["label"], "completed");
+    assert_eq!(a["phases"][0]["ended"], "turn-ended");
+    // every request reached the fake with the test key as a Bearer (the proxy put it on), at the effort asked, store off, with
+    // exactly the harness's five tools as function tools, and the box's own placeholder is gone
+    let main: Vec<&Value> = r.fake_log.iter().filter(|x| x["main"] == true).collect();
+    assert_eq!(main.len(), 9, "{:#?}", r.fake_log);
+    assert!(r.fake_log.iter().all(|x| x["authOk"] == true && x["authScheme"] == "Bearer" && x["apiKeyHeader"] == false), "{:#?}", r.fake_log);
+    for x in &main {
+        assert_eq!((x["answer"].as_u64(), x["effort"].as_str(), x["store"].as_bool(), x["path"].as_str()), (Some(200), Some("low"), Some(false), Some("/responses")));
+        assert_eq!(x["include"], json!(["reasoning.encrypted_content"]));
+        assert_eq!(x["body"]["reasoning"], json!({"effort": "low", "summary": "auto"}));
+        let mut tools: Vec<String> = x["tools"].as_array().unwrap().iter().map(|t| t.as_str().unwrap().replace("function:", "")).collect();
+        tools.sort();
+        assert_eq!(tools, FIVE);
+        assert_eq!(x["body"]["instructions"].as_str().unwrap().lines().next().unwrap(), "You work alone in a Linux box. Your files are in /work. The user's message is your task.");
+    }
+    // the ledger: one request line per answered request, at the model and effort asked
+    let side = r.out.join("sides/A");
+    let mut reqs = vec![];
+    for ph in ["build", "break-1"] {
+        reqs.extend(jsonl(&side.join("phases").join(ph).join("ledger.jsonl")).into_iter().filter(|x| x["type"] == "request"));
+    }
+    assert_eq!(reqs.len(), 9);
+    assert!(reqs.iter().all(|x| x["model"] == "gpt-6.3-astra" && x["modelReported"] == "gpt-6.3-astra" && x["effort"] == "low" && x["maxTokens"] == 64000), "{reqs:#?}");
+    assert!(a["usd"].as_f64().unwrap() > 0.0);
+    let li: Value = serde_json::from_str(&std::fs::read_to_string(side.join("lane/lane-info.json")).unwrap()).unwrap();
+    let pinned: Value = serde_json::from_str(&std::fs::read_to_string(repo().join("lanes/api-key/neutral-openai/lane.json")).unwrap()).unwrap();
+    assert_eq!(li["harness"], pinned["harness"]);
+    assert_eq!((li["protocol"].as_str(), li["login"].as_str()), (Some("responses"), Some("env")));
+    assert_eq!(li["effort"], json!({"asked": "low", "sent": "low"}));
+    // the break resumed the build's session in the box: the build's reasoning items (encrypted) and calls came back unchanged
+    let first_break = main[3];
+    let input = first_break["body"]["input"].as_array().unwrap();
+    let kinds: Vec<&str> = input.iter().map(|x| x["type"].as_str().unwrap()).collect();
+    assert_eq!(kinds.iter().filter(|k| **k == "reasoning").count(), 3, "{kinds:?}");
+    assert_eq!(kinds.iter().filter(|k| **k == "function_call").count(), 3);
+    assert_eq!(kinds.iter().filter(|k| **k == "function_call_output").count(), 3);
+    assert!(input.iter().any(|x| x["type"] == "reasoning" && x["encrypted_content"] == "ENC-0"), "{input:#?}");
+    assert!(input.last().unwrap()["content"][0]["text"].as_str().unwrap().contains("Round 1 is over"), "the break message reached the model");
+    let lane_log = std::fs::read_to_string(side.join("phases/break-1/lane.log")).unwrap();
+    assert!(lane_log.contains("resumed (") && lane_log.contains("ended: end_turn"), "{lane_log}");
+    // the session is kept outside the box and the model's change to its copy is flagged and undone, as on the Claude lane
+    let host = std::fs::read_to_string(side.join("lane/session/messages.jsonl")).unwrap();
+    assert_eq!(host.lines().filter(|l| serde_json::from_str::<Value>(l).is_ok()).count(), 20);
+    let tampered: Vec<Value> = jsonl(&side.join("phases/break-1/ledger.jsonl")).into_iter().filter(|x| x["type"] == "session-tampered").collect();
+    assert_eq!(tampered.len(), 1, "{tampered:?}");
+    assert_eq!(std::fs::read_to_string(side.join("work/notes/round-1.md")).unwrap().trim(), "saw a still tank");
+    assert!(std::fs::read_to_string(side.join("work/tank.js")).unwrap().contains("drive: 0.7"));
+    // the model's shell sees no host path, no login and none of the harness's settings
+    assert!(host.contains("BB_ARENA_SOCKET=/run/arena/arena.sock") && host.contains("check: ok"), "the env step ran in the box");
+    let mut hosts = vec![repo().to_string_lossy().to_string()];
+    if let Some(h) = std::env::var_os("HOME") {
+        hosts.push(h.to_string_lossy().to_string());
+    }
+    for h in &hosts {
+        assert!(!host.contains(h.as_str()), "a host path in the session: {h}");
+    }
+    for k in ["OPENAI_API_KEY", "BB_LEDGER", "BB_STATE", "BB_BBN_", "BB_MODEL", "BB_EFFORT", "BB_RESUME", "BB_CLAUDE_UPSTREAM"] {
+        assert!(!host.contains(k), "{k} in the box");
+    }
+    // lane.out is the tool log the diagnostics read, as for every lane
+    let out_text = std::fs::read_to_string(side.join("phases/break-1/lane.out")).unwrap();
+    assert!(out_text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).all(|e| e["type"] == "tool_use" || e["type"] == "bbn"));
+    assert!(!out_text.contains("\"event\":\"message\""));
+    let d = battlebench::diag::match_sides(&r.out).unwrap()[0].1.clone().unwrap();
+    assert!(d.logged(), "{d:#?}");
+    let per: Vec<(&str, bool, Option<bool>, Option<bool>)> = d.phases.iter().map(|p| (p.phase.as_str(), p.edited, p.read_first, p.tested)).collect();
+    assert_eq!(per, [("build", true, None, Some(false)), ("break-1", true, Some(true), Some(true))], "{d:#?}");
+    // the key is nowhere: no file of the test folder, no runner output
+    let needles = vec![secret.clone(), base64(secret.as_bytes())];
+    assert_eq!(hits(&r.dir, &r.dir.join("none"), &needles), Vec::<PathBuf>::new());
+    assert!(!needles.iter().any(|n| r.runner_out.contains(n.as_str())));
+    let id = r.result["id"].as_str().unwrap();
+    let ps = Command::new("ps").args(["-eo", "args"]).output().unwrap();
+    let ps = String::from_utf8_lossy(&ps.stdout);
+    assert!(!ps.lines().any(|l| l.contains(id) || l.contains(&r.dir.to_string_lossy().to_string())), "left running:\n{ps}");
+}
+
+#[test]
 fn a_time_cut_reaches_the_harness_in_the_box() {
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     // The build's third step sleeps past the build's 25 s: the runner copies tank.js, SIGINTs the lane, and the lane SIGINTs
@@ -297,5 +440,5 @@ fn the_neutral_harness_tests_pass() {
     };
     let out = String::from_utf8_lossy(&o.stdout);
     assert!(o.status.success(), "{out}{}", String::from_utf8_lossy(&o.stderr));
-    assert!(out.contains("pass 16") && out.contains("fail 0"), "{out}");
+    assert!(out.contains("pass 25") && out.contains("fail 0"), "{out}");
 }

@@ -4,7 +4,7 @@
 // refuses a harness that differs. After a change that a model can't notice (design 8) update the pin; after any other
 // change bump VERSION too (a new cell).
 //   node lanes/lib/neutral/version.js            prints the hash
-//   node lanes/lib/neutral/version.js --pin F    writes it into lane.json F (harness.sha256)
+//   node lanes/lib/neutral/version.js --pin F... writes it into each lane.json F (harness.sha256): every neutral lane pins the same one
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
@@ -25,15 +25,17 @@ if (require.main === module) {
     const i = process.argv.indexOf('--pin');
     if (i < 0) console.log(sha256());
     else {
-        const f = process.argv[i + 1];
-        // only the hash changes in the file: its layout stays as written
-        const text = fs.readFileSync(f, 'utf8');
-        const re = /("harness"\s*:\s*\{[^}]*"sha256"\s*:\s*")[0-9a-f]*(")/;
-        if (!re.test(text)) throw new Error(`${f} has no harness.sha256 to pin`);
-        const j = JSON.parse(text);
-        j.harness = { sha256: sha256() };
-        fs.writeFileSync(f, text.replace(re, `$1${j.harness.sha256}$2`));
-        console.log(`${f}: harness ${NAME} ${VERSION} ${j.harness.sha256}`);
+        const files = process.argv.slice(i + 1);
+        if (!files.length) throw new Error('--pin needs the lane.json files to pin');
+        const sum = sha256();
+        for (const f of files) {
+            // only the hash changes in the file: its layout stays as written
+            const text = fs.readFileSync(f, 'utf8');
+            const re = /("harness"\s*:\s*\{[^}]*"sha256"\s*:\s*")[0-9a-f]*(")/;
+            if (!re.test(text)) throw new Error(`${f} has no harness.sha256 to pin`);
+            fs.writeFileSync(f, text.replace(re, `$1${sum}$2`));
+            console.log(`${f}: harness ${NAME} ${VERSION} ${sum}`);
+        }
     }
 }
 

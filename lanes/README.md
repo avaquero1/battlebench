@@ -57,6 +57,8 @@ neutral lane prints it when the call is done): `{"type":"tool_use","name":"Bash"
 - **`api-key/neutral-claude`** (public): Claude models in the Battle Bench neutral harness (`lib/neutral/`, bbn) instead
   of Claude Code: the same loop, system prompt and five tools for every model, so the harness is not the thing that
   differs between players. It runs in the same box and reaches the model only through the same proxy. How: `api-key/neutral-claude/README.md`.
+- **`api-key/neutral-openai`** (public): OpenAI models in the same harness, through the Responses adapter (`store: false`,
+  encrypted reasoning kept and sent back), on the user's own OpenAI API key. How: `api-key/neutral-openai/README.md`.
 - **`api-key/codex`** (public): OpenAI's Codex CLI, unmodified, on the user's own key (`OPENAI_API_KEY`), through the
   same proxy speaking the Responses API (`lib/proxy.js --protocol responses`, `lib/responses.js`). The box has no network
   and gets a placeholder bearer; `lib/codex-turn.js` runs the turn. How Codex's harness differs from Claude Code's:

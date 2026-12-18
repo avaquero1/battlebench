@@ -6,8 +6,14 @@
  "launch": "launch.sh",
  "models": ["claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"],
  "secret_env": ["ANTHROPIC_API_KEY"],
- "harness": { "name": "bbn", "version": "1", "sha256": "976d65be8e4508cbdf05535a763585c4050e9fc139427149b823554ae08a8076" },
+ "harness": { "name": "bbn", "version": "1", "sha256": "03d5d21e1e94e2585f871e51d0d6ec007f6c3891f04e04891f5ad3141ee96a48" },
  "protocol": "anthropic",
+ "effort_map": {
+  "claude-fable-5-2": { "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max" },
+  "claude-opus-5-5": { "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max" },
+  "claude-sonnet-5-5": { "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max" },
+  "claude-haiku-5-5": { "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max" }
+ },
  "tools": ["shell", "read_file", "write_file", "edit_file", "end_turn"],
  "bridgePort": 8377,
  "upstream": "https://api.anthropic.com"
