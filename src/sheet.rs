@@ -43,6 +43,8 @@ pub const GLOSSARY: &[(&str, &str, &str)] = &[
      "The whole rise of the plan's used percentage during the match (result.json: window.match_pct), before it is split between the sides. Over 100% means the window reset during the match."),
     ("harness", "Harness",
      "The program that ran the model's turns: Claude Code, Codex, the Battle Bench harness (bbn) or a stand-in. It is a variable of the result, like the model and its effort, so two sides with one model and one effort in two harnesses are two players. The name and version come from the lane's lane.json; when the lane wrote the version it really ran (lane-info.json), that version is shown, and a difference is flagged. A match made before lane.json named its harness shows the harness its lane meant (api-key/claude and plan/minimax are Claude Code, codex lanes are Codex, test lanes are the stand-in), marked as worked out."),
+    ("flags", "Flags",
+     "What result.json flagged on this side (its flags): a limit it hit, a script kept because the hand-in failed the check, a note over its cap, a session edited in the box, requests without token counts. One flag a line, as the runner wrote it; \"none\" when there is no flag. A flag is a fact about how the side's run went, not a penalty."),
     ("context", "Context",
      "The size of the conversation sent with a request: input tokens, cached or not, as the proxy counted them in the ledger. Shown for the first and the last request of the build and of each break, with the number of requests. Compactions: Claude Code's or Codex's own summaries of the conversation, counted from their output. Trims: the neutral harness's rule that cuts old tool results to a stub (the ledger's trim lines). A side that was neither compacted nor trimmed saw its whole conversation every time."),
     ("shots", "Shots",
@@ -1010,6 +1012,11 @@ fn tape_html(d: &Value) -> String {
     o.push_str(&row2("harness", hn(a), hn(b)));
     o.push_str(&simple("Lane", html_escape(&la), html_escape(&lb)));
     o.push_str(&simple("Effort", ef(a), ef(b)));
+    let flags = |x: &Value| -> String {
+        let f: Vec<String> = x["flags"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|f| format!("<span class=\"flag\">{}</span>", html_escape(f))).collect();
+        if x["house"] == true { "—".to_string() } else if f.is_empty() { "none".to_string() } else { f.join("<br>") }
+    };
+    o.push_str(&row2("flags", flags(a), flags(b)));
     let secs = |x: &Value| if x["house"] == true { "—".to_string() } else { let v = x["time_s"].as_f64().unwrap_or(0.0); format!("{}:{:02} ({} s)", (v / 60.0) as i64, (v as i64) % 60, num(v.round() as i64)) };
     o.push_str(&row2("time", secs(a), secs(b)));
     let tok = |x: &Value| {

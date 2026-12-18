@@ -120,6 +120,10 @@ struct Model {
     dialect: Dialect,
     tank: &'static str,
     drive: [&'static str; 3],
+    /// Every shell command also prints this many characters of numbers, so the conversation grows (the trim's dry match).
+    bulk: usize,
+    /// Shell calls added to the build (each with the bulk), so that the oldest results are out of the trim's reach (the newest ten are kept).
+    extra: usize,
 }
 
 impl Model {
@@ -148,6 +152,7 @@ impl Model {
     }
 
     fn sh(&self, i: usize, command: &str) -> Value {
+        let command = if self.bulk > 0 { format!("{command}; seq 1 4000 | tr '\\n' ' ' | head -c {}", self.bulk) } else { command.to_string() };
         self.call(i, "shell", json!({"command": command}))
     }
 
@@ -188,6 +193,9 @@ impl Model {
         let init = self.tank.split("const DRIVE = ").nth(1).and_then(|t| t.split(';').next()).unwrap().to_string();
         s.push(Box::new(|i| self.write_tank(i)));
         s.push(Box::new(|i| self.sh(i, "arena check && budget && arena battle --vs still --map 3 | tail -2")));
+        for n in 0..self.extra {
+            s.push(Box::new(move |i| self.sh(i, &format!("ls /work/example | head -{}", n + 1))));
+        }
         s.push(Box::new(move |i| self.edit(i, &init, d[0])));
         s.push(Box::new(|i| self.sh(i, "arena series --vs wander --maps 3 | head -8")));
         s.push(Box::new(|i| self.end(i)));
@@ -212,12 +220,16 @@ impl Model {
 }
 
 /// A fake upstream on its own socket, playing `steps` as `model`.
-fn fake(dir: &Path, name: &str, responses: bool, model: &str, steps: Value, secret: &str) -> (Fake, PathBuf) {
+fn fake(dir: &Path, name: &str, responses: bool, model: &str, steps: Value, secret: &str, tokens_per_char: Option<f64>) -> (Fake, PathBuf) {
     let sock = dir.join(format!("{name}.sock"));
-    let script = json!({
+    let mut script = json!({
         "log": dir.join(format!("{name}.log")), "tokenSha256": hex(&Sha256::digest(secret.as_bytes())),
         "model": model, "byCall": true, "steps": steps, "meterFile": dir.join(format!("{name}-meter.json")), "logBodies": true,
     });
+    if let Some(k) = tokens_per_char {
+        // the request's tokens follow the size of the conversation sent, so a trim shows in the next request's count
+        script["tokensPerChar"] = json!(k);
+    }
     std::fs::write(dir.join(format!("{name}.json")), script.to_string()).unwrap();
     let js = if responses { "lanes/lib/test/fake-responses.js" } else { "lanes/lib/test/fake-anthropic.js" };
     let mut child = Command::new("node").arg(repo().join(js)).arg(dir.join(format!("{name}.json"))).arg(&sock).stdout(Stdio::piped()).spawn().unwrap();
@@ -252,6 +264,17 @@ struct Dry {
 
 /// Plays a match of three rounds with three battles each between the two scripted sides.
 fn play(name: &str, a: &Side, b: &Side) -> Option<Dry> {
+    play_with(name, a, b, &Opts { tokens_per_char: None, usd: [1.0, 0.5] })
+}
+
+/// What a dry match changes: how the fakes count tokens, and the money caps of a build and of a break (a long conversation
+/// costs real-looking dollars on paper, and the caps must not stop it).
+struct Opts {
+    tokens_per_char: Option<f64>,
+    usd: [f64; 2],
+}
+
+fn play_with(name: &str, a: &Side, b: &Side, o: &Opts) -> Option<Dry> {
     if !have("node") || !have("bwrap") {
         eprintln!("no node or bwrap: skipped");
         return None;
@@ -270,8 +293,8 @@ fn play(name: &str, a: &Side, b: &Side) -> Option<Dry> {
     std::fs::create_dir_all(&dir).unwrap();
     let sa = secret();
     let sb = if a.key_env == b.key_env { sa.clone() } else { secret() };
-    let (fa, sock_a) = fake(&dir, "fake-a", a.responses, a.model, a.script.steps(), &sa);
-    let (fb, sock_b) = fake(&dir, "fake-b", b.responses, b.model, b.script.steps(), &sb);
+    let (fa, sock_a) = fake(&dir, "fake-a", a.responses, a.model, a.script.steps(), &sa, o.tokens_per_char);
+    let (fb, sock_b) = fake(&dir, "fake-b", b.responses, b.model, b.script.steps(), &sb, o.tokens_per_char);
 
     let mut cfg: Value = read_json(&repo().join("config.example.json"));
     cfg["workbench"] = json!(dir.join("no-workbench"));
@@ -283,7 +306,7 @@ fn play(name: &str, a: &Side, b: &Side) -> Option<Dry> {
     std::fs::write(dir.join("config.json"), serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
     let deal = json!({
         "format": "bb1-deal/1", "name": "dry-run", "note": "the neutral harness's dry run: three rounds of three battles, short limits",
-        "rounds": 3, "battles": 3, "build": {"time_s": 150, "usd": 1}, "break": {"time_s": 120, "usd": 0.5}, "retry": {"time_s": 30},
+        "rounds": 3, "battles": 3, "build": {"time_s": 150, "usd": o.usd[0]}, "break": {"time_s": 120, "usd": o.usd[1]}, "retry": {"time_s": 30},
         "stall_s": 120, "grace_s": 20, "void_resumes": 0, "max_pauses": 0, "meter_every_s": 2,
     });
     std::fs::write(dir.join("deal.json"), deal.to_string()).unwrap();
@@ -307,10 +330,10 @@ fn play(name: &str, a: &Side, b: &Side) -> Option<Dry> {
     if b.key_env != a.key_env {
         c.env(b.key_env, &sb);
     }
-    let o = c.output().unwrap();
+    let run = c.output().unwrap();
     drop((fa, fb));
-    let runner_out = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
-    assert!(o.status.success(), "{runner_out}\n{}", std::fs::read_to_string(out.join("runner.log")).unwrap_or_default());
+    let runner_out = format!("{}{}", String::from_utf8_lossy(&run.stdout), String::from_utf8_lossy(&run.stderr));
+    assert!(run.status.success(), "{runner_out}\n{}", std::fs::read_to_string(out.join("runner.log")).unwrap_or_default());
     let result = read_json(&out.join("result.json"));
     let fakes = [jsonl(&dir.join("fake-a.log")), jsonl(&dir.join("fake-b.log"))];
     // the secrets are nowhere in the folder
@@ -370,11 +393,11 @@ fn a_dry_match_between_the_neutral_harness_on_both_protocols() {
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let a = Side {
         lane: "api-key/neutral-claude", model: "claude-opus-5-5", responses: false, key_env: "ANTHROPIC_API_KEY",
-        script: Model { dialect: Dialect::Neutral, tank: CHARGER, drive: ["0.7", "0.8", "0.85"] },
+        script: Model { dialect: Dialect::Neutral, tank: CHARGER, drive: ["0.7", "0.8", "0.85"], bulk: 0, extra: 0 },
     };
     let b = Side {
         lane: "api-key/neutral-openai", model: "gpt-6.3-astra", responses: true, key_env: "OPENAI_API_KEY",
-        script: Model { dialect: Dialect::NeutralResponses, tank: CAMPER, drive: ["0.4", "0.5", "0.55"] },
+        script: Model { dialect: Dialect::NeutralResponses, tank: CAMPER, drive: ["0.4", "0.5", "0.55"], bulk: 0, extra: 0 },
     };
     let Some(r) = play("neutral-vs-neutral", &a, &b) else { return };
     common(
@@ -392,11 +415,11 @@ fn a_dry_match_between_claude_code_and_the_neutral_harness() {
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let a = Side {
         lane: "api-key/claude", model: "claude-opus-5-5", responses: false, key_env: "ANTHROPIC_API_KEY",
-        script: Model { dialect: Dialect::ClaudeCode, tank: CHARGER, drive: ["0.7", "0.8", "0.85"] },
+        script: Model { dialect: Dialect::ClaudeCode, tank: CHARGER, drive: ["0.7", "0.8", "0.85"], bulk: 0, extra: 0 },
     };
     let b = Side {
         lane: "api-key/neutral-claude", model: "claude-opus-5-5", responses: false, key_env: "ANTHROPIC_API_KEY",
-        script: Model { dialect: Dialect::Neutral, tank: CAMPER, drive: ["0.4", "0.5", "0.55"] },
+        script: Model { dialect: Dialect::Neutral, tank: CAMPER, drive: ["0.4", "0.5", "0.55"], bulk: 0, extra: 0 },
     };
     let Some(r) = play("claude-code-vs-neutral", &a, &b) else { return };
     common(
@@ -405,4 +428,73 @@ fn a_dry_match_between_claude_code_and_the_neutral_harness() {
         ["claude-code:claude-opus-5-5:medium", "bbn-1:claude-opus-5-5:medium"],
     );
     dry_ready("claude-code-vs-neutral");
+}
+
+/// The context a main request reported: input and the cached parts.
+fn context_of(x: &Value) -> u64 {
+    let u = &x["usage"];
+    ["input", "cacheRead", "cacheWrite", "cacheWrite_5m", "cacheWrite_1h"].iter().map(|k| u[k].as_u64().unwrap_or(0)).sum()
+}
+
+/// A whole match in which the conversations grow past the trim line. Every shell command also prints 5,000 characters, and the build has eight more of them (so the ten newest results the trim keeps are not all of the conversation), and
+/// the fakes count tokens by the size of the request (3 tokens a character), so the context is what the harness really sent:
+/// when the trim cuts old results, the next request's count falls. Both protocols, each with its own trim. The check is on
+/// the record (ledger, result, sheet) and on what the model was sent.
+#[test]
+fn a_dry_match_with_a_trim() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let a = Side {
+        lane: "api-key/neutral-claude", model: "claude-opus-5-5", responses: false, key_env: "ANTHROPIC_API_KEY",
+        script: Model { dialect: Dialect::Neutral, tank: CHARGER, drive: ["0.7", "0.8", "0.85"], bulk: 5_000, extra: 8 },
+    };
+    let b = Side {
+        lane: "api-key/neutral-openai", model: "gpt-6.3-astra", responses: true, key_env: "OPENAI_API_KEY",
+        script: Model { dialect: Dialect::NeutralResponses, tank: CAMPER, drive: ["0.4", "0.5", "0.55"], bulk: 5_000, extra: 8 },
+    };
+    let Some(r) = play_with("neutral-with-a-trim", &a, &b, &Opts { tokens_per_char: Some(3.0), usd: [60.0, 40.0] }) else { return };
+    common(
+        &r,
+        ["Battle Bench harness 1", "Battle Bench harness 1"],
+        ["bbn-1:claude-opus-5-5:medium", "bbn-1:gpt-6.3-astra:medium"],
+    );
+    let sheet = read_json(&r.out.join("sheet.json"));
+    let page = std::fs::read_to_string(r.out.join("sheet.html")).unwrap();
+    for (k, side) in ["A", "B"].iter().enumerate() {
+        // the record: trims in the phases' ledgers, none in the build (it never went past the line before its last request)
+        let phases = r.result["sides"][side]["phases"].as_array().unwrap();
+        let trims: Vec<u64> = phases.iter().map(|p| p["ledger"]["trims"]["count"].as_u64().unwrap()).collect();
+        let cut: u64 = phases.iter().map(|p| p["ledger"]["trims"]["results"].as_u64().unwrap()).sum();
+        assert!(trims.iter().sum::<u64>() >= 1, "{side}: no trim ran: {trims:?}");
+        assert!(cut >= 1, "{side}");
+        assert!(phases.iter().all(|p| p["compactions"] == 0), "{side}: the neutral harness never compacts");
+        // the context really crossed the line, and a trim brought the next request down
+        let main: Vec<&Value> = r.fakes[k].iter().filter(|x| x["main"] == true).collect();
+        let ctx: Vec<u64> = main.iter().map(|x| context_of(x)).collect();
+        assert!(ctx.iter().any(|&c| c > 160_000), "{side}: the context never passed the trim line: {ctx:?}");
+        let fell = ctx.windows(2).any(|w| w[0] > 160_000 && w[1] < 135_000);
+        assert!(fell, "{side}: no request after the line came back under the target (120,000, and the estimate's error): {ctx:?}");
+        // a trim that says it reached its target is in the ledger
+        let reached = (0..phases.len()).any(|k2| {
+            let name = if k2 == 0 { "build".to_string() } else { format!("break-{k2}") };
+            jsonl(&r.out.join(format!("sides/{side}/phases/{name}/ledger.jsonl"))).iter().any(|x| x["type"] == "trim" && x["reached"] == true)
+        });
+        assert!(reached, "{side}: no trim reached its target");
+        // what the model was sent: every cut result is a stub in the last request, and every call still has its result
+        let last = &main.last().unwrap()["body"];
+        let sent = if k == 0 { last["messages"].to_string() } else { last["input"].to_string() };
+        assert_eq!(sent.matches("[output removed to save room: ").count() as u64, cut, "{side}: stubs sent against results cut");
+        let (calls, results) = if k == 0 { (sent.matches("\"type\":\"tool_use\"").count(), sent.matches("\"type\":\"tool_result\"").count()) } else { (sent.matches("\"type\":\"function_call\"").count(), sent.matches("\"type\":\"function_call_output\"").count()) };
+        assert_eq!(calls, results, "{side}: a call lost its result");
+        assert!(calls >= 15, "{side}: {calls} calls");
+        if k == 1 {
+            // the reasoning items stayed with their calls
+            assert_eq!(sent.matches("\"type\":\"reasoning\"").count(), calls, "{side}: a reasoning item was lost");
+        }
+        // the sheet counts the trims of each break, and says so in words
+        let n: u64 = sheet["sides"][side]["breaks"].as_array().unwrap().iter().map(|b| b["trims"].as_u64().unwrap_or(0)).sum();
+        assert_eq!(n, trims.iter().sum::<u64>(), "{side}: the sheet's trims");
+    }
+    assert!(page.contains(" trim"), "the sheet says a trim ran");
+    assert!(!page.contains("· no trims</") || page.matches("no trims").count() < page.matches("Context: ").count(), "some phase shows a trim");
+    dry_ready("neutral-with-a-trim");
 }
