@@ -11,9 +11,10 @@
 //      into the side's home before every turn, config()) makes a custom provider of the bridge to the proxy's socket,
 //      with a placeholder bearer. The proxy drops it and puts the real login on the request outside the box;
 //   4. on SIGINT (the runner's cut) sends SIGINT to the codex process inside the box, which ends the turn;
-//   5. prints Codex's JSON events as they come and, before them, one `tool_use` line per command or file change (the
-//      tool log, lanes/README.md), and exits with codex's exit code, or 75 when our side failed, or 1 with a
-//      `host-refused` line when what the side left in home/ refused the config write (the side's own failure).
+//   5. prints Codex's JSON events as they come and, before each completed one, one `tool_use` line per command or file
+//      change, with when it started and ended (the tool log, lanes/README.md; toolLog()), and exits with codex's exit
+//      code, or 75 when our side failed, or 1 with a `host-refused` line when what the side left in home/ refused the
+//      config write (the side's own failure).
 // The session (Codex's thread id) is kept in BB_STATE/session.json and resumed with `codex exec resume`.
 // Settings: the local settings' lanes["<kind>/<name>"] (cli, upstream, login_dir, ...), with BB_CODEX_CLI and
 // BB_CODEX_UPSTREAM over them (tests point the upstream at a fake: unix:/path).
@@ -129,14 +130,41 @@ function unwrap(command) {
     return s;
 }
 
-/** The tool-log lines (lanes/README.md) for one of Codex's events: a command before it runs, a file change when done. */
-function toolLines(e) {
-    const it = e.item || {};
-    if (e.type === 'item.started' && it.type === 'command_execution') return [{ type: 'tool_use', name: 'Bash', input: { command: unwrap(it.command) } }];
-    if (e.type === 'item.completed' && it.type === 'file_change') {
-        return (it.changes || []).map((c) => ({ type: 'tool_use', name: c.kind === 'add' ? 'Write' : 'Edit', input: { file_path: c.path }, ...(it.status === 'failed' ? { is_error: true } : {}) }));
-    }
-    return [];
+/**
+ * The tool log (lanes/README.md) from Codex's events: one `tool_use` line per command or file change, printed when it is
+ * done, with `s` (the ISO time Codex said it started: item.started) and `t` (the time it ended: item.completed). Codex
+ * starts a command while the reply that asked for it is still streaming (seen against the fake, 2026-12-18: the command
+ * ran and ended before the response did), so a call's own time is t - s, and the break story times Codex's calls by
+ * these two, not by the requests (src/breaks.rs `times`). A command the turn's end cut (started, never done) is printed
+ * by end(), with `s` and no `t`: counted, not timed.
+ */
+function toolLog() {
+    const open = new Map(); // item id -> { s, line } (a command's line is made when it starts, as the model wrote it)
+    const fileLines = (it) => (it.changes || []).map((c) => ({ type: 'tool_use', name: c.kind === 'add' ? 'Write' : 'Edit', input: { file_path: c.path } }));
+    return {
+        on(e, now = iso()) {
+            const it = e.item || {};
+            if (it.type !== 'command_execution' && it.type !== 'file_change') return [];
+            if (e.type === 'item.started') {
+                open.set(it.id, { s: now, lines: it.type === 'command_execution' ? [{ type: 'tool_use', name: 'Bash', input: { command: unwrap(it.command) } }] : fileLines(it) });
+                return [];
+            }
+            if (e.type !== 'item.completed') return [];
+            const o = open.get(it.id);
+            open.delete(it.id);
+            // the completed item has the command and the changes as they were done
+            const lines = it.type === 'command_execution' ? [{ type: 'tool_use', name: 'Bash', input: { command: unwrap(it.command) } }] : fileLines(it);
+            const failed = it.type === 'file_change' && it.status === 'failed';
+            return lines.map((l) => Object.assign(l, failed ? { is_error: true } : {}, o ? { s: o.s } : {}, { t: now }));
+        },
+        /** The commands that started and never ended (the turn was cut): their lines, with no `t`. */
+        end() {
+            const out = [];
+            for (const o of open.values()) if (o.lines[0] && o.lines[0].name === 'Bash') out.push(...o.lines.map((l) => Object.assign(l, { s: o.s })));
+            open.clear();
+            return out;
+        },
+    };
 }
 
 /**
@@ -236,20 +264,29 @@ async function turn(login) {
         '--', '/bin/bash', '/opt/lane/codex-inbox.sh', ...codexArgs(resumeId)];
     const child = cp.spawn(E.BB_BOX_EXE, args, { stdio: [fs.openSync(E.BB_PROMPT, 'r'), 'pipe', 'inherit'] });
     note(`codex ${resumeId ? `resume ${resumeId}` : 'started'} (box pid ${child.pid}, ${E.BB_PHASE} ${E.BB_TURN}, effort ${effort})`);
-    let buf = '', failedTurn = null, exit = null;
+    let buf = '', failedTurn = null, exit = null, ended = false;
+    const tools = toolLog();
+    const take = (line) => {
+        let e; try { e = JSON.parse(line); } catch (err) { process.stdout.write(line + '\n'); return; }
+        for (const t of tools.on(e)) process.stdout.write(JSON.stringify(t) + '\n');
+        process.stdout.write(line + '\n');
+        if (e.type === 'thread.started' && e.thread_id) fs.writeFileSync(sessionFile, JSON.stringify({ session_id: e.thread_id }) + '\n');
+        if (e.type === 'turn.failed') failedTurn = (e.error && e.error.message) || 'turn failed';
+    };
     child.stdout.on('data', (d) => {
         buf += d.toString('utf8');
         let i;
-        while ((i = buf.indexOf('\n')) >= 0) {
-            const line = buf.slice(0, i); buf = buf.slice(i + 1);
-            let e; try { e = JSON.parse(line); } catch (err) { process.stdout.write(line + '\n'); continue; }
-            for (const t of toolLines(e)) process.stdout.write(JSON.stringify(t) + '\n');
-            process.stdout.write(line + '\n');
-            if (e.type === 'thread.started' && e.thread_id) fs.writeFileSync(sessionFile, JSON.stringify({ session_id: e.thread_id }) + '\n');
-            if (e.type === 'turn.failed') failedTurn = (e.error && e.error.message) || 'turn failed';
-        }
+        while ((i = buf.indexOf('\n')) >= 0) { take(buf.slice(0, i)); buf = buf.slice(i + 1); }
     });
-    child.on('exit', (code, sig) => { exit = { code: code === null ? 128 : code, sig }; });
+    // the output is all read: a last line with no newline, then the commands the end of the turn cut
+    child.stdout.on('end', () => {
+        if (buf) take(buf);
+        buf = '';
+        for (const t of tools.end()) process.stdout.write(JSON.stringify(t) + '\n');
+        ended = true;
+    });
+    let exitAt = 0;
+    child.on('exit', (code, sig) => { exit = { code: code === null ? 128 : code, sig }; exitAt = Date.now(); });
     let cut = false;
     process.on('SIGINT', () => {
         if (cut) return;
@@ -271,7 +308,7 @@ async function turn(login) {
             off = b.length;
         } catch (e) { /* no ledger yet */ }
         if (proxyExit !== null && !exit) { interrupt(child.pid); return fail(`the proxy stopped (exit ${proxyExit})`); }
-        if (exit) {
+        if (exit && (ended || Date.now() - exitAt > 3000)) { // the output read to its end (a held pipe waits 3 s at most)
             note(`codex exited ${exit.code}${exit.sig ? ` (${exit.sig})` : ''}${failedTurn ? `, turn failed: ${failedTurn.slice(0, 200)}` : ''}`);
             if (!cut && exit.code !== 0 && failedSinceOk) return fail('the provider kept failing and codex gave up');
             return exit.code === 75 ? 1 : exit.code;
@@ -288,4 +325,4 @@ function run(login) {
     });
 }
 
-module.exports = { run, expand, laneCfg, config, effortFor, unwrap, toolLines, FEATURES_OFF };
+module.exports = { run, expand, laneCfg, config, effortFor, unwrap, toolLog, FEATURES_OFF };

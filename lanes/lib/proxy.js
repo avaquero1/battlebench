@@ -196,7 +196,7 @@ const PROTOCOLS = {
         isCount: () => false,
         parseBody: (raw, req) => responses.parseBody(raw, req.headers['content-encoding'], MAX_DECODED),
         badShape: responses.badShape,
-        describe: (j) => ({ effort: (j.reasoning && j.reasoning.effort) || null, thinking: null, maxTokens: j.max_output_tokens || null }),
+        describe: (j) => ({ effort: (j.reasoning && j.reasoning.effort) || null, thinking: null, maxTokens: j.max_output_tokens || null, compaction: responses.isCompaction(j) }),
         refuseBody: responses.refuseBody, sseUsage: responses.sseUsage, jsonUsage: responses.jsonUsage,
         modelHeader: 'openai-model',
     },
@@ -302,8 +302,9 @@ function main() {
             const shape = proto.badShape(j);
             if (shape) { logLine({ id, path: p, status: 400, why: `body: ${shape}` }); return refuse(res, 400, 'invalid_request_error', `the body can't be read: ${shape}`); }
             const count = proto.isCount(p);
-            const { effort, thinking: thinkingSent, maxTokens } = proto.describe(j);
+            const { effort, thinking: thinkingSent, maxTokens, compaction } = proto.describe(j);
             const base = { id, path: p, model: j.model || null, effort, thinking: thinkingSent, maxTokens };
+            if (compaction) base.compaction = true;
             if (fs.existsSync(closedFile)) {
                 const why = fs.readFileSync(closedFile, 'utf8').trim() || 'closed';
                 logLine(Object.assign(base, { status: 400, why: `closed: ${why}` }));
@@ -425,6 +426,7 @@ function main() {
                             if (base.maxTokens) line.maxTokens = base.maxTokens;
                             if (model !== j.model) line.modelSent = j.model;
                             if (reported) line.modelReported = reported; // the model id the response itself gives
+                            if (base.compaction) line.compaction = true; // Codex's own compaction (responses.js isCompaction)
                             if (partial) line.partial = true;
                             if (!Object.keys(tokens).length) line.usage = 'missing'; // its cost is unknown (a lower bound)
                             // a stream cut short (or one with no usage that streamed output): the proxy's guess at its tokens

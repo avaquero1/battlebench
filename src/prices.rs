@@ -89,6 +89,9 @@ pub struct Sum {
     pub trims: u64,
     pub trimmed_results: u64,
     pub trimmed_chars: u64,
+    /// Codex's own compactions: `request` lines the proxy marked `compaction` (lanes/lib/responses.js `isCompaction`;
+    /// `codex exec --json` prints no event for one). The phase row's `compactions` adds them to the lane output's.
+    pub compactions: u64,
     /// `session-tampered` lines: the model changed (or removed) its copy of the session file in the box (what the lane said).
     pub session_tampered: Vec<String>,
     /// `blocked` lines: requests the proxy refused for a tool the lane doesn't give (a provider-side tool, an MCP server, a
@@ -129,6 +132,7 @@ pub fn sum_ledger(text: &str, prices: &Prices, test_price: Option<&Value>) -> Su
         match e["type"].as_str().unwrap_or("") {
             "request" => {
                 s.requests += 1;
+                s.compactions += u64::from(e["compaction"] == true);
                 if e["usage"] == "missing" {
                     s.no_usage += 1;
                 }
@@ -300,5 +304,14 @@ mod tests {
         let none = sum_ledger("{\"type\":\"retry\",\"s\":1}\n", &p, None).json();
         assert_eq!(none["context"], serde_json::json!({"first": null, "last": null, "largest": null, "requests": 0}));
         assert_eq!(none["trims"]["count"], 0);
+    }
+
+    #[test]
+    fn codex_compactions_are_the_marked_requests() {
+        let p = prices();
+        let req = |extra: &str| format!("{{\"type\":\"request\",\"model\":\"gpt-6.3-astra\",\"tokens\":{{\"input\":100,\"output\":5}}{extra}}}\n");
+        let text = format!("{}{}{}{}", req(""), req(",\"compaction\":true"), req(",\"compaction\":false"), req(",\"compaction\":\"true\""));
+        let s = sum_ledger(&text, &p, None);
+        assert_eq!((s.requests, s.compactions), (4, 1), "only a request marked true; it is still a request, priced as one");
     }
 }

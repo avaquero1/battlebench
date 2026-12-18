@@ -21,6 +21,8 @@
 //   reports), "window": true (a plan's usage window: the first time, the fake meter's window empties and the answer is
 //   the 429 the ChatGPT backend gives, `usage_limit_reached`; while the meter has nothing left it stays so, and the
 //   step isn't used up; once the test refills the meter (meterFile "left"), the step is answered).
+// Codex's compaction request (its last input is Codex's compaction prompt) is answered with script.summary, never a step,
+// and logged with compaction: true; script.compactionUsage is its usage.
 // script.byCall (with perModel): the step is the number of main requests so far (one count per model).
 // GET <script.meterPath || /backend-api/wham/usage> answers the plan's meter from meterFile ("left": percent left of the
 // 5-hour window, 100 when unset; "weekLeft").
@@ -159,9 +161,14 @@ const server = http.createServer((req, res) => {
             res.writeHead(401, { 'content-type': 'application/json' });
             return res.end('{"error":{"message":"fake: bad login","type":"invalid_request_error"}}');
         }
-        const main = entry.tools.length > 0 && (!sc.model || j.model === sc.model);
+        // Codex's own compaction (a custom provider: no /responses/compact) is a request like the others whose last input
+        // is its compaction prompt: answered with a summary, and not one of the script's steps
+        const last = (j.input || [])[(j.input || []).length - 1] || {};
+        entry.compaction = last.type === 'message' && last.role === 'user' && (last.content || []).some((c) => /^You are performing a CONTEXT CHECKPOINT COMPACTION/.test(c.text || ''));
+        const main = entry.tools.length > 0 && (!sc.model || j.model === sc.model) && !entry.compaction;
         let step, n = null;
-        if (main) {
+        if (entry.compaction) step = { text: sc.summary || 'Summary: the work so far.', usage: sc.compactionUsage };
+        else if (main) {
             n = sc.byCall ? (sc.perModel ? perModel[j.model] || 0 : mainCalls) : (j.input || []).filter((x) => x.type === 'custom_tool_call' && /^call_fake_/.test(x.call_id || '')).length;
             step = (sc.steps || [])[n] || { text: 'Done.' };
             if (step.window) {
