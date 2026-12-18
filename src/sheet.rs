@@ -1346,7 +1346,7 @@ pub fn render(dir: &Path, replay_link: Option<&str>) -> Result<(String, String, 
 }
 
 /// Writes the sheet of a finished match into `out`: the page (with OFL.txt beside it, and a link in the settings'
-/// `view_links` folder) and its JSON. Returns the two paths.
+/// `view_links` folder when `out` is the views folder) and its JSON. Returns the two paths.
 pub fn write(dir: &Path, out: &Path) -> Result<(PathBuf, PathBuf), String> {
     let d = sheet_data(dir)?;
     let (page_name, json_name) = file_names(&d, dir);
