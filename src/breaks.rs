@@ -829,7 +829,7 @@ pub fn phase(p: &PhaseIn) -> Value {
     let mut contexts: Vec<(f64, u64)> = lines.iter().filter(|v| v["type"] == "request").filter(|v| v["tokens"].is_object()).map(|v| (v["t"].as_str().and_then(parse_iso), crate::diag::request_context(v))).filter(|(q, _)| q.is_none() || mine(*q)).map(|(q, c)| (q.unwrap_or(0.0), c)).collect();
     contexts.sort_by(|a, b| a.0.total_cmp(&b.0));
     let trims = lines.iter().filter(|v| v["type"] == "trim" && mine(v["t"].as_str().and_then(parse_iso))).count();
-    let compactions = text.lines().filter(|l| l.contains("\"compact_boundary\"") || l.contains("\"context_compacted\"")).count();
+    let compactions = crate::diag::compactions(&text);
     let stops = stops(p.dir, p.slot, &phase_name, &ledger, (start, p.until), p.row["paused_s"].as_f64().unwrap_or(0.0));
     let cs = calls(&text);
     let tm = times(&cs, &requests, start, &stops);

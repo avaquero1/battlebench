@@ -429,3 +429,20 @@ fn the_neutral_harness_lines_with_a_time_are_timed_like_claude_codes() {
     let b = &breaks::side(&d, "A", &res)[0];
     assert_eq!((b["times"].as_bool(), b["calls"].as_u64()), (Some(false), Some(2)));
 }
+
+#[test]
+fn a_compaction_is_counted_by_the_lines_own_type_not_by_text_that_quotes_it() {
+    let boundary = json!({"type": "system", "subtype": "compact_boundary", "compact_metadata": {"trigger": "auto"}});
+    // Codex's own compaction item, which a match on two event names alone does not know
+    let codex = json!({"type": "item.completed", "item": {"type": "context_compaction", "id": "item_9"}});
+    // a line that only has the event's name as a value is not a compaction
+    let decoy = json!({"type": "result", "subtype": "success", "result": "compact_boundary"});
+    let tail = assistant("m2", vec![json!({"type": "text", "text": "Done."})]);
+    let first = [assistant("m1", vec![bash("t1", "grep -r compact_boundary .")]), result("t1", "2026-12-17T10:00:06.000Z"), boundary, decoy, tail.clone()];
+    let reqs = ["2026-12-17T10:00:05.000Z", "2026-12-17T10:00:15.000Z"];
+    let res = json!({"sides": {"A": {"phases": [row("break-1", "A", 20.0, 0.1)]}}});
+    let d = one_break("compaction-by-type", &first, &reqs, &[]);
+    assert_eq!(breaks::side(&d, "A", &res)[0]["compactions"], 1, "Claude Code's boundary, not the line that only has its name as a value");
+    let d = one_break("compaction-codex", &[codex, tail], &reqs, &[]);
+    assert_eq!(breaks::side(&d, "A", &res)[0]["compactions"], 1, "Codex's compaction item");
+}
