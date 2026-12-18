@@ -13,6 +13,7 @@ pub mod fmt;
 pub mod gauntlet;
 pub mod geom;
 pub mod ghost;
+pub mod harness;
 pub mod hostfile;
 pub mod house;
 pub mod ladder;

@@ -10,6 +10,8 @@ what="$(awk -v p="$BB_PHASE" -v t="$BB_TURN" '$1 == p && $2 == t { print $3 }' "
 what="${what:-ok}"
 count="$BB_STATE/launches-$BB_PHASE-$BB_TURN"
 n=$(( $(cat "$count" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$count"
+# what a real lane writes about its harness (a wrapper lane, standin-b, has written its own already)
+[ -e "$BB_STATE/lane-info.json" ] || printf '{"cli":"standin","version":"1"}\n' > "$BB_STATE/lane-info.json"
 led() { printf '%s\n' "$1" >> "$BB_LEDGER"; }
 req() { led '{"type":"request","model":"standin","effort":"none","tokens":{"input":2000,"output":400}}'; }
 echo "standin lane: $BB_PHASE $BB_TURN launch $n: $what (resume $BB_RESUME)"
