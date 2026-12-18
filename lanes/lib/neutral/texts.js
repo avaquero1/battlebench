@@ -35,6 +35,9 @@ const ERRORS = {
     cut: (n) => `[... ${n} characters cut ...]`,
 };
 
+/** What the trim leaves in place of an old tool result (design 5.1): the size it had. */
+const STUB = (n) => `[output removed to save room: ${n} characters]`;
+
 /** The tools, as one provider-neutral list: each adapter turns it into its provider's format. */
 const TOOLS = [
     {
@@ -112,6 +115,9 @@ const CAPS = {
     retryBaseS: 2,
     interruptGraceS: 2,          // SIGINT: a request or command still running after this is stopped
     interruptKillS: 1,           // ... with SIGTERM, then SIGKILL this much later
+    trimAbove: 160000,           // the trim (design 5.1) runs before a request when the last one's context passed this many tokens
+    trimTo: 120000,              // ... and cuts old tool results until the next request should be under this many
+    keepResults: 10,             // the newest tool results are never touched
 };
 
-module.exports = { SYSTEM, NUDGE, CONTINUE, NOT_RUN, ENDED, NO_LINES, TOOL_NAMES, ERRORS, TOOLS, CAPS };
+module.exports = { SYSTEM, NUDGE, CONTINUE, NOT_RUN, ENDED, NO_LINES, TOOL_NAMES, ERRORS, STUB, TOOLS, CAPS };

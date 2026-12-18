@@ -8,12 +8,17 @@
 // What it prints (stdout, JSON lines; the lane reads them):
 //   {"type":"tool_use","name":"Bash","input":{...}[, "is_error":true]}   one per tool call, when it is done (lanes/README.md)
 //   {"type":"bbn","event":"message","i":N,"message":{...}}               message N of the session, which the lane keeps
+//   {"type":"bbn","event":"request","n":N,"context":T,"chars":C}        after each answered request: its context in tokens (the provider's
+//                                                                       count; "estimated":true when the stream had none) and the
+//                                                                       conversation's size in characters; the lane keeps the last one
+//   {"type":"bbn","event":"trim","before":T,"after":T,...}              the trim ran (design 5.1; trim.js): the lane writes the ledger's `trim` line
 //   {"type":"bbn","event":"start" | "retry" | "note" | "turn-end", ...}  the harness's own events
 // The session lives outside the box (the lane builds it from the message lines); the file the lane puts in the box
 // (BB_BBN_SESSION) is read once, here, at the start.
 // Exit: 0 when the turn ended (any way in design 1.4), 75 when our side failed (the provider kept failing, the login was
 // refused, the session can't be read), 70 on a bug in the harness.
-// Environment (the lane sets it; none of it is secret): BB_MODEL, BB_EFFORT (the provider's own level), BB_BBN_PROTOCOL (anthropic,
+// Environment (the lane sets it; none of it is secret): BB_BBN_CONTEXT ("TOKENS:CHARS", on a resume: the last request of the
+// turn before, so the trim sees it), BB_MODEL, BB_EFFORT (the provider's own level), BB_BBN_PROTOCOL (anthropic,
 // the default, or responses), BB_RESUME, BB_BBN_BASE (the proxy: http://127.0.0.1:PORT
 // or unix:PATH), BB_BBN_SESSION (default /home/model/.bbn/session.json), BB_BBN_WORK (default /work), BB_BBN_RETRY_S (the
 // first retry's wait, default 2). The prompt is on stdin.
@@ -22,6 +27,7 @@ const { Anthropic } = require('./anthropic');
 const { Responses } = require('./responses');
 const { Tools } = require('./tools');
 const { SYSTEM, NUDGE, CONTINUE, NOT_RUN, ENDED, CAPS } = require('./texts');
+const { trim, sizeOf } = require('./trim');
 const version = require('./version');
 
 const E = process.env;
@@ -51,6 +57,7 @@ async function turn(o) {
     const { tools, api, prompt } = o;
     const messages = o.messages;
     let stopping = false, requests = 0;
+    let last = o.last || null; // the last answered request: { context (tokens), chars }
     const append = (m) => { messages.push(m); emit({ type: 'bbn', event: 'message', i: messages.length - 1, message: m }); };
     o.onInterrupt = () => {
         if (stopping) return;
@@ -70,7 +77,15 @@ async function turn(o) {
         for (let tries = 0; ; tries++) {
             if (stopping) return { kind: 'aborted' };
             requests++;
+            const chars = sizeOf(messages);
             const r = await api.request(messages);
+            if (r.kind === 'ok') {
+                // the context of this request: the provider's count; a stream with none gets an estimate from the last known size
+                const estimated = !Number.isFinite(r.context);
+                const context = estimated ? Math.round(last && last.chars > 0 ? last.context * chars / last.chars : chars / 3.5) : r.context;
+                last = { context, chars };
+                emit(Object.assign({ type: 'bbn', event: 'request', n: requests, context, chars }, estimated ? { estimated: true } : {}));
+            }
             if (r.kind !== 'retry') return r;
             emit({ type: 'bbn', event: 'retry', status: r.status, why: r.why, tries: tries + 1 });
             if (tries >= CAPS.retries) return { kind: 'failed', status: r.status, why: r.why };
@@ -82,6 +97,13 @@ async function turn(o) {
     let noTool = 0, ended = null, code = 0;
     while (!ended) {
         if (stopping) { ended = 'cut'; break; }
+        // the trim (design 5.1): before a request, when the last one's context passed the line. A cut result is a changed
+        // message: the lane keeps the session from these lines, so it has the stubs too.
+        const cut = trim(messages, last);
+        if (cut) {
+            for (const i of cut.changed) emit({ type: 'bbn', event: 'message', i, message: messages[i] });
+            emit({ type: 'bbn', event: 'trim', before: cut.before, after: cut.after, reached: cut.reached, results: cut.results, chars: cut.chars });
+        }
         const r = await ask();
         if (stopping && r.kind !== 'ok') { ended = 'cut'; break; }
         if (r.kind === 'aborted') { ended = 'cut'; break; }
@@ -140,7 +162,10 @@ async function main() {
     const protocol = E.BB_BBN_PROTOCOL || 'anthropic';
     if (!ADAPTERS[protocol]) throw new Error(`bbn: BB_BBN_PROTOCOL ${protocol} is not one of ${Object.keys(ADAPTERS).join(', ')}`);
     const api = new ADAPTERS[protocol]({ base: E.BB_BBN_BASE, model, effort: E.BB_EFFORT, system: SYSTEM });
-    const o = { tools, api, prompt, messages };
+    let last = null;
+    const carried = /^(\d+):(\d+)$/.exec(E.BB_BBN_CONTEXT || '');
+    if (carried && resumed) last = { context: +carried[1], chars: +carried[2] };
+    const o = { tools, api, prompt, messages, last };
     process.on('SIGINT', () => (o.onInterrupt ? o.onInterrupt() : process.exit(0)));
     process.on('SIGTERM', () => (o.onInterrupt ? o.onInterrupt() : process.exit(0)));
     return turn(o);

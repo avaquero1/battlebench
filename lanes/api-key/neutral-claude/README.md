@@ -18,7 +18,7 @@ bridge to the proxy, runs the model's tool calls as plain processes in `/work`, 
 | A turn ends | when the model calls `end_turn`; after two replies in a row with no tool call (the first gets a fixed nudge); at the time or money limit; at the runner's SIGINT; when the provider fails 6 times in a row (2, 4, 8, 16, 32 s apart: the turn is void, exit 75) |
 | Commands | `bash -c` in `/work`, 120 s by default, 600 s at most; output in a file, so `cmd > f 2>&1 &` returns at once; past the time: SIGTERM, then SIGKILL 5 s later, to the whole process group; jobs left running are stopped with the turn |
 | Results | at most 30,000 characters each; past that the middle is cut and the cut is marked |
-| Context | the whole conversation is sent every time. No summary and (in this step) no trim |
+| Context | the whole conversation is sent every time, and never summarised. When a request's context (input + cache read + cache write, from the provider's own usage) passed 160,000 tokens, the next request is sent after the **trim**: the bodies of the oldest tool results become `[output removed to save room: N characters]` until the estimate is under 120,000. The 10 newest results, every user text and every reply of the model are never touched (`lib/neutral/trim.js`; the numbers are `CAPS.trimAbove`, `trimTo`, `keepResults`). Each trim is a `trim` ledger line. The windows of the lane's models are in `lanes/context-windows.json` |
 
 ## What the lane keeps
 
@@ -29,8 +29,14 @@ bridge to the proxy, runs the model's tool calls as plain processes in `/work`, 
   change or a removal by the model is flagged (a `session-tampered` ledger line and a note in `lane.log`) and the file is
   written again from the host's copy.
 - `lane/lane-info.json`: the harness's name, version and hash, the tools, the upstream, where the login came from.
+- `lane/session/context.json`: the last request's context in tokens and the conversation's size in characters then. On a
+  resume the lane gives it to bbn (`BB_BBN_CONTEXT`), so a break's first request is trimmed when the turn before ended past
+  the line.
 - `phases/<phase>/lane.out`: the tool log (`tool_use` lines, one per call, written when the call is done, with `is_error`
-  for a call that failed) and bbn's events (`start`, `retry`, `note`, `turn-end`).
+  for a call that failed) and bbn's events (`start`, `request` with its context, `trim`, `retry`, `note`, `turn-end`).
+- The ledger's `trim` line (`before` and `after` in tokens, the second an estimate: tokens per character of the last
+  request times the characters cut; `reached`: the estimate is under 120,000; `results` and `chars` cut). `result.json`
+  has each phase's `ledger.context` (`first`, `last`, `largest`, `requests`) and `ledger.trims` (`count`, `results`, `chars`).
 
 ## The harness is pinned
 

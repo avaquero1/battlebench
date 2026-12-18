@@ -48,6 +48,10 @@ function body({ model, effort, system, messages, maxTokens = CAPS.maxTokens }) {
 function assemble() {
     let buf = '', stopReason = null, done = false, error = null;
     const blocks = [];
+    const usage = {}; // the prompt's token counts: message_start has them, message_delta may repeat them with their final values
+    const take = (u) => {
+        for (const k of ['input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens']) if (u && Number.isFinite(u[k]) && !(u[k] === 0 && usage[k] > 0)) usage[k] = u[k]; // a 0 later in the stream doesn't erase a count
+    };
     const apply = (e) => {
         switch (e.type) {
         case 'content_block_start': {
@@ -74,7 +78,8 @@ function assemble() {
             } else if (b) b.complete = true;
             break;
         }
-        case 'message_delta': if (e.delta && e.delta.stop_reason) stopReason = e.delta.stop_reason; break;
+        case 'message_start': take(e.message && e.message.usage); break;
+        case 'message_delta': if (e.delta && e.delta.stop_reason) stopReason = e.delta.stop_reason; take(e.usage); break;
         case 'message_stop': done = true; break;
         case 'error': error = e.error || { type: 'api_error', message: 'unknown' }; break;
         default: break;
@@ -103,7 +108,10 @@ function assemble() {
                 else if (b.type === 'redacted_thinking') content.push({ type: 'redacted_thinking', data: b.data });
                 else if (b.type === 'tool_use') { if (b.complete) content.push({ type: 'tool_use', id: b.id, name: b.name, input: b.input }); else dropped++; }
             }
-            return { content, stopReason, done, error, dropped };
+            // the request's context (design 5.1): input + cache read + cache write, null when the stream had no counts
+            const has = Object.keys(usage).length > 0;
+            const context = has ? (usage.input_tokens || 0) + (usage.cache_read_input_tokens || 0) + (usage.cache_creation_input_tokens || 0) : null;
+            return { content, stopReason, done, error, dropped, context };
         },
     };
 }
@@ -121,7 +129,7 @@ class Anthropic {
     abort() { this.wire.abort(); }
 
     /**
-     * One call. Gives { kind: 'ok', content, stopReason, dropped } or { kind: 'retry' | 'refused' | 'limit' | 'closed' |
+     * One call. Gives { kind: 'ok', content, stopReason, dropped, context (tokens, or null) } or { kind: 'retry' | 'refused' | 'limit' | 'closed' |
      * 'login' | 'aborted', status, why }.
      */
     request(messages) {
@@ -137,7 +145,7 @@ class Anthropic {
                     return { kind: own ? 'refused' : 'retry', status: 200, why: `${r.error.type}: ${r.error.message || ''}`.slice(0, 300) };
                 }
                 if (!r.done) return { kind: 'retry', status: 200, why: 'the stream ended before the reply was complete' };
-                return { kind: 'ok', content: r.content, stopReason: r.stopReason, dropped: r.dropped };
+                return { kind: 'ok', content: r.content, stopReason: r.stopReason, dropped: r.dropped, context: r.context };
             },
         });
     }

@@ -43,6 +43,7 @@ const sha = (b) => crypto.createHash('sha256').update(b).digest('hex');
 
 const SESSION_DIR = path.join(STATE, 'session');
 const MESSAGES = path.join(SESSION_DIR, 'messages.jsonl');
+const CONTEXT = path.join(SESSION_DIR, 'context.json'); // the last request's context and the conversation's size then: the trim's input on a resume
 const IN_BOX = '.bbn/session.json';   // under the side's home/
 
 /** The session's messages from the host's file: line i sets message i (a later line for the same i replaces it). */
@@ -55,6 +56,13 @@ function readMessages() {
         if (Number.isInteger(x.i) && x.i >= 0 && x.i <= out.length && x.message) out[x.i] = x.message;
     }
     return out;
+}
+/** The last request of the turn before ({ context, chars }), or null. */
+function readContext() {
+    try {
+        const j = JSON.parse(fs.readFileSync(CONTEXT, 'utf8'));
+        return Number.isInteger(j.context) && Number.isInteger(j.chars) && j.context >= 0 && j.chars > 0 ? { context: j.context, chars: j.chars } : null;
+    } catch (e) { return null; }
 }
 const sessionText = (messages) => JSON.stringify({ format: 'bbn-session/1', messages }) + '\n';
 
@@ -137,7 +145,8 @@ async function turn(login) {
     fs.mkdirSync(SESSION_DIR, { recursive: true });
     let messages = [], put = null; // put: what was written into the box for this turn
     if (E.BB_RESUME === '1') messages = readMessages();
-    else fs.rmSync(MESSAGES, { force: true });
+    else { fs.rmSync(MESSAGES, { force: true }); fs.rmSync(CONTEXT, { force: true }); }
+    const lastCtx = messages.length ? readContext() : null;
     try {
         if (messages.length) { put = sessionText(messages); writeHostFile(home, IN_BOX, put); }
         else { try { fs.rmSync(path.join(home, IN_BOX), { force: true }); } catch (e) { /* none */ } }
@@ -149,7 +158,7 @@ async function turn(login) {
     }, null, 1) + '\n');
 
     const boxEnv = [`BB_MODEL=${E.BB_MODEL}`, `BB_BBN_PROTOCOL=${lane.protocol || 'anthropic'}`, `BB_RESUME=${resumed ? 1 : 0}`, `BB_BBN_BASE=http://127.0.0.1:${lane.bridgePort}`, `BB_BRIDGE_PORT=${lane.bridgePort}`,
-        ...(ef.sent ? [`BB_EFFORT=${ef.sent}`] : []), ...(E.BB_BBN_RETRY_S ? [`BB_BBN_RETRY_S=${E.BB_BBN_RETRY_S}`] : []), ...login.boxEnv].flatMap((kv) => ['--env', kv]);
+        ...(ef.sent ? [`BB_EFFORT=${ef.sent}`] : []), ...(lastCtx ? [`BB_BBN_CONTEXT=${lastCtx.context}:${lastCtx.chars}`] : []), ...(E.BB_BBN_RETRY_S ? [`BB_BBN_RETRY_S=${E.BB_BBN_RETRY_S}`] : []), ...login.boxEnv].flatMap((kv) => ['--env', kv]);
     const args = ['box', E.BB_SIDE, '--ro-at', sockDir, '/run/proxy', '--ro-at', path.join(LIB, 'box'), '/opt/lane', '--ro-at', path.join(LIB, 'neutral'), '/opt/bbn',
         ...boxEnv, '--', '/bin/bash', '/opt/lane/bbn-inbox.sh'];
     const child = cp.spawn(E.BB_BOX_EXE, args, { stdio: [fs.openSync(E.BB_PROMPT, 'r'), 'pipe', 'inherit'] });
@@ -166,6 +175,11 @@ async function turn(login) {
         }
         process.stdout.write(l + '\n');
         if (e.type !== 'bbn') return;
+        if (e.event === 'request' && Number.isInteger(e.context) && Number.isInteger(e.chars)) {
+            try { fs.writeFileSync(CONTEXT, JSON.stringify({ context: e.context, chars: e.chars }) + '\n'); } catch (err) { /* the next resume has no carried context */ }
+        }
+        // the trim's line in the ledger (the runner and the sheet count it per phase by its time)
+        if (e.event === 'trim') ledger({ type: 'trim', before: e.before, after: e.after, reached: e.reached, results: e.results, chars: e.chars });
         if (e.event === 'turn-end') turnEnd = e;
         if (e.event === 'crash') crash = e.message;
         if (e.event === 'note') notes.push(e.what);
