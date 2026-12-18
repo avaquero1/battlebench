@@ -25,7 +25,16 @@ other than the side's: every Claude Code lane runs one model per side, the CLI's
 in `claude-turn.js`). Each `request` line also has the model the response reports (`modelReported`), the
 `max_tokens` sent and, when the provider counts them apart, the `thinking` tokens. A `request` line with no token counts
 (a stream cut before its usage came, a failed stream) has `"usage": "missing"`: its cost is unknown, so the runner
-counts these (`no_usage`) and flags the side's cost as a lower bound in `result.json`. An error inside a 200 stream
+counts these (`no_usage`) and flags the side's cost as a lower bound in `result.json`. A stream cut short (`partial`:
+the client left, the upstream broke, the proxy was stopped), or one with no usage that streamed output, also has
+`estimate`: the proxy's guess at its tokens (`lanes/lib/prices.js` `estimate`: the prompt it counted, else the phase's
+last counted prompt, else the body's bytes / 4; the output the larger of the counted one and the streamed text / 4,
+hidden reasoning not included). The money limit (proxy and runner) counts the counted cost plus what the estimates add;
+`result.json` gives a side's `estimate_usd` beside its counted `usd`, with a flag. Requests sent together reserve money
+while in flight (their estimated prompt and 8,000 output tokens, or their own smaller cap): while the spent money and
+the others' reservations reach the limit, the proxy holds a new request unanswered, then forwards or refuses it once
+they end (`proxy.log` has `held` and `unheld`). At SIGTERM, SIGINT or SIGHUP the proxy writes the line of every request
+still in flight before it exits. An error inside a 200 stream
 (`response.failed`, an SSE `error`) is the provider failing, an `upstream-error` line with status 200 after the request
 line, unless it is the request's own (its context too long, its prompt refused); a 401 or 403 is the upstream refusing
 the benchmark's login, an `infra` line. A body the proxy can't read (over 32 MB, or 64 MB once decompressed, not JSON,

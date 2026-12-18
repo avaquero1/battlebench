@@ -17,7 +17,10 @@
 //     MCP servers and containers, and any client tool that isn't on the lane's list. That is our configuration failing,
 //     so it also writes an `infra` line (the turn is void).
 //   - Refuses requests for a model with no price row and, past the phase's money limit (the ledger priced with the price
-//     file >= --limit-usd), every request: a `limit` line.
+//     file, its estimates included, >= --limit-usd), every request: a `limit` line.
+//   - Requests sent together: each one forwarded reserves money until its line is written (its prompt as estimated,
+//     and RESERVE_OUTPUT of output or its own cap when smaller, prices.js). While what is spent and what the others in flight reserve
+//     reaches the limit, a new request is held, unanswered, and goes on (or is refused) once they end. Logged only.
 //   - Refuses every request while control/closed exists (the runner ended the turn): its text is the reason.
 //   - Counts each response's tokens (the stream's message_start and message_delta usage, or a JSON body's usage) and
 //     appends a `request` line to the lane's ledger: the runner prices it (src/prices.rs; prices.js here is the same).
@@ -33,7 +36,10 @@
 //     reports (modelReported), and the thinking tokens
 //     when the provider counts them apart (usage.output_tokens_details.thinking_tokens; they are in `output` too).
 //     A request line with no token counts at all (a stream cut before its usage came, a failed stream) has
-//     `usage: "missing"`: its cost is unknown, so the phase's cost is a lower bound.
+//     `usage: "missing"`: its cost is unknown, so the phase's cost is a lower bound. A stream cut short (`partial`),
+//     or one with no usage that streamed output, also has `estimate`: the proxy's guess at its tokens (prices.js
+//     estimate). The money limit counts it; the runner reports it beside the counted cost.
+//   - At SIGTERM/SIGINT/SIGHUP, every request still in flight writes its line (partial, with its estimate) first.
 //   - A body it can't read (over MAX_BODY, not JSON, a shape the checks don't expect) gets a 400 or 413 and nothing in
 //     the ledger: the box can send any bytes to its proxy, and none of them may stop the proxy or void the turn.
 //
@@ -63,6 +69,8 @@ const responses = require('./responses');
 const MAX_BODY = 32 * 1024 * 1024;
 const MAX_DECODED = 64 * 1024 * 1024;
 /** Errors inside a 200 stream that are the request's own, not the provider failing (OpenAI codes, Anthropic types). */
+/** How often a request held by the money reservations is looked at again (ms). */
+const HOLD_POLL_MS = 200;
 const OWN_ERRORS = new Set(['context_length_exceeded', 'invalid_prompt', 'invalid_request_error']);
 const isObj = (x) => !!x && typeof x === 'object' && !Array.isArray(x);
 
@@ -146,9 +154,10 @@ function thinkingOf(u, prev = null) {
     return typeof n === 'number' ? n : prev;
 }
 
-/** Reads an SSE stream chunk by chunk and keeps the usage it carries (and an `error` event, if one comes). */
+/** Reads an SSE stream chunk by chunk and keeps the usage it carries (and an `error` event, if one comes). `seen` counts
+ * the characters of the content deltas (text, thinking, tool input): a cut stream's output is estimated from them. */
 function sseUsage() {
-    let buf = '', tokens = {}, stop = null, model = null, error = null, thinking = null;
+    let buf = '', tokens = {}, stop = null, model = null, error = null, thinking = null, seen = 0;
     return {
         push(chunk) {
             buf += chunk;
@@ -159,10 +168,11 @@ function sseUsage() {
                 let e; try { e = JSON.parse(line.slice(5).trim()); } catch (err) { continue; }
                 if (e.type === 'message_start' && e.message) { tokens = tokensOf(e.message.usage, tokens); model = e.message.model || model; thinking = thinkingOf(e.message.usage, thinking); }
                 else if (e.type === 'message_delta') { tokens = tokensOf(e.usage, tokens); thinking = thinkingOf(e.usage, thinking); if (e.delta && e.delta.stop_reason) stop = e.delta.stop_reason; }
+                else if (e.type === 'content_block_delta' && e.delta) { for (const k of ['text', 'thinking', 'partial_json']) if (typeof e.delta[k] === 'string') seen += e.delta[k].length; }
                 else if (e.type === 'error') error = e;
             }
         },
-        get: () => ({ tokens, stop, model, error, thinking }),
+        get: () => ({ tokens, stop, model, error, thinking, seen }),
     };
 }
 
@@ -245,7 +255,12 @@ function main() {
     const allowed = o.tools ? o.tools.split(',') : null;
     const up = upstreamOf(o.upstream);
     const closedFile = path.join(o.control, 'closed');
-    const spent = () => prices.sumLedger(fs.readFileSync(o.ledger, 'utf8'), (m) => prices.row(P, m)).usd;
+    // The ledger's sum: its counted dollars, what the estimates of cut requests add (estimateUsd), the last counted prompt.
+    const ledgerSum = () => prices.sumLedger(fs.readFileSync(o.ledger, 'utf8'), (m) => prices.row(P, m));
+    // The requests forwarded whose ledger line isn't written yet: id -> {usd: what it reserves of the money limit,
+    // cut(): write its line now (at shutdown)}.
+    const flights = new Map();
+    const reservedBy = (but) => { let usd = 0; for (const [k, f] of flights) if (k !== but) usd += f.usd; return usd; };
     let failedAt = null, limitWritten = false, n = 0;
 
     const refuse = (res, status, type, message) => {
@@ -309,103 +324,147 @@ function main() {
                 ledger({ type: 'infra', what: `a request for ${j.model}, which has no price row (design 7.1)` });
                 return refuse(res, 400, 'invalid_request_error', `no price row for ${j.model}`);
             }
-            if (!count) {
-                const usd = spent();
-                if (usd >= limitUsd) {
-                    logLine(Object.assign(base, { status: 400, why: `limit: $${usd.toFixed(4)} of $${limitUsd}` }));
-                    if (!limitWritten) { ledger({ type: 'limit', what: 'money', usd, limit: limitUsd }); limitWritten = true; }
-                    return refuse(res, 400, 'invalid_request_error', `this phase's money limit is used up ($${usd.toFixed(2)} of $${limitUsd})`);
+            let gone = false;
+            res.on('close', () => { gone = true; });
+            // The money check. Spent is the ledger's counted dollars plus its estimates. Requests sent together: while the
+            // ones in flight reserve enough to reach the limit, a request is held here (no answer yet) and looked at again
+            // every HOLD_POLL_MS, until they end; then it goes on, or the limit refuses it.
+            const admit = (heldSince) => guarded(id, p, res, () => {
+                if (gone) return logLine(Object.assign({}, base, { status: 499, why: 'the client left while the request was held' }));
+                if (heldSince && fs.existsSync(closedFile)) {
+                    const why = fs.readFileSync(closedFile, 'utf8').trim() || 'closed';
+                    logLine(Object.assign({}, base, { status: 400, why: `closed: ${why}` }));
+                    return refuse(res, 400, 'invalid_request_error', `the benchmark stopped requests for this turn: ${why}`);
                 }
-                if (failedAt !== null) { ledger({ type: 'retry', s: Math.round((t0 - failedAt) / 100) / 10 }); failedAt = null; }
-            }
-            // The forwarded headers: the CLI's own, minus any login and hop-by-hop headers, plus the plan's login.
-            const h = {};
-            for (const [k, v] of Object.entries(req.headers)) {
-                if (['host', 'authorization', 'x-api-key', 'connection', 'keep-alive', 'proxy-authorization', 'proxy-connection', 'transfer-encoding', 'content-length', 'accept-encoding', 'te', 'upgrade'].includes(k)) continue;
-                h[k] = v;
-            }
-            let login = token;
-            if (dynamic) {
-                try { login = auth.read(o.tokenFile); } catch (e) {
-                    logLine(Object.assign(base, { status: 500, why: `the login can't be read: ${e.message}` }));
-                    ledger({ type: 'infra', what: `the benchmark login can't be read: ${e.message}` });
-                    return refuse(res, 500, 'api_error', "the benchmark login can't be read");
-                }
-            }
-            auth.apply(h, login);
-            h['accept-encoding'] = 'identity';
-            h['content-length'] = raw.length;
-            if (!up.socketPath) h.host = up.host;
-            const ureq = up.mod.request({ socketPath: up.socketPath, host: up.host, port: up.port, method: 'POST', path: up.base + req.url, headers: h }, (ures) => {
-                const st = ures.statusCode;
-                const rh = Object.assign({}, ures.headers);
-                delete rh.connection; delete rh['transfer-encoding'];
-                res.writeHead(st, rh);
-                const isSse = /text\/event-stream/.test(ures.headers['content-type'] || '');
-                const sse = proto.sseUsage();
-                const body = [];
-                let done = false;
-                const finish = (partial) => guarded(id, p, null, () => {
-                    if (done) return; done = true;
-                    const ms = Date.now() - t0;
-                    if (count) { logLine(Object.assign(base, { status: st, ms, count: true })); return; }
-                    let errBody = null;
-                    if (st !== 200) { try { errBody = JSON.parse(Buffer.concat(body).toString('utf8')); } catch (e) { /* not json */ } }
-                    const sseErr = isSse ? sse.get().error : null;
-                    const planLimit = (status, err) => {
-                        const pl = auth.planLimit ? auth.planLimit(status, ures.headers, err) : null;
-                        if (!pl) return false;
-                        const reset = pl.reset_unix || null;
-                        const pline = { type: 'plan-limit', status, reset: reset ? new Date(reset * 1000).toISOString() : null, reset_unix: reset, claim: pl.claim || null };
-                        if (pl.hold) Object.assign(pline, { hold: true, code: pl.code || null, why: pl.why || null });
-                        ledger(pline);
-                        logLine(Object.assign(base, { status, ms, why: `plan window${pl.code ? ` (${pl.code})` : ''}` }));
-                        return true;
-                    };
-                    if (st === 200) {
-                        let tokens = {}, thinking = null, reported = null;
-                        if (isSse) ({ tokens, thinking, model: reported } = sse.get());
-                        else { try { ({ tokens, thinking, model: reported } = proto.jsonUsage(JSON.parse(Buffer.concat(body).toString('utf8')))); } catch (e) { /* no usage */ } }
-                        if (proto.modelHeader && ures.headers[proto.modelHeader]) reported = ures.headers[proto.modelHeader];
-                        if (sseErr && !Object.keys(tokens).some((k) => tokens[k]) && planLimit(st, sseErr)) return;
-                        const line = { type: 'request', model, effort: effort || 'none', tokens };
-                        if (base.thinking) line.thinkingSent = base.thinking;
-                        if (thinking !== null) line.thinking = thinking;
-                        if (base.maxTokens) line.maxTokens = base.maxTokens;
-                        if (model !== j.model) line.modelSent = j.model;
-                        if (reported) line.modelReported = reported; // the model id the response itself gives
-                        if (partial) line.partial = true;
-                        if (!Object.keys(tokens).length) line.usage = 'missing'; // its cost is unknown (a lower bound)
-                        if (sseErr) line.streamError = ((sseErr.error && sseErr.error.message) || '').slice(0, 200);
-                        ledger(line);
-                        const kind = sseErr && sseErr.error ? sseErr.error.code || sseErr.error.type || null : null;
-                        if (sseErr && !OWN_ERRORS.has(kind)) {
-                            failedAt = failedAt === null ? t0 : failedAt;
-                            ledger({ type: 'upstream-error', status: st, code: kind, what: line.streamError || null });
-                        }
-                        if (isSse && sse.get().stop === 'max_tokens') ledger({ type: 'max-tokens', maxTokens: base.maxTokens || null, thinking });
-                        if (isSse && sse.get().stop === 'refusal') ledger({ type: 'refused', why: 'the provider stopped a reply with stop_reason "refusal"' });
-                        logLine(Object.assign(base, { status: st, ms, tokens, partial: !!partial }));
-                        return;
+                let sum = null;
+                if (!count) {
+                    sum = ledgerSum();
+                    const usd = sum.usd + sum.estimateUsd;
+                    if (usd >= limitUsd) {
+                        logLine(Object.assign({}, base, { status: 400, why: `limit: $${usd.toFixed(4)} of $${limitUsd}` }));
+                        if (!limitWritten) { ledger({ type: 'limit', what: 'money', usd, limit: limitUsd }); limitWritten = true; }
+                        return refuse(res, 400, 'invalid_request_error', `this phase's money limit is used up ($${usd.toFixed(2)} of $${limitUsd})`);
                     }
-                    if (planLimit(st, errBody)) return;
-                    const msg = String((errBody && ((errBody.error && errBody.error.message) || (errBody.base_resp && errBody.base_resp.status_msg))) || '');
-                    if (st === 429 || st === 529 || st >= 500) { failedAt = failedAt === null ? t0 : failedAt; ledger({ type: 'upstream-error', status: st }); }
-                    if (st === 401 || st === 403) ledger({ type: 'infra', what: `the upstream refused the benchmark's login (${st}${msg ? `: ${msg.slice(0, 120)}` : ''})` });
-                    logLine(Object.assign(base, { status: st, ms, error: msg.slice(0, 300) }));
+                    const held = reservedBy(id);
+                    if (usd + held >= limitUsd) {
+                        if (!heldSince) logLine(Object.assign({}, base, { status: 'held', why: `$${usd.toFixed(4)} spent and $${held.toFixed(4)} reserved by requests in flight, of $${limitUsd}` }));
+                        return setTimeout(() => admit(heldSince || Date.now()), HOLD_POLL_MS);
+                    }
+                    if (heldSince) logLine(Object.assign({}, base, { status: 'unheld', ms: Date.now() - heldSince }));
+                    if (failedAt !== null) { ledger({ type: 'retry', s: Math.round((t0 - failedAt) / 100) / 10 }); failedAt = null; }
+                }
+                forward(sum);
+            });
+            const forward = (sum) => {
+                // The forwarded headers: the CLI's own, minus any login and hop-by-hop headers, plus the plan's login.
+                const h = {};
+                for (const [k, v] of Object.entries(req.headers)) {
+                    if (['host', 'authorization', 'x-api-key', 'connection', 'keep-alive', 'proxy-authorization', 'proxy-connection', 'transfer-encoding', 'content-length', 'accept-encoding', 'te', 'upgrade'].includes(k)) continue;
+                    h[k] = v;
+                }
+                let login = token;
+                if (dynamic) {
+                    try { login = auth.read(o.tokenFile); } catch (e) {
+                        logLine(Object.assign(base, { status: 500, why: `the login can't be read: ${e.message}` }));
+                        ledger({ type: 'infra', what: `the benchmark login can't be read: ${e.message}` });
+                        return refuse(res, 500, 'api_error', "the benchmark login can't be read");
+                    }
+                }
+                auth.apply(h, login);
+                h['accept-encoding'] = 'identity';
+                h['content-length'] = raw.length;
+                if (!up.socketPath) h.host = up.host;
+                // From here the provider may charge: the request holds a reservation (its prompt as estimated, and
+                // RESERVE_OUTPUT of output, or its own cap when smaller) until its line is in the ledger.
+                const lastPrompt = sum && sum.lastPrompt;
+                let done = false;
+                if (!count) {
+                    const reserve = prices.estimate({ lastPrompt, bodyBytes: raw.length, output: Math.min(base.maxTokens || prices.RESERVE_OUTPUT, prices.RESERVE_OUTPUT) });
+                    flights.set(id, { usd: prices.priceRequest(prices.row(P, model), reserve).usd, cut: () => {
+                        // no answer has come yet: the prompt as estimated, no output
+                        if (done) return; done = true; flights.delete(id);
+                        ledger({ type: 'request', model, effort: effort || 'none', tokens: {}, partial: true, usage: 'missing', estimate: prices.estimate({ lastPrompt, bodyBytes: raw.length }) });
+                    } });
+                }
+                const ureq = up.mod.request({ socketPath: up.socketPath, host: up.host, port: up.port, method: 'POST', path: up.base + req.url, headers: h }, (ures) => {
+                    const st = ures.statusCode;
+                    const rh = Object.assign({}, ures.headers);
+                    delete rh.connection; delete rh['transfer-encoding'];
+                    res.writeHead(st, rh);
+                    const isSse = /text\/event-stream/.test(ures.headers['content-type'] || '');
+                    const sse = proto.sseUsage();
+                    const body = [];
+                    const finish = (partial) => guarded(id, p, null, () => {
+                        if (done) return; done = true; flights.delete(id);
+                        const ms = Date.now() - t0;
+                        if (count) { logLine(Object.assign(base, { status: st, ms, count: true })); return; }
+                        let errBody = null;
+                        if (st !== 200) { try { errBody = JSON.parse(Buffer.concat(body).toString('utf8')); } catch (e) { /* not json */ } }
+                        const sseErr = isSse ? sse.get().error : null;
+                        const planLimit = (status, err) => {
+                            const pl = auth.planLimit ? auth.planLimit(status, ures.headers, err) : null;
+                            if (!pl) return false;
+                            const reset = pl.reset_unix || null;
+                            const pline = { type: 'plan-limit', status, reset: reset ? new Date(reset * 1000).toISOString() : null, reset_unix: reset, claim: pl.claim || null };
+                            if (pl.hold) Object.assign(pline, { hold: true, code: pl.code || null, why: pl.why || null });
+                            ledger(pline);
+                            logLine(Object.assign(base, { status, ms, why: `plan window${pl.code ? ` (${pl.code})` : ''}` }));
+                            return true;
+                        };
+                        if (st === 200) {
+                            let tokens = {}, thinking = null, reported = null;
+                            if (isSse) ({ tokens, thinking, model: reported } = sse.get());
+                            else { try { ({ tokens, thinking, model: reported } = proto.jsonUsage(JSON.parse(Buffer.concat(body).toString('utf8')))); } catch (e) { /* no usage */ } }
+                            if (proto.modelHeader && ures.headers[proto.modelHeader]) reported = ures.headers[proto.modelHeader];
+                            if (sseErr && !Object.keys(tokens).some((k) => tokens[k]) && planLimit(st, sseErr)) return;
+                            const line = { type: 'request', model, effort: effort || 'none', tokens };
+                            if (base.thinking) line.thinkingSent = base.thinking;
+                            if (thinking !== null) line.thinking = thinking;
+                            if (base.maxTokens) line.maxTokens = base.maxTokens;
+                            if (model !== j.model) line.modelSent = j.model;
+                            if (reported) line.modelReported = reported; // the model id the response itself gives
+                            if (partial) line.partial = true;
+                            if (!Object.keys(tokens).length) line.usage = 'missing'; // its cost is unknown (a lower bound)
+                            // a stream cut short (or one with no usage that streamed output): the proxy's guess at its tokens
+                            const seen = isSse ? sse.get().seen : 0;
+                            if (partial || (line.usage && seen > 0)) {
+                                const est = prices.estimate({ counted: tokens, lastPrompt, bodyBytes: raw.length, seenChars: seen });
+                                if (Object.keys(est).some((k) => (est[k] || 0) > (tokens[k] || 0))) line.estimate = est;
+                            }
+                            if (sseErr) line.streamError = ((sseErr.error && sseErr.error.message) || '').slice(0, 200);
+                            ledger(line);
+                            const kind = sseErr && sseErr.error ? sseErr.error.code || sseErr.error.type || null : null;
+                            if (sseErr && !OWN_ERRORS.has(kind)) {
+                                failedAt = failedAt === null ? t0 : failedAt;
+                                ledger({ type: 'upstream-error', status: st, code: kind, what: line.streamError || null });
+                            }
+                            if (isSse && sse.get().stop === 'max_tokens') ledger({ type: 'max-tokens', maxTokens: base.maxTokens || null, thinking });
+                            if (isSse && sse.get().stop === 'refusal') ledger({ type: 'refused', why: 'the provider stopped a reply with stop_reason "refusal"' });
+                            logLine(Object.assign(base, { status: st, ms, tokens, partial: !!partial }));
+                            return;
+                        }
+                        if (planLimit(st, errBody)) return;
+                        const msg = String((errBody && ((errBody.error && errBody.error.message) || (errBody.base_resp && errBody.base_resp.status_msg))) || '');
+                        if (st === 429 || st === 529 || st >= 500) { failedAt = failedAt === null ? t0 : failedAt; ledger({ type: 'upstream-error', status: st }); }
+                        if (st === 401 || st === 403) ledger({ type: 'infra', what: `the upstream refused the benchmark's login (${st}${msg ? `: ${msg.slice(0, 120)}` : ''})` });
+                        logLine(Object.assign(base, { status: st, ms, error: msg.slice(0, 300) }));
+                    });
+                    ures.on('data', (d) => { if (isSse) sse.push(d.toString('utf8')); else body.push(d); res.write(d); });
+                    ures.on('end', () => { finish(false); res.end(); }); // the ledger line first, then the reply
+                    ures.on('error', () => finish(true));
+                    res.on('close', () => { if (!res.writableFinished) { ures.destroy(); finish(true); } });
+                    if (flights.has(id)) flights.get(id).cut = () => finish(true);
                 });
-                ures.on('data', (d) => { if (isSse) sse.push(d.toString('utf8')); else body.push(d); res.write(d); });
-                ures.on('end', () => { finish(false); res.end(); }); // the ledger line first, then the reply
-                ures.on('error', () => finish(true));
-                res.on('close', () => { if (!res.writableFinished) { ures.destroy(); finish(true); } });
-            });
-            ureq.on('error', (e) => {
-                if (!count) { failedAt = failedAt === null ? t0 : failedAt; ledger({ type: 'upstream-error', status: 0, what: e.code || 'connect' }); }
-                logLine(Object.assign(base, { status: 502, why: `upstream: ${e.code || e.message}` }));
-                if (!res.headersSent) refuse(res, 502, 'api_error', `upstream unreachable (${e.code || 'error'})`);
-                else res.destroy();
-            });
-            ureq.end(raw);
+                ureq.on('error', (e) => {
+                    if (!done) { done = true; flights.delete(id); }
+                    if (!count) { failedAt = failedAt === null ? t0 : failedAt; ledger({ type: 'upstream-error', status: 0, what: e.code || 'connect' }); }
+                    logLine(Object.assign(base, { status: 502, why: `upstream: ${e.code || e.message}` }));
+                    if (!res.headersSent) refuse(res, 502, 'api_error', `upstream unreachable (${e.code || 'error'})`);
+                    else res.destroy();
+                });
+                ureq.end(raw);
+            };
+            admit(null);
         }));
     });
     try { fs.unlinkSync(o.listen); } catch (e) { /* none */ }
@@ -424,7 +483,11 @@ function main() {
         logLine({ event: 'up', upstream: up.socketPath ? 'unix socket (test)' : up.host, tokenSha256: tokenSha, limitUsd, tools: allowed });
         console.log('ready');
     });
-    for (const s of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(s, () => { server.close(); process.exit(0); });
+    // A request still in flight writes its line first (what came of it, and the estimate), so no charge is lost.
+    for (const s of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(s, () => {
+        for (const f of [...flights.values()]) { try { f.cut(); } catch (e) { /* the exit goes on */ } }
+        server.close(); process.exit(0);
+    });
 }
 
 if (require.main === module) main();

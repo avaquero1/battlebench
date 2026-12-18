@@ -932,7 +932,7 @@ impl Runner {
             "phase": if t.kind == Kind::Retry { format!("{} (load-check retry)", t.phase) } else { t.phase.clone() },
             "time_used_s": (self.running_s(t) * 10.0).round() / 10.0,
             "time_limit_s": t.limit_s,
-            "money_used_usd": (t.sum.usd * 1e4).round() / 1e4,
+            "money_used_usd": (t.sum.spent() * 1e4).round() / 1e4,
             "money_limit_usd": t.limit_usd,
         })
     }
@@ -1046,7 +1046,7 @@ impl Runner {
                 self.pauses += 1;
                 self.pause(t, "a provider usage limit (the lane's proxy saw it)");
             }
-        } else if t.sum.limit || t.sum.usd >= t.limit_usd {
+        } else if t.sum.limit || t.sum.spent() >= t.limit_usd {
             self.cut(t, "money");
         } else if self.running_s(t) >= t.limit_s {
             self.cut(t, "time");
@@ -1186,7 +1186,7 @@ impl Runner {
             // the turn ended (0 when it stayed under).
             "over": {
                 "time_s": ((t.used_s - t.limit_s).max(0.0) * 10.0).round() / 10.0,
-                "usd": ((t.sum.usd - t.limit_usd).max(0.0) * 1e4).round() / 1e4,
+                "usd": ((t.sum.spent() - t.limit_usd).max(0.0) * 1e4).round() / 1e4,
             },
             "launches": t.launches,
             "voids": t.voids,
@@ -1781,11 +1781,16 @@ impl Runner {
         let windows = self.window_shares();
         for (i, s) in self.sides.iter().enumerate() {
             // a retry shares its phase's ledger, so money is counted once a phase (its last row has the total)
-            let mut by_phase: BTreeMap<String, (f64, u64)> = BTreeMap::new();
+            let mut by_phase: BTreeMap<String, (f64, u64, f64, u64)> = BTreeMap::new();
             for p in &s.phases {
-                by_phase.insert(p["phase"].as_str().unwrap_or("").into(), (p["ledger"]["usd"].as_f64().unwrap_or(0.0), p["ledger"]["no_usage"].as_u64().unwrap_or(0)));
+                let l = &p["ledger"];
+                let n = |k: &str| l[k].as_u64().unwrap_or(0);
+                by_phase.insert(p["phase"].as_str().unwrap_or("").into(), (l["usd"].as_f64().unwrap_or(0.0), n("no_usage"), l["estimate_usd"].as_f64().unwrap_or(0.0), n("estimated")));
             }
             let usd: f64 = by_phase.values().map(|v| v.0).sum::<f64>() + 0.0;
+            // requests cut short that the proxy estimated: what their estimates add to the counted cost
+            let estimate_usd: f64 = by_phase.values().map(|v| v.2).sum::<f64>() + 0.0;
+            let estimated: u64 = by_phase.values().map(|v| v.3).sum();
             // a phase's last row has its whole ledger: a session the model edited in the box (the neutral harness puts the host's copy back)
             let mut tampered: Vec<(String, Vec<String>)> = vec![];
             for p in &s.phases {
@@ -1811,6 +1816,13 @@ impl Runner {
             if no_usage > 0 {
                 flags.push(format!("{no_usage} request{} without token counts: the cost is a lower bound", if no_usage == 1 { "" } else { "s" }));
             }
+            if estimated > 0 {
+                flags.push(format!(
+                    "{estimated} request{} cut short: about ${:.4} more than counted, by the proxy's estimate",
+                    if estimated == 1 { "" } else { "s" },
+                    (estimate_usd * 1e4).round() / 1e4
+                ));
+            }
             let secs: f64 = s.phases.iter().map(|p| p["time_s"].as_f64().unwrap_or(0.0)).sum::<f64>() + 0.0;
             sides.insert(SIDE_NAMES[i].into(), json!({
                 "spec": spec,
@@ -1820,6 +1832,7 @@ impl Runner {
                 "time_s": (secs * 10.0).round() / 10.0,
                 "flags": flags,
                 "no_usage": no_usage,
+                "estimate_usd": (estimate_usd * 1e4).round() / 1e4,
                 "window": windows[i],
                 "phases": s.phases,
                 "scripts": s.scripts,

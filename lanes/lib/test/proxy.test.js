@@ -13,6 +13,31 @@ const sockets = require('../sock');
 const prices = require('../prices');
 const { TMP, P, HAIKU, TOKEN, TOKEN_FILE, TOKEN_SHA, startFake, startProxy, readJsonl, call, tool, msg, tokenHits } = require('./helpers');
 
+test('proxy: a cut Claude stream is estimated from the prompt it counted and the deltas that streamed by', () => {
+    const u = proxy.sseUsage();
+    u.push('data: {"type":"message_start","message":{"usage":{"input_tokens":5000,"cache_read_input_tokens":20000,"output_tokens":1}}}\n');
+    u.push(`data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"${'a'.repeat(4000)}"}}\n`);
+    u.push(`data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"${'b'.repeat(400)}"}}\n`);
+    const g = u.get();
+    assert.strictEqual(g.seen, 4400);
+    // the counted prompt wins over the phase's last one; the output is the deltas / 4, not the 1 counted at the start
+    assert.deepStrictEqual(prices.estimate({ counted: g.tokens, lastPrompt: { input: 7 }, bodyBytes: 999, seenChars: g.seen }), { input: 5000, cacheRead: 20000, output: 1100 });
+    // the first request of a phase, cut before any count: its body's bytes / 4, all uncached
+    assert.deepStrictEqual(prices.estimate({ bodyBytes: 4001 }), { input: 1001, output: 0 });
+    // a reservation: the last counted prompt and the output asked for
+    assert.deepStrictEqual(prices.estimate({ lastPrompt: { input: 10, cacheRead: 90 }, bodyBytes: 4001, output: 8000 }), { input: 10, cacheRead: 90, output: 8000 });
+    // the sum: an estimate below the counts adds nothing; the last counted prompt is kept for the next estimate
+    const led = [
+        { type: 'request', model: 'claude-haiku-5-5', tokens: { input: 100, cacheRead: 1000, output: 10 } },
+        { type: 'request', model: 'claude-haiku-5-5', tokens: { input: 5, output: 1 }, partial: true, estimate: { input: 5, output: 1001 } },
+        { type: 'request', model: 'claude-haiku-5-5', tokens: {}, usage: 'missing' },
+    ].map((x) => JSON.stringify(x)).join('\n');
+    const sum = prices.sumLedger(led, (m) => prices.row(P, m));
+    assert.strictEqual(sum.estimated, 1);
+    assert.ok(Math.abs(sum.estimateUsd - 1000 * HAIKU.output / 1e6) < 1e-9, `${sum.estimateUsd}`);
+    assert.deepStrictEqual(sum.lastPrompt, { input: 5 });
+});
+
 test('proxy: provider-side tools, MCP servers and tools off the list are refused, and nothing reaches the upstream', async () => {
     assert.match(proxy.refuseBody({ tools: [{ type: 'web_search_20250305', name: 'web_search' }] }, null), /provider-side.*web_search_20250305/);
     assert.match(proxy.refuseBody({ tools: [{ type: 'web_fetch_20250910', name: 'web_fetch' }] }, null), /web_fetch/);

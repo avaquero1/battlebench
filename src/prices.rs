@@ -47,7 +47,8 @@ pub fn price_request(row: &Value, tokens: &Map<String, Value>) -> (f64, bool) {
 }
 
 /// A ledger added up. Lines (JSONL, written by the lane; `lanes/README.md`):
-/// `request` (model, effort, tokens, thinking; `usage: "missing"` when no token counts came), `retry` (s), `limit`, `infra` (what), `refused` (why), `plan-limit`
+/// `request` (model, effort, tokens, thinking; `usage: "missing"` when no token counts came; `estimate`: the proxy's guess
+/// at the tokens of a stream cut short, `lanes/lib/prices.js` estimate), `retry` (s), `limit`, `infra` (what), `refused` (why), `plan-limit`
 /// (reset; with `hold`, the match holds), `meter` (a plan's usage window), `trim` (the neutral harness cut old tool results:
 /// results, chars), `session-tampered` (what), `blocked`; anything else counts as activity only.
 #[derive(Debug, Default, Clone)]
@@ -57,6 +58,10 @@ pub struct Sum {
     /// Requests with no token counts (a stream cut before its usage, a failed stream): their cost is unknown, so `usd`
     /// is a lower bound when this is not 0.
     pub no_usage: u64,
+    /// Requests with an `estimate` (a stream cut short), and what pricing their estimates adds to `usd` (never below 0).
+    /// The money limit counts `usd + estimate_usd`; the counted `usd` stays the side's cost, reported beside it.
+    pub estimated: u64,
+    pub estimate_usd: f64,
     pub tokens: Map<String, Value>,
     pub retry_s: f64,
     pub infra: Vec<String>,
@@ -88,9 +93,15 @@ pub struct Sum {
 }
 
 impl Sum {
+    /// The dollars the money limit counts: the counted ones and the estimates of cut requests.
+    pub fn spent(&self) -> f64 {
+        self.usd + self.estimate_usd
+    }
+
     pub fn json(&self) -> Value {
         serde_json::json!({
-            "usd": (self.usd * 1e6).round() / 1e6, "requests": self.requests, "no_usage": self.no_usage, "tokens": self.tokens, "retry_s": self.retry_s,
+            "usd": (self.usd * 1e6).round() / 1e6, "requests": self.requests, "no_usage": self.no_usage,
+            "estimated": self.estimated, "estimate_usd": (self.estimate_usd * 1e6).round() / 1e6, "tokens": self.tokens, "retry_s": self.retry_s,
             "infra": self.infra, "refused": self.refused, "limit": self.limit, "unpriced": self.unpriced, "efforts": self.efforts,
             "models": self.models, "thinking": self.thinking, "meters": self.meters,
             "context": {"first": self.context_first, "last": self.context_last, "largest": self.context_largest, "requests": self.context_requests},
@@ -135,7 +146,14 @@ pub fn sum_ledger(text: &str, prices: &Prices, test_price: Option<&Value>) -> Su
                     s.tokens.insert(k.clone(), n.into());
                 }
                 match prices.row(model).or(test_price) {
-                    Some(row) => s.usd += price_request(row, tokens).0,
+                    Some(row) => {
+                        let counted = price_request(row, tokens).0;
+                        s.usd += counted;
+                        if let Some(est) = e["estimate"].as_object() {
+                            s.estimated += 1;
+                            s.estimate_usd += (price_request(row, est).0 - counted).max(0.0);
+                        }
+                    }
                     None if !s.unpriced.iter().any(|m| m == model) => s.unpriced.push(model.into()),
                     None => {}
                 }
@@ -212,6 +230,28 @@ mod tests {
         assert_eq!(s.retry_s, 2.5);
         assert_eq!(s.infra, vec!["x"]);
         assert_eq!(s.unpriced, vec!["nobody"]);
+    }
+
+    #[test]
+    fn a_cut_requests_estimate_is_priced_apart_and_counts_for_the_limit() {
+        let p = prices();
+        // opus: input $4/M, cacheRead $0.2/M, output $20/M
+        let text = concat!(
+            "{\"type\":\"request\",\"model\":\"claude-opus-5-5\",\"tokens\":{\"input\":1000,\"cacheRead\":100000,\"output\":500}}\n",
+            "{\"type\":\"request\",\"model\":\"claude-opus-5-5\",\"tokens\":{},\"partial\":true,\"usage\":\"missing\",\"estimate\":{\"input\":1000,\"cacheRead\":100000,\"output\":5000}}\n",
+            "{\"type\":\"request\",\"model\":\"claude-opus-5-5\",\"tokens\":{\"input\":10,\"output\":1},\"partial\":true,\"estimate\":{\"input\":10,\"output\":1001}}\n",
+            "{\"type\":\"request\",\"model\":\"claude-opus-5-5\",\"tokens\":{\"input\":10,\"output\":9},\"estimate\":{\"input\":1,\"output\":1}}\n",
+        );
+        let s = sum_ledger(text, &p, None);
+        let first = 1000.0 * 4.0 / 1e6 + 100_000.0 * 0.2 / 1e6 + 500.0 * 20.0 / 1e6;
+        assert!((s.usd - (first + (10.0 * 4.0 + 20.0 + 10.0 * 4.0 + 9.0 * 20.0) / 1e6)).abs() < 1e-9, "{}", s.usd);
+        // the cut stream with no counts: its whole estimate; the Anthropic cut: 1000 more output; an estimate below the counts adds nothing
+        let est = 1000.0 * 4.0 / 1e6 + 100_000.0 * 0.2 / 1e6 + 5000.0 * 20.0 / 1e6 + 1000.0 * 20.0 / 1e6;
+        assert!((s.estimate_usd - est).abs() < 1e-9, "{}", s.estimate_usd);
+        assert_eq!((s.estimated, s.no_usage), (3, 1));
+        assert!((s.spent() - (s.usd + est)).abs() < 1e-9);
+        assert_eq!(s.json()["estimated"], 3);
+        assert!(s.json()["estimate_usd"].as_f64().unwrap() > 0.12);
     }
 
     #[test]

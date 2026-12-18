@@ -207,6 +207,22 @@ fn a_request_without_token_counts_flags_the_sides_cost_as_a_lower_bound() {
     assert!(a["flags"].to_string().contains("1 request without token counts: the cost is a lower bound"), "{r:#}");
     assert_eq!(a["phases"][0]["ledger"]["no_usage"], 1, "{r:#}");
     assert_eq!(r["sides"]["B"]["no_usage"], 0, "{r:#}");
+    // the proxy's estimate of the cut stream (2000 in, 1000 out at test_price $10/$50 a million): $0.07, beside the counted cost
+    assert_eq!(a["estimate_usd"], 0.07, "{r:#}");
+    assert!(a["flags"].to_string().contains("1 request cut short: about $0.0700 more than counted, by the proxy's estimate"), "{r:#}");
+    assert_eq!(r["sides"]["B"]["estimate_usd"], 0.0, "{r:#}");
+}
+
+#[test]
+fn a_cut_streams_estimate_counts_for_the_money_limit() {
+    // the estimate alone ($2) passes the build's $1: the runner cuts the turn for money, though the counted cost is $0.04
+    let (_, r) = play("test/standin:estimated", "house:still", "estimated");
+    let a = &r["sides"]["A"];
+    let main = a["phases"].as_array().unwrap().iter().find(|p| p["phase"] == "build" && p["turn"] == "main").unwrap();
+    assert_eq!(main["ended"], "money", "{r:#}");
+    let l = &main["ledger"];
+    assert!(l["usd"].as_f64().unwrap() < 1.0 && l["estimate_usd"].as_f64().unwrap() >= 2.0, "{l:#}");
+    assert!(main["over"]["usd"].as_f64().unwrap() >= 1.0, "how far past the limit counts the estimate: {main:#}");
 }
 
 #[test]
