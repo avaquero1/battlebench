@@ -246,8 +246,8 @@ fn nothing_is_fetched_and_the_page_is_small() {
 /// The sheet of a fixed match, as it was made when this test was written: the stand-in against `still` (seed 7), with a
 /// fixed start and end time, one clock for each side and one machine description. A change to the sheet (src/sheet.rs,
 /// viewer/sheet.*) changes this on purpose; then take the new hashes from the failure message.
-const FIXTURE_JSON_SHA256: &str = "19de375408f365370b19f48263d257ec114e9ea1e0a2c93c27db18a6bbbb90d6";
-const FIXTURE_PAGE_SHA256: &str = "40ee0ac98aa8e8471f72f985c0e4555431b5232008c25c498f4d8289d855f961";
+const FIXTURE_JSON_SHA256: &str = "769709317b9e7481380165fc132f42e43dc14f49c961b3feac6b78dacf6ad1b3";
+const FIXTURE_PAGE_SHA256: &str = "e3f8a556b50b9750d8f0a41ec69da324a172b7c30a21e56f84f4c116e0e2ead4";
 
 #[test]
 fn the_sheet_of_a_fixed_match_is_as_it_was() {
@@ -484,7 +484,7 @@ fn a_match_from_when_a_round_was_one_battle_still_has_its_sheet_and_page() {
     let rounds = v["rounds"].as_array().unwrap();
     assert_eq!(rounds.len(), 5, "one entry a round");
     assert!(rounds.iter().all(|e| e["nb"] == 1));
-    assert_eq!(battlebench::viewer::battle_dirs(&old, 2), ["rounds/2"]);
+    assert_eq!(battlebench::viewer::battle_dirs(&old, 2).unwrap(), ["rounds/2"]);
 }
 
 /// The match of `played`, copied, with round 1 made a drawn round: battle 2 a draw, 1½ points each.
@@ -685,4 +685,113 @@ fn the_last_rounds_score_shows_once_its_last_battle_has_played() {
     assert!(!before.iter().any(|s| s.starts_with("5: ")), "round 5 is not played yet: {before:?}");
     let after = scores(&["--end"], "after");
     assert!(after.iter().any(|s| s.starts_with("5: ")), "round 5 after its last battle: {after:?}");
+}
+
+/// The match of `played`, copied to `target/test-sheet/<name>`, with `edit` applied to its result.json.
+fn played_copy(name: &str, edit: &dyn Fn(&mut Value)) -> PathBuf {
+    fn copy_tree(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap().flatten() {
+            let (src, dst) = (e.path(), to.join(e.file_name()));
+            if e.file_type().unwrap().is_dir() {
+                copy_tree(&src, &dst);
+            } else if e.file_type().unwrap().is_file() {
+                std::fs::copy(&src, &dst).unwrap();
+            }
+        }
+    }
+    let (dir, _, _) = played();
+    let d = repo().join("target/test-sheet").join(name);
+    let _ = std::fs::remove_dir_all(&d);
+    copy_tree(dir, &d);
+    let mut res = json(&d.join("result.json"));
+    edit(&mut res);
+    std::fs::write(d.join("result.json"), res.to_string()).unwrap();
+    d
+}
+
+#[test]
+fn a_retry_is_counted_once_and_each_side_has_its_own_plan_window() {
+    let d = played_copy("retry-window", &|res| {
+        // break 2 of side A gets a retry: its row holds the phase's ledger so far, the main turn's included
+        let rows = res["sides"]["A"]["phases"].as_array_mut().unwrap();
+        let at = rows.iter().position(|p| p["phase"] == "break-2").unwrap();
+        let mut retry = rows[at].clone();
+        retry["turn"] = json!("retry");
+        let l = &mut retry["ledger"];
+        l["usd"] = json!(l["usd"].as_f64().unwrap() * 2.0);
+        l["requests"] = json!(l["requests"].as_i64().unwrap() * 2);
+        for v in l["tokens"].as_object_mut().unwrap().values_mut() {
+            *v = json!(v.as_i64().unwrap() * 2);
+        }
+        rows.insert(at + 1, retry);
+        res["sides"]["A"]["window"] = json!({"pct": 6.0, "match_pct": 8.0, "how": "split by output tokens"});
+    });
+    let res = json(&d.join("result.json"));
+    let rows = res["sides"]["A"]["phases"].as_array().unwrap();
+    // the phase's figures are its last row's
+    let mut last: std::collections::BTreeMap<String, &Value> = Default::default();
+    for p in rows {
+        last.insert(p["phase"].as_str().unwrap().to_string(), &p["ledger"]);
+    }
+    let out: i64 = last.values().map(|l| l["tokens"]["output"].as_i64().unwrap()).sum();
+    let reqs: i64 = last.values().map(|l| l["requests"].as_i64().unwrap()).sum();
+    let d2 = battlebench::sheet::sheet_data(&d).unwrap();
+    let a = &d2["sides"]["A"];
+    assert_eq!((a["tokens"]["output"].as_i64(), a["tokens"]["requests"].as_i64()), (Some(out), Some(reqs)));
+    let main_usd = rows.iter().find(|p| p["phase"] == "break-2").unwrap()["ledger"]["usd"].as_f64().unwrap();
+    let brk = &d2["rounds"][2]["breaks_before"]["A"];
+    assert!((brk["usd"].as_f64().unwrap() - 2.0 * main_usd).abs() < 1e-4, "break 2: {brk}");
+    // the Breaks card: the retry's row is its own part
+    let story: Vec<&Value> = a["breaks"].as_array().unwrap().iter().filter(|b| b["phase"] == "break-2").collect();
+    assert_eq!(story.len(), 2);
+    assert!((story[1]["usd"].as_f64().unwrap() - main_usd).abs() < 1e-6, "{}", story[1]);
+    // the side's own share of the plan window, and the match's rise once
+    assert_eq!((a["window_pct"].as_f64(), a["window_match_pct"].as_f64()), (Some(6.0), Some(8.0)));
+    let page = battlebench::sheet::sheet_page(&d2, None);
+    assert!(page.contains("6.0%<small>of the plan window</small>") && page.matches("8.0%<small>of the plan window, both sides</small>").count() == 1);
+}
+
+#[test]
+fn a_new_round_of_one_battle_keeps_its_ending() {
+    let d = played_copy("one-battle-new", &|res| {
+        for r in res["rounds"].as_array_mut().unwrap() {
+            let b = r["battles"][0].clone();
+            r["battles"] = json!([b]);
+            r["winner"] = b["winner"].clone();
+            r["points"] = if b["winner"].is_null() { json!({"A": "0.5", "B": "0.5"}) } else { json!({"A": if b["winner"] == "A" { "1" } else { "0" }, "B": if b["winner"] == "B" { "1" } else { "0" }}) };
+        }
+    });
+    for k in 1..=5 {
+        let s = d.join(format!("rounds/{k}/summary.json"));
+        let mut v = json(&s);
+        v["battles"].as_array_mut().unwrap().truncate(1);
+        std::fs::write(&s, v.to_string()).unwrap();
+        for b in 2..=3 {
+            std::fs::remove_dir_all(d.join(format!("rounds/{k}/{b}"))).unwrap();
+        }
+    }
+    let res = json(&d.join("result.json"));
+    let s = battlebench::sheet::sheet_data(&d).unwrap();
+    assert_eq!(s["battles_played"], 5);
+    for (r, want) in s["rounds"].as_array().unwrap().iter().zip(res["rounds"].as_array().unwrap()) {
+        let b = &want["battles"][0];
+        assert_eq!((&r["how"], &r["margin"], &r["armour"]), (&b["how"], &b["margin"], &b["armour"]), "round {}", r["round"]);
+        assert!(r["how"].is_string());
+    }
+    let page = battlebench::sheet::sheet_page(&s, None);
+    assert!(!page.contains(" ·  · "), "a round title with no ending");
+}
+
+#[test]
+fn a_round_summary_with_no_battles_is_an_error_that_names_it() {
+    let d = played_copy("no-battles", &|_| {});
+    let s = d.join("rounds/2/summary.json");
+    let mut v = json(&s);
+    v["battles"] = json!([]);
+    std::fs::write(&s, v.to_string()).unwrap();
+    let e = battlebench::sheet::sheet_data(&d).unwrap_err();
+    assert!(e.contains("rounds/2/summary.json") && e.contains("no battles"), "{e}");
+    let e = battlebench::viewer::match_page(&d).unwrap_err();
+    assert!(e.contains("rounds/2/summary.json"), "{e}");
 }

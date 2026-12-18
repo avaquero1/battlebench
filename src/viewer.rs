@@ -174,11 +174,14 @@ fn read_text(dir: &Path, rel: &str, limit: usize) -> Option<String> {
 /// One round's record, packed for the page. `west` is the index (0 = A, 1 = B) of the side that started west.
 /// The record folders of round k, relative to the match folder: `rounds/k/1`, `rounds/k/2`, ... for a round of
 /// several battles (its summary.json is a bb1-round/1), or `rounds/k` itself for a match made when a round was one
-/// battle.
-pub fn battle_dirs(dir: &Path, k: i64) -> Vec<String> {
+/// battle. A round of several battles whose summary lists none is an error that names the record.
+pub fn battle_dirs(dir: &Path, k: i64) -> Result<Vec<String>, String> {
     match json_in(dir, &format!("rounds/{k}/summary.json")) {
-        Ok(r) if r["format"] == "bb1-round/1" => (1..=r["battles"].as_array().map_or(0, Vec::len)).map(|b| format!("rounds/{k}/{b}")).collect(),
-        _ => vec![format!("rounds/{k}")],
+        Ok(r) if r["format"] == "bb1-round/1" => match r["battles"].as_array().map_or(0, Vec::len) {
+            0 => Err(format!("{}: a bb1-round/1 summary with no battles", dir.join(format!("rounds/{k}/summary.json")).display())),
+            n => Ok((1..=n).map(|b| format!("rounds/{k}/{b}")).collect()),
+        },
+        _ => Ok(vec![format!("rounds/{k}")]),
     }
 }
 
@@ -439,7 +442,7 @@ pub fn match_data(dir: &Path) -> Result<Value, String> {
         }
         // One entry a battle: `b` of `nb`, and the round's winner `rw` (counted in the score at the round's last battle)
         // and points `rp`, in halves [A, B] (a battle won 2, a draw 1 each), when the round has them.
-        let dirs = battle_dirs(dir, k);
+        let dirs = battle_dirs(dir, k)?;
         let nb = dirs.len();
         let rp = match (points_halves(&r["points"]["A"]), points_halves(&r["points"]["B"])) {
             (Some(a), Some(b)) => json!([a, b]),
@@ -554,27 +557,32 @@ fn live_result(dir: &Path, m: &Value) -> Option<(Value, Value)> {
     for slot in ["A", "B"] {
         let spec = m["sides"].get(slot).cloned().unwrap_or(Value::Null);
         let house = spec.get("kind").and_then(Value::as_str) == Some("house");
-        // a finished phase leaves its row in phases/<phase>/phase.json
-        let mut phases: Vec<(i64, Value)> = vec![];
+        // a finished turn leaves its row in phases/<phase>/phase.json, a retry in phases/<phase>-retry/phase.json
+        let mut phases: Vec<(i64, bool, Value)> = vec![];
         let phases_rel = format!("sides/{slot}/phases");
         for e in host_dir(dir, &phases_rel).and_then(|d| std::fs::read_dir(d).map_err(|e| e.to_string())).into_iter().flatten().flatten() {
             let name = e.file_name().to_string_lossy().to_string();
-            let no = if name == "build" { 0 } else { name.strip_prefix("break-").and_then(|n| n.parse().ok()).unwrap_or(-1) };
+            let (base, retry) = name.strip_suffix("-retry").map_or((name.as_str(), false), |b| (b, true));
+            let no = if base == "build" { 0 } else { base.strip_prefix("break-").and_then(|n| n.parse().ok()).unwrap_or(-1) };
             if let (true, Ok(row)) = (no >= 0, json_in(dir, &format!("{phases_rel}/{name}/phase.json"))) {
-                phases.push((no, row));
+                phases.push((no, retry, row));
             }
         }
-        phases.sort_by_key(|p| p.0);
+        phases.sort_by_key(|p| (p.0, p.1));
         let (mut usd, mut secs, mut flags) = (0.0, 0.0, vec![]);
-        for (_, p) in &phases {
+        for (j, (no, retry, p)) in phases.iter().enumerate() {
             let name = p["phase"].as_str().unwrap_or("");
-            usd += p["ledger"]["usd"].as_f64().unwrap_or(0.0);
             secs += p["time_s"].as_f64().unwrap_or(0.0);
+            flags.extend(p["limits_hit"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|l| format!("{name}: {l}")));
+            // a retry shares its phase's ledger: the phase's last row has its money and its check
+            if phases.get(j + 1).is_some_and(|q| q.0 == *no) {
+                continue;
+            }
+            usd += p["ledger"]["usd"].as_f64().unwrap_or(0.0);
             if name != "build" && p["check"]["ok"] == false {
-                let why = if p["turn"] == "retry" { "the hand-in failed the check twice".to_string() } else { p["ended"].as_str().unwrap_or("").to_string() };
+                let why = if *retry { "the hand-in failed the check twice".to_string() } else { p["ended"].as_str().unwrap_or("").to_string() };
                 flags.push(format!("{name}: kept the previous script ({why})"));
             }
-            flags.extend(p["limits_hit"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|l| format!("{name}: {l}")));
         }
         // the script a round played is the one in its record
         let scripts: Vec<Value> = rounds
@@ -582,7 +590,8 @@ fn live_result(dir: &Path, m: &Value) -> Option<(Value, Value)> {
             .filter_map(|r| {
                 let k = r["round"].as_i64()?;
                 let side = if r["west"] == slot { "west" } else { "east" };
-                let rel = format!("{}/scripts/{side}.js", battle_dirs(dir, k)[0]);
+                let first = battle_dirs(dir, k).ok()?.into_iter().next()?;
+                let rel = format!("{first}/scripts/{side}.js");
                 let sha = open_host_file(dir, &rel).ok().and_then(|mut f| {
                     let mut b = vec![];
                     std::io::Read::read_to_end(&mut f, &mut b).ok()?;

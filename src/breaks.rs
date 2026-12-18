@@ -8,6 +8,12 @@
 //! - **Times.** A tool call's time runs from the end of the request that asked for it (the `t` of that request in the
 //!   phase's ledger) to its result's timestamp. The time between a result (or the phase's start) and the end of the
 //!   next request is the model's: "thinking", which also holds writing its answer. With no timestamps, times are null.
+//!   A turn counts only its own requests (a retry shares its phase's ledger, so the main turn stops where the retry
+//!   starts), and the time the phase's clock was stopped (a pause or a hold: from the ledger's `pause-start` to the
+//!   runner's next `lane started` line) is not anyone's time. A turn with no tool calls thinks from its start to its
+//!   last request.
+//! - **Money and tokens** of a retry row are its own part: the phase's ledger is shared, so each row's figures are
+//!   the phase's total so far, and `own_ledgers` takes the earlier row's away.
 //! - **Battles** come from the side's arena log when its lines carry a time and a kind (the arena writes them since
 //!   this module), tied to the phase that had started last. An older log has no times: then the battles are counted
 //!   from the commands (`battle` 1, `ghost` 1, `series` 2 × maps), with simple `for X in a b c` loops expanded.
@@ -698,8 +704,39 @@ struct KindSum {
     first: usize,
 }
 
-/// Times of each call: (thinking before it, its own time), from the ledger's request ends and the results' times.
-fn times(calls: &[Call], requests: &[f64], start: Option<f64>) -> Vec<(Option<f64>, Option<f64>)> {
+/// The time from `a` to `b` that the phase's clock ran: the overlap with each stop taken away.
+fn active(a: f64, b: f64, stops: &[(f64, f64)]) -> f64 {
+    let stopped: f64 = stops.iter().map(|&(s, e)| (b.min(e) - a.max(s)).max(0.0)).sum();
+    (b - a - stopped).max(0.0)
+}
+
+/// When a phase's clock was stopped: from each `pause-start` line of its ledger (a pause or a hold) to the runner's
+/// next `lane started` line for this side and phase (runner.log). A pause with no such line lasts its share of
+/// `paused_s` (the turn's own row).
+pub fn stops(dir: &Path, slot: &str, phase: &str, ledger: &str, window: (Option<f64>, Option<f64>), paused_s: f64) -> Vec<(f64, f64)> {
+    let inside = |t: f64| window.0.is_none_or(|s| t >= s - 1.0) && window.1.is_none_or(|u| t < u);
+    let pauses: Vec<f64> = ledger.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).filter(|v| v["type"] == "pause-start").filter_map(|v| v["t"].as_str().and_then(parse_iso)).filter(|&t| inside(t)).collect();
+    if pauses.is_empty() {
+        return vec![];
+    }
+    let log = read_host_text(dir, "runner.log", READ_MAX).unwrap_or_default();
+    let (main, retry) = (format!("side {slot} {phase}: "), format!("side {slot} {phase} retry: "));
+    let starts: Vec<f64> = log
+        .lines()
+        .filter_map(|l| l.split_once(' '))
+        .filter(|(_, m)| (m.starts_with(&main) || m.starts_with(&retry)) && m.contains(": lane started"))
+        .filter_map(|(at, _)| parse_iso(at))
+        .collect();
+    let mut out: Vec<(f64, Option<f64>)> = pauses.iter().map(|&p| (p, starts.iter().copied().filter(|&s| s >= p).fold(None, |m: Option<f64>, s| Some(m.map_or(s, |m| m.min(s)))))).collect();
+    let open = out.iter().filter(|o| o.1.is_none()).count();
+    let known: f64 = out.iter().filter_map(|o| o.1.map(|e| e - o.0)).sum();
+    let share = if open > 0 { (paused_s - known).max(0.0) / open as f64 } else { 0.0 };
+    out.iter_mut().map(|o| (o.0, o.1.unwrap_or(o.0 + share))).collect()
+}
+
+/// Times of each call: (thinking before it, its own time), from the ledger's request ends and the results' times, with
+/// the clock's stops taken out.
+fn times(calls: &[Call], requests: &[f64], start: Option<f64>, stops: &[(f64, f64)]) -> Vec<(Option<f64>, Option<f64>)> {
     let mut out = vec![(None, None); calls.len()];
     let mut boundary = start;
     let mut i = 0;
@@ -708,12 +745,12 @@ fn times(calls: &[Call], requests: &[f64], start: Option<f64>) -> Vec<(Option<f6
         let first_result = calls[i..=j].iter().filter_map(|c| c.result_at).fold(None, |m: Option<f64>, t| Some(m.map_or(t, |m| m.min(t))));
         let asked = first_result.and_then(|r| requests.iter().copied().filter(|&q| q <= r && boundary.is_none_or(|b| q >= b - 0.001)).fold(None, |m: Option<f64>, q| Some(m.map_or(q, |m| m.max(q)))));
         if let (Some(q), Some(b)) = (asked, boundary) {
-            out[i].0 = Some((q - b).max(0.0));
+            out[i].0 = Some(active(b, q, stops));
         }
         let mut prev = asked;
         for (k, c) in calls.iter().enumerate().take(j + 1).skip(i) {
             if let (Some(r), Some(p)) = (c.result_at, prev) {
-                out[k].1 = Some((r - p).max(0.0));
+                out[k].1 = Some(active(p, r, stops));
                 prev = Some(r.max(p));
             }
         }
@@ -737,6 +774,8 @@ pub struct PhaseIn<'a> {
     pub after: Option<String>,
     /// Battles the arena logged in this phase (None: the log has no times).
     pub logged: Option<Vec<Played>>,
+    /// When the next turn of this phase started (a retry): this turn's requests end there.
+    pub until: Option<f64>,
 }
 
 /// When the phase's lane started: the first line of its lane.log, else phase.json's `started`.
@@ -776,11 +815,16 @@ pub fn phase(p: &PhaseIn) -> Value {
     let phase_name = p.row["phase"].as_str().unwrap_or("").to_string();
     let ledger = read_host_text(p.dir, format!("sides/{}/phases/{}/ledger.jsonl", p.slot, phase_name), READ_MAX).unwrap_or_default();
     let mut requests: Vec<f64> = ledger.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).filter(|v| v["type"] == "request").filter_map(|v| v["t"].as_str().and_then(parse_iso)).collect();
-    requests.sort_by(f64::total_cmp);
     let start = phase_start(p.dir, p.slot, &p.sub);
+    // this turn's own requests: a retry's are in the same ledger
+    requests.retain(|&q| start.is_none_or(|s| q >= s - 0.001) && p.until.is_none_or(|u| q < u));
+    requests.sort_by(f64::total_cmp);
+    let stops = stops(p.dir, p.slot, &phase_name, &ledger, (start, p.until), p.row["paused_s"].as_f64().unwrap_or(0.0));
     let cs = calls(&text);
-    let tm = times(&cs, &requests, start);
+    let tm = times(&cs, &requests, start, &stops);
     let timed = cs.iter().any(|c| c.result_at.is_some());
+    // a turn that answered with no tool calls: its time from the start to its last request is thinking
+    let reply_only = cs.is_empty() && start.is_some() && !requests.is_empty();
 
     let mut sums: Vec<KindSum> = vec![KindSum { first: usize::MAX, ..Default::default() }; KINDS.len()];
     let mut asked: BTreeMap<(&str, String), u64> = BTreeMap::new();
@@ -851,16 +895,14 @@ pub fn phase(p: &PhaseIn) -> Value {
     if timed {
         let last = cs.iter().filter_map(|c| c.result_at).fold(start.unwrap_or(f64::MIN), f64::max);
         if let Some(q) = requests.iter().copied().filter(|&q| q >= last).fold(None, |m: Option<f64>, q| Some(m.map_or(q, |m| m.max(q)))) {
-            thinking += q - last;
+            thinking += active(last, q, &stops);
         }
-        if cs.is_empty() {
-            if let (Some(s), Some(q)) = (start, requests.last()) {
-                thinking = (q - s).max(0.0);
-            }
-        }
+    } else if let (true, Some(s), Some(&q)) = (reply_only, start, requests.last()) {
+        thinking = active(s, q, &stops);
     } else {
         thinking = 0.0;
     }
+    let thought = timed || reply_only;
 
     // battles: the arena's own lines when it has them, else the commands
     let battles_of = |m: &BTreeMap<(&str, String), u64>| -> Value {
@@ -997,6 +1039,8 @@ pub fn phase(p: &PhaseIn) -> Value {
     let mut story = if cs.is_empty() { "no tool calls".to_string() } else { clauses.join(", ") };
     if timed && thinking >= 1.0 {
         story.push_str(&format!("; thinking between calls {}", dur(thinking)));
+    } else if reply_only && thinking >= 1.0 {
+        story.push_str(&format!("; thinking {}", dur(thinking)));
     }
     let story = format!("{}: {story}", dur(secs));
 
@@ -1029,7 +1073,7 @@ pub fn phase(p: &PhaseIn) -> Value {
         "calls": cs.len(),
         "calls_failed": failed,
         "times": timed,
-        "thinking_s": if timed { json!(round1(thinking)) } else { Value::Null },
+        "thinking_s": if thought { json!(round1(thinking)) } else { Value::Null },
         "tool_s": if timed { json!(round1(tool_s)) } else { Value::Null },
         "kinds": kinds,
         "battles": battles,
@@ -1093,11 +1137,17 @@ pub fn side(dir: &Path, slot: &str, res: &Value) -> Vec<Value> {
             }
         }
     }
+    let owned: Vec<Value> = rows.iter().map(|r| (*r).clone()).collect();
+    let own = own_ledgers(&owned);
     let mut out = vec![];
     let mut before: Option<String> = None;
     for (i, row) in rows.iter().enumerate() {
         let after = row["handed_in"].as_str().and_then(|h| read_host_text(dir, h, 4 << 20).ok());
-        let p = PhaseIn { dir, slot, sub: subs[i].clone(), row, before: before.clone(), after: after.clone(), logged: per[i].take() };
+        // the next turn of this phase (a retry) starts where this one's time ends
+        let until = (i + 1..rows.len()).find(|&j| rows[j]["phase"] == row["phase"]).and_then(|j| starts[j]);
+        let mut mine = (*row).clone();
+        mine["ledger"] = own[i].clone();
+        let p = PhaseIn { dir, slot, sub: subs[i].clone(), row: &mine, before: before.clone(), after: after.clone(), logged: per[i].take(), until };
         let mut v = phase(&p);
         let name = row["phase"].as_str().unwrap_or("");
         if let Some(k) = name.strip_prefix("break-").and_then(|k| k.parse::<i64>().ok()) {
@@ -1110,6 +1160,35 @@ pub fn side(dir: &Path, slot: &str, res: &Value) -> Vec<Value> {
             before = after;
         }
         out.push(v);
+    }
+    out
+}
+
+/// Each phase row's own part of its ledger. A retry runs on its phase's ledger, so a row's figures are the phase's
+/// total so far: the row before it in the same phase is taken away (money, requests, thinking and each token kind).
+/// The rows of a phase add up to its last row.
+pub fn own_ledgers(rows: &[Value]) -> Vec<Value> {
+    let mut last: BTreeMap<String, &Value> = BTreeMap::new();
+    let mut out = vec![];
+    for r in rows {
+        let name = r["phase"].as_str().unwrap_or("").to_string();
+        let now = &r["ledger"];
+        let mut own = now.clone();
+        if let Some(b) = last.get(&name) {
+            if let Some(u) = now["usd"].as_f64() {
+                own["usd"] = json!(((u - b["usd"].as_f64().unwrap_or(0.0)) * 1e6).round() / 1e6);
+            }
+            for k in ["requests", "thinking"] {
+                if let Some(n) = now[k].as_i64() {
+                    own[k] = json!(n - b[k].as_i64().unwrap_or(0));
+                }
+            }
+            if let Some(t) = now["tokens"].as_object() {
+                own["tokens"] = json!(t.iter().map(|(k, v)| (k.clone(), json!(v.as_i64().unwrap_or(0) - b["tokens"][k].as_i64().unwrap_or(0)))).collect::<JMap<String, Value>>());
+            }
+        }
+        last.insert(name, now);
+        out.push(own);
     }
     out
 }
@@ -1176,7 +1255,7 @@ mod tests {
     fn times_split_thinking_from_tool_time() {
         let c = |msg, r| Call { name: "Bash".into(), input: json!({"command": "ls"}), failed: false, msg, result_at: Some(r) };
         let calls = vec![c(0, 12.0), c(1, 30.0), c(1, 31.0)];
-        let t = times(&calls, &[10.0, 20.0, 40.0], Some(0.0));
+        let t = times(&calls, &[10.0, 20.0, 40.0], Some(0.0), &[]);
         assert_eq!(t, vec![(Some(10.0), Some(2.0)), (Some(8.0), Some(10.0)), (None, Some(1.0))]);
     }
 }

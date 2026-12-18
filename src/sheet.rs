@@ -34,11 +34,13 @@ pub const GLOSSARY: &[(&str, &str, &str)] = &[
     ("time", "Time",
      "A tick is one step of the engine; 20 ticks are 1 s. Times inside a round are game time (m:ss.t). Time used by a side is working time: the sum of its phases' time_s in result.json (holds and pauses are not in it)."),
     ("tokens", "Tokens",
-     "The sum, over all of a side's phases, of the token counts in each phase's ledger: output, input, cache read and cache write. Thinking tokens are part of output; their count is listed beside it when the ledger has one."),
+     "The sum, over all of a side's phases, of the token counts in each phase's ledger (a retry shares its phase's ledger, so a phase is counted once): output, input, cache read and cache write. Thinking tokens are part of output; their count is listed beside it when the ledger has one."),
     ("cost", "Cost on paper",
      "The side's dollars at list price, from the price file the match names (result.json: usd). It is not what was paid."),
     ("window", "Plan window",
      "The share of the plan's usage window this side used during the match, as result.json recorded it: the rise of the plan's used percentage between meter readings, split between the two sides by output tokens times the lane's window weight. Not shown for a side without a plan meter."),
+    ("window_match", "Plan window, the match",
+     "The whole rise of the plan's used percentage during the match (result.json: window.match_pct), before it is split between the sides. Over 100% means the window reset during the match."),
     ("shots", "Shots",
      "Shells the tank fired (rows of shells.csv with that owner)."),
     ("hits", "Hits",
@@ -94,7 +96,7 @@ pub const GLOSSARY: &[(&str, &str, &str)] = &[
     ("activity", "What it did",
      "The kinds of activity in a phase, with the tool calls of each kind and their time. A call's time runs from the end of the request that asked for it (the ledger's t) to its result's timestamp. A call with parts of several kinds (write a file, run it, play battles) is counted once for each kind, but its time is never split: it all goes to the call's first kind in this list's order, and the other kinds' rows say how many of their calls are timed under which kind. So a kind can show many calls and almost no time. Self-play is a battle against a .js file of the side's own (an older version, or its own copy of how it thinks the enemy plays). Ghost battles drive the enemy's recorded path of a round (arena ghost). Its own code: files it wrote (.js, .py, .sh, .ts) and the code it ran with node or python, a file or inline. Tests: arena check, tsc, node --check, or tank.js run with node. Times are not shown for a lane whose log has no timestamps."),
     ("thinking", "Thinking between calls",
-     "The model's own time in a phase: from each tool result (or the phase's start) to the end of the next request, plus the last answer. It includes writing, not only thinking."),
+     "The model's own time in a phase: from each tool result (or the phase's start) to the end of the next request, plus the last answer. It includes writing, not only thinking. A pause or a hold is not in it, and a retry's requests count only for the retry. A phase with no tool calls thinks from its start to its last request."),
     ("score", "Score",
      "Rounds won by each side, from result.json. A round of several battles goes to the side with more battle points (a battle won 1, a draw ½). A drawn round counts for neither."),
     ("battles", "Battles",
@@ -591,7 +593,7 @@ fn count_battle(dir: &Path, rec: &str, what: &str, scripts: [bool; 2]) -> Result
 
 /// Round k: each of its battles counted, and added together. The second value is the round's record folders.
 fn count_round(dir: &Path, k: i64, scripts: [bool; 2]) -> Result<(RoundCount, Vec<String>), String> {
-    let dirs = crate::viewer::battle_dirs(dir, k);
+    let dirs = crate::viewer::battle_dirs(dir, k)?;
     let mut sum = RoundCount { tanks: [Acc::default(), Acc::default()], shared: Shared::default(), ticks: 0 };
     for (b, rec) in dirs.iter().enumerate() {
         let what = if dirs.len() > 1 { format!("round {k} battle {}", b + 1) } else { format!("round {k}") };
@@ -625,8 +627,10 @@ fn tape(slot: &str, res: &Value, spec: &Value, names: &(String, Option<String>, 
     let mut tokens: std::collections::BTreeMap<String, i64> = Default::default();
     let (mut requests, mut thinking) = (0i64, 0i64);
     let mut phases = vec![];
-    for p in s["phases"].as_array().into_iter().flatten() {
-        let l = &p["ledger"];
+    // a retry's row holds its phase's total so far: each row counts its own part
+    let rows: &[Value] = s["phases"].as_array().map_or(&[], Vec::as_slice);
+    let own = crate::breaks::own_ledgers(rows);
+    for (p, l) in rows.iter().zip(&own) {
         for (k, v) in l["tokens"].as_object().into_iter().flatten() {
             *tokens.entry(k.clone()).or_default() += v.as_i64().unwrap_or(0);
         }
@@ -651,7 +655,8 @@ fn tape(slot: &str, res: &Value, spec: &Value, names: &(String, Option<String>, 
         "time_s": s["time_s"],
         "tokens": if house { Value::Null } else { json!({"output": tokens.get("output").copied().unwrap_or(0), "input": tokens.get("input").copied().unwrap_or(0), "cache_read": tokens.get("cacheRead").copied().unwrap_or(0), "cache_write": tokens.iter().filter(|(k, _)| k.starts_with("cacheWrite")).map(|(_, v)| *v).sum::<i64>(), "thinking": thinking, "requests": requests}) },
         "usd": s["usd"],
-        "window_pct": if window.is_object() { window["match_pct"].clone() } else { Value::Null },
+        "window_pct": if window.is_object() { window["pct"].clone() } else { Value::Null },
+        "window_match_pct": if window.is_object() { window["match_pct"].clone() } else { Value::Null },
         "window_how": if window.is_object() { window["how"].clone() } else { Value::Null },
         "flags": s["flags"],
         "phases": phases,
@@ -690,6 +695,8 @@ pub fn sheet_data(dir: &Path) -> Result<Value, String> {
         let scripts = |i: usize| !house[if i == 0 { west } else { 1 - west }];
         let (rc, dirs) = count_round(dir, k, [scripts(0), scripts(1)])?;
         let one = dirs.len() == 1;
+        // a round of one battle in the new record keeps its ending in battles[0], not at the top
+        let ending = |key: &str| if r[key].is_null() && one { r["battles"][0][key].clone() } else { r[key].clone() };
         battles_played += dirs.len();
         let mut by_slot: [Acc; 2] = [Acc::default(), Acc::default()];
         for (t, a) in rc.tanks.into_iter().enumerate() {
@@ -713,7 +720,8 @@ pub fn sheet_data(dir: &Path) -> Result<Value, String> {
                 let note = read_text_lines(dir, &format!("sides/{}/work/notes/round-{}.md", slots[i], k - 1));
                 let ph: Vec<&Value> = res["sides"][slots[i]]["phases"].as_array().into_iter().flatten().filter(|p| p["phase"] == phase.as_str()).collect();
                 let secs: f64 = ph.iter().map(|p| p["time_s"].as_f64().unwrap_or(0.0)).sum();
-                let usd: f64 = ph.iter().map(|p| p["ledger"]["usd"].as_f64().unwrap_or(0.0)).sum();
+                // a retry shares its phase's ledger: the phase's money is its last row's
+                let usd: f64 = ph.last().and_then(|p| p["ledger"]["usd"].as_f64()).unwrap_or(0.0);
                 brk[slots[i]] = json!({
                     "break": k - 1, "changed": !same, "plus": if same { 0 } else { plus }, "minus": if same { 0 } else { minus },
                     "hand_in_failed": kept_flag.is_some(), "failed_why": kept_flag.filter(|w| !w.is_empty()),
@@ -724,8 +732,8 @@ pub fn sheet_data(dir: &Path) -> Result<Value, String> {
             prev_script[i] = Some(now);
         }
         let mut rd = json!({
-            "round": k, "west": r["west"], "winner": r["winner"], "how": r["how"], "ticks": rc.ticks,
-            "margin": r["margin"], "armour": r["armour"],
+            "round": k, "west": r["west"], "winner": r["winner"], "how": ending("how"), "ticks": rc.ticks,
+            "margin": ending("margin"), "armour": ending("armour"),
             "A": by_slot[0].json(one), "B": by_slot[1].json(one), "shared": rc.shared.json(),
         });
         if !one {
@@ -991,6 +999,9 @@ fn tape_html(d: &Value) -> String {
     o.push_str(&row2("cost", usd(a), usd(b)));
     let win = |x: &Value| x["window_pct"].as_f64().map_or("—".to_string(), |p| format!("{p:.1}%<small>of the plan window</small>"));
     o.push_str(&row2("window", win(a), win(b)));
+    if let Some(m) = a["window_match_pct"].as_f64().or_else(|| b["window_match_pct"].as_f64()) {
+        o.push_str(&row_shared("window_match", &format!("{m:.1}%<small>of the plan window, both sides</small>")));
+    }
     o.push_str("</section>\n");
     o
 }
