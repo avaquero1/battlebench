@@ -397,7 +397,15 @@ pub fn markdown(title: &str, cells: &BTreeMap<String, Cell>, played: &[Played], 
     let mut any = false;
     for (_, c) in &rows {
         if !c.failures.is_empty() {
-            writeln!(s, "- {}: completed {} of {} ({}); not rated in those matches.", c.display_name(), c.completed, c.played, c.failures.join(", ")).unwrap();
+            // a side whose records were refused failed after its rounds were played: that match is still rated
+            let rated = if c.failures.iter().all(|f| f == "records-refused") {
+                "those matches are still rated"
+            } else if c.failures.iter().any(|f| f == "records-refused") {
+                "not rated in those matches, except where the records were refused"
+            } else {
+                "not rated in those matches"
+            };
+            writeln!(s, "- {}: completed {} of {} ({}); {rated}.", c.display_name(), c.completed, c.played, c.failures.join(", ")).unwrap();
             any = true;
         }
         for (id, f) in &c.flags {
