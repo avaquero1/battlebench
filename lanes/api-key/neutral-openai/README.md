@@ -30,7 +30,7 @@ Tokens, cost and the reported model are counted by the proxy as for Codex (`lib/
 Both sides are measured in one match: `tests/neutral_dry.rs`, `a_dry_match_between_codex_and_the_neutral_harness` (12-18),
 the real Codex 0.178.0 (`api-key/codex`) against bbn (`api-key/neutral-openai`), both `gpt-6.3-astra` at `medium`, each on
 its own `lib/test/fake-responses.js` playing the same scripted turns (every reply starts with a reasoning item). Codex's
-tools and prompt are also in `api-key/codex/README.md`. The fakes' request logs are in `evidence/codex-dry/`.
+tools and prompt are also in `api-key/codex/README.md`.
 
 | Request size (compact JSON body) | Codex 0.178.0 | bbn 1 |
 |---|---|---|
