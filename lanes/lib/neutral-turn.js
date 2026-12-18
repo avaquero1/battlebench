@@ -11,7 +11,9 @@
 //      the session in the box (home/.bbn/session.json) through hostfile.js, which follows no links. The copy in the box is
 //      read once, at bbn's start. After the turn it is compared with what was put there: a change the model made is
 //      flagged (a `session-tampered` ledger line and a note) and the file is written again from the host's copy;
-//   4. starts bbn in the box: the prompt on stdin, the model, the effort and the proxy's address in the environment;
+//   4. starts bbn in the box: the prompt on stdin, the model, the effort and the proxy's address in the environment, and on the
+//      Responses protocol the side's prompt_cache_key (BB_STATE/session/cache-key: a random id made at the side's first turn
+//      and kept for every later one, the build and each break; nothing in it names the user, the machine or the match);
 //   5. on SIGINT (the runner's cut): SIGINT to bbn, which stops after its current request or command (a command still
 //      running 2 s later is stopped) and ends the turn; the proxy refuses any later request;
 //   6. exits 0 when the turn ended, or 75 when our side failed (the harness is not the pinned one, the proxy died, the
@@ -46,6 +48,7 @@ const SESSION_DIR = path.join(STATE, 'session');
 const MESSAGES = path.join(SESSION_DIR, 'messages.jsonl');
 const CONTEXT = path.join(SESSION_DIR, 'context.json'); // the last request's context and the conversation's size then: the trim's input on a resume
 const IN_BOX = '.bbn/session.json';   // under the side's home/
+const CACHE_KEY = path.join(SESSION_DIR, 'cache-key'); // the side's prompt_cache_key on the Responses protocol: one per side per match
 
 /** The session's messages from the host's file: line i sets message i (a later line for the same i replaces it). */
 function readMessages() {
@@ -64,6 +67,16 @@ function readContext() {
         const j = JSON.parse(fs.readFileSync(CONTEXT, 'utf8'));
         return Number.isInteger(j.context) && Number.isInteger(j.chars) && j.context >= 0 && j.chars > 0 ? { context: j.context, chars: j.chars } : null;
     } catch (e) { return null; }
+}
+/** The side's prompt_cache_key: the one kept in BB_STATE, or a new random one (kept for the side's later turns). */
+function cacheKey() {
+    try {
+        const k = fs.readFileSync(CACHE_KEY, 'utf8').trim();
+        if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(k)) return k;
+    } catch (e) { /* the side's first turn */ }
+    const k = crypto.randomUUID();
+    fs.writeFileSync(CACHE_KEY, k + '\n');
+    return k;
 }
 const sessionText = (messages) => JSON.stringify({ format: 'bbn-session/1', messages }) + '\n';
 
@@ -155,14 +168,16 @@ async function turn(login) {
         else removeHostFile(home, IN_BOX); // never through a link on the way
     } catch (e) { return own(e); }
     const resumed = messages.length > 0;
+    const key = (lane.protocol || 'anthropic') === 'responses' ? cacheKey() : null;
     fs.writeFileSync(path.join(STATE, 'lane-info.json'), JSON.stringify({
         // `version` is the one the harness really is, as claude-turn.js and codex-turn.js write the CLI's: the runner compares it with lane.json
         version: version.VERSION, harness: { name: version.NAME, version: version.VERSION, ...(lane.harness.key ? { key: lane.harness.key } : {}), sha256: hc.sum }, tools: lane.tools, protocol: lane.protocol || 'anthropic',
         effort: { asked: E.BB_EFFORT || null, sent: ef.sent }, upstream: up.upstream || null, login: lg.from, loginSha256: up.tokenSha256 || null, maxTokens: 64000,
+        ...(key ? { promptCacheKey: key } : {}),
     }, null, 1) + '\n');
 
     const boxEnv = [`BB_MODEL=${E.BB_MODEL}`, `BB_BBN_PROTOCOL=${lane.protocol || 'anthropic'}`, `BB_RESUME=${resumed ? 1 : 0}`, `BB_BBN_BASE=http://127.0.0.1:${lane.bridgePort}`, `BB_BRIDGE_PORT=${lane.bridgePort}`,
-        ...(ef.sent ? [`BB_EFFORT=${ef.sent}`] : []), ...(lastCtx ? [`BB_BBN_CONTEXT=${lastCtx.context}:${lastCtx.chars}`] : []), ...(E.BB_BBN_RETRY_S ? [`BB_BBN_RETRY_S=${E.BB_BBN_RETRY_S}`] : []), ...login.boxEnv].flatMap((kv) => ['--env', kv]);
+        ...(ef.sent ? [`BB_EFFORT=${ef.sent}`] : []), ...(key ? [`BB_BBN_CACHE_KEY=${key}`] : []), ...(lastCtx ? [`BB_BBN_CONTEXT=${lastCtx.context}:${lastCtx.chars}`] : []), ...(E.BB_BBN_RETRY_S ? [`BB_BBN_RETRY_S=${E.BB_BBN_RETRY_S}`] : []), ...login.boxEnv].flatMap((kv) => ['--env', kv]);
     const args = ['box', E.BB_SIDE, '--ro-at', sockDir, '/run/proxy', '--ro-at', path.join(LIB, 'box'), '/opt/lane', '--ro-at', path.join(LIB, 'neutral'), '/opt/bbn',
         ...boxEnv, '--', '/bin/bash', '/opt/lane/bbn-inbox.sh'];
     const child = cp.spawn(E.BB_BOX_EXE, args, { stdio: [fs.openSync(E.BB_PROMPT, 'r'), 'pipe', 'inherit'] });

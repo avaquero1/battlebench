@@ -315,6 +315,7 @@ fn a_match_on_the_neutral_lane_plays_end_to_end() {
     let li: Value = serde_json::from_str(&std::fs::read_to_string(side.join("lane/lane-info.json")).unwrap()).unwrap();
     let pinned: Value = serde_json::from_str(&std::fs::read_to_string(repo().join("lanes/api-key/neutral-claude/lane.json")).unwrap()).unwrap();
     assert_eq!(li["harness"], pinned["harness"], "the lane records the harness it ran, as pinned");
+    assert!(li.get("promptCacheKey").is_none() && !side.join("lane/session/cache-key").exists(), "the Messages protocol has no prompt_cache_key (it marks its cache with cache_control)");
     check_version_ran(&r.out);
     check_cell_key(&r.out, "claude-haiku-5-5");
     check_session_flag(&r.out);
@@ -415,6 +416,13 @@ fn a_match_on_the_neutral_openai_lane_plays_end_to_end() {
     check_tool_times(&r.out);
     assert_eq!((li["protocol"].as_str(), li["login"].as_str()), (Some("responses"), Some("env")));
     assert_eq!(li["effort"], json!({"asked": "low", "sent": "low"}));
+    // one prompt_cache_key for the side, made by the lane (a random id kept in its state, outside the box), in every request
+    // of the build and the break
+    let key = li["promptCacheKey"].as_str().expect("lane-info.json names the side's cache key").to_string();
+    let uuid = key.len() == 36 && key.char_indices().all(|(i, c)| if [8, 13, 18, 23].contains(&i) { c == '-' } else { c.is_ascii_digit() || ('a'..='f').contains(&c) });
+    assert!(uuid, "not a random id: {key}");
+    assert_eq!(std::fs::read_to_string(side.join("lane/session/cache-key")).unwrap().trim(), key);
+    assert!(main.iter().all(|x| x["body"]["prompt_cache_key"] == key.as_str()), "{:#?}", main.iter().map(|x| &x["body"]["prompt_cache_key"]).collect::<Vec<_>>());
     // the break resumed the build's session in the box: the build's reasoning items (encrypted) and calls came back unchanged
     let first_break = main[3];
     let input = first_break["body"]["input"].as_array().unwrap();
@@ -445,6 +453,7 @@ fn a_match_on_the_neutral_openai_lane_plays_end_to_end() {
     for k in ["OPENAI_API_KEY", "BB_LEDGER", "BB_STATE", "BB_BBN_", "BB_MODEL", "BB_EFFORT", "BB_RESUME", "BB_CLAUDE_UPSTREAM"] {
         assert!(!host.contains(k), "{k} in the box");
     }
+    assert!(!host.contains(key.as_str()), "the cache key is the lane's: the model's shell doesn't see it");
     // lane.out is the tool log the diagnostics read, as for every lane
     let out_text = std::fs::read_to_string(side.join("phases/break-1/lane.out")).unwrap();
     assert!(out_text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).all(|e| e["type"] == "tool_use" || e["type"] == "bbn"));
@@ -583,7 +592,7 @@ fn the_neutral_harness_tests_pass() {
     };
     let out = String::from_utf8_lossy(&o.stdout);
     assert!(o.status.success(), "{out}{}", String::from_utf8_lossy(&o.stderr));
-    assert!(out.contains("pass 35") && out.contains("fail 0"), "{out}");
+    assert!(out.contains("pass 36") && out.contains("fail 0"), "{out}");
 }
 
 /// A link the model left where the lane puts the session in the box (home/.bbn/session.json): break 1's resume meets it.

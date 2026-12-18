@@ -6,7 +6,7 @@
  "launch": "launch.sh",
  "models": ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6-luna"],
  "secret_env": ["OPENAI_API_KEY"],
- "harness": { "name": "bbn", "version": "1", "key": "bbn-1", "sha256": "8ef3451b49cb722c0060e548ba92aae1feca1a8e943406559c6f0fd38d2af55b" },
+ "harness": { "name": "bbn", "version": "1", "key": "bbn-1", "sha256": "3498bd68414502a33d54d1afa67ea8d315aa7070f8bb257d93140c2a4c8e30a0" },
  "protocol": "responses",
  "effort_map": {
   "gpt-6.3-astra": { "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max" },
