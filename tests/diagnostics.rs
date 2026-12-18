@@ -51,8 +51,8 @@ fn the_diagnostics_of_stand_in_matches_sit_beside_the_rating() {
     // The library, one match at a time.
     let [(_, mixed), (still, none)] = diag::match_sides(&matches.join("mixed")).unwrap();
     assert!(none.is_none(), "a house side has no Grounded or Size");
-    // running counts battles: five rounds of three
-    assert_eq!((still.rounds, still.errors, still.soft_stops, still.restarts), (15, 0, 0, 0));
+    // running counts both: five rounds of three battles
+    assert_eq!((still.rounds, still.battles, still.errors, still.soft_stops, still.restarts), (5, 15, 0, 0, 0));
     let m = mixed.unwrap();
     assert!(m.logged());
     let per: Vec<(&str, Option<bool>, Option<bool>)> = m.phases.iter().map(|p| (p.phase.as_str(), p.read_first, p.tested)).collect();
@@ -70,7 +70,7 @@ fn the_diagnostics_of_stand_in_matches_sit_beside_the_rating() {
     let res = json(&matches.join("faulty/result.json"));
     assert!(res["rounds"].as_array().unwrap().iter().all(|r| r["ticks"].as_u64().unwrap() > 360), "every round outlives the planned faults");
     // each battle of a round plays the same planned faults: five rounds of three battles
-    assert_eq!((f.rounds, f.errors, f.soft_stops, f.restarts, f.dead_rounds), (15, 30, 15, 15, 0));
+    assert_eq!((f.rounds, f.battles, f.errors, f.soft_stops, f.restarts, f.dead_battles, f.dead_rounds), (5, 15, 30, 15, 15, 0, 0));
     let (median, largest) = f.ops_median_max().unwrap();
     assert!(median < 1_000_000 && largest >= 150_000_000, "the hard stop's tick is the largest: {median} {largest}");
 
@@ -96,7 +96,11 @@ fn the_diagnostics_of_stand_in_matches_sit_beside_the_rating() {
     assert_eq!(mc["diagnostics"]["grounded"], json!({"logged": true, "read_first": [2, 3], "battled_after_last_edit": [3, 4], "unseen": 0}));
     assert_eq!(mc["diagnostics"]["size"][0]["changed"], json!([1, 1, 0, 1]));
     let fr = &r["cells"]["test/standin:faulty"]["diagnostics"]["running"];
-    assert_eq!((fr["errors_a_round"].as_f64(), fr["soft_stops_a_round"].as_f64(), fr["restarts_a_round"].as_f64()), (Some(2.0), Some(1.0), Some(1.0)));
+    assert_eq!((fr["rounds"].as_u64(), fr["battles"].as_u64()), (Some(5), Some(15)));
+    // two errors, a soft stop and a restart a battle; a round is three battles, so three times that
+    assert_eq!((fr["errors_a_battle"].as_f64(), fr["soft_stops_a_battle"].as_f64(), fr["restarts_a_battle"].as_f64()), (Some(2.0), Some(1.0), Some(1.0)));
+    assert_eq!((fr["errors_a_round"].as_f64(), fr["soft_stops_a_round"].as_f64(), fr["restarts_a_round"].as_f64()), (Some(6.0), Some(3.0), Some(3.0)));
+    assert_eq!((fr["dead_battles"].as_u64(), fr["dead_rounds"].as_u64()), (Some(0), Some(0)));
     assert!(r["cells"]["house:still"]["diagnostics"].get("grounded").is_none());
 
     // The Markdown: the diagnostics beside the rating, and none of them inside the table of 5.8.
@@ -112,8 +116,9 @@ fn the_diagnostics_of_stand_in_matches_sit_beside_the_rating() {
     let mixed_row = row(how, "stand-in mixed");
     assert!(mixed_row.starts_with(&format!("| stand-in mixed | {rating} | 2 of 3 breaks | 3 of 4 phases | 0.0 · 0.0 · 0.0 | ")), "the rating beside: {mixed_row}");
     assert_eq!(row(size, "stand-in mixed"), format!("| stand-in mixed | {rating} | {example} → {} → {example} → {} | 1 · 1 · 0 · 1 | 2.0 k · 2.0 k · 2.0 k · 2.0 k · 2.0 k |", example + 1, example + 1));
-    assert!(row(how, "stand-in faulty").contains("| no edit seen | 1 of 1 phases | 2.0 · 1.0 · 1.0 |"), "{}", row(how, "stand-in faulty"));
-    assert!(row(how, "still").contains("| — | — | 0.0 · 0.0 · 0.0 |"), "{}", row(how, "still"));
+    assert!(how.contains("restarts a battle | Errors · soft stops · restarts a round |"), "both are labelled:\n{how}");
+    assert!(row(how, "stand-in faulty").contains("| no edit seen | 1 of 1 phases | 2.0 · 1.0 · 1.0 | 6.0 · 3.0 · 3.0 |"), "{}", row(how, "stand-in faulty"));
+    assert!(row(how, "still").contains("| — | — | 0.0 · 0.0 · 0.0 | 0.0 · 0.0 · 0.0 |"), "{}", row(how, "still"));
     assert!(row(size, "still").ends_with("| — | — | — |"), "{}", row(size, "still"));
     let scripts = section(&md, "### The scripts", "### How");
     assert!(scripts.lines().any(|l| l.starts_with("| stand-in mixed |") && l.matches('%').count() >= 5), "{scripts}");
@@ -125,7 +130,7 @@ fn the_diagnostics_of_stand_in_matches_sit_beside_the_rating() {
         assert!(!t.contains(word), "the page's table holds {word:?}");
     }
     let d = section(&page, "<h2 class=\"cap\">Diagnostics</h2>", "</section>");
-    for want in ["How it worked", "Size", "Gauntlet by version", "2 of 3 breaks", "3 of 4 phases", "2.0 · 1.0 · 1.0", "1 · 1 · 0 · 1", "data-l=\"Read the record first\""] {
+    for want in ["How it worked", "Size", "Gauntlet by version", "2 of 3 breaks", "3 of 4 phases", "2.0 · 1.0 · 1.0", "6.0 · 3.0 · 3.0", "restarts a round", "1 · 1 · 0 · 1", "data-l=\"Read the record first\""] {
         assert!(d.contains(want), "the page's diagnostics have no {want:?}");
     }
     assert!(page.find("The table").unwrap() < page.find("How it worked").unwrap());

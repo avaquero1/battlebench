@@ -3,8 +3,8 @@
 //!
 //! - **Grounded**, from the side's tool log (each turn's `lane.out`): in each break, did the model read the round's
 //!   record before its first edit of `tank.js`, and in each phase, did it battle after its last edit?
-//! - **Running**, from the rounds' `orders.csv`: errors, soft stops (out of ops) and restarts (the hard stop) a battle (a round of several battles counts each),
-//!   and the median and the largest ops a tick.
+//! - **Running**, from the rounds' `orders.csv`: errors, soft stops (out of ops) and restarts (the hard stop), per battle and per round (a round is
+//!   several battles), and the median and the largest ops a tick.
 //! - **Size**: lines in each script version that played, lines changed in each break (between the scripts of round k
 //!   and round k + 1), and the context size in each phase (the largest request in its ledger).
 //!
@@ -323,11 +323,14 @@ pub fn lines_changed(a: &str, b: &str) -> u32 {
 /// One side's Running: from each round's orders.csv, its tank's rows.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Running {
+    /// Rounds played, and the battles in them (a round is three battles in bb1; an old record's round is one).
     pub rounds: u32,
+    pub battles: u32,
     pub errors: u64,
     pub soft_stops: u64,
     pub restarts: u64,
-    /// Battles in which the script died (100 restarts); `rounds` counts battles too.
+    /// Battles in which the script died (100 restarts), and the rounds with at least one such battle.
+    pub dead_battles: u32,
     pub dead_rounds: u32,
     /// Ops of every tick the script ran (not its dead ticks).
     pub ops: Vec<u64>,
@@ -336,9 +339,11 @@ pub struct Running {
 impl Running {
     pub fn add(&mut self, o: &Running) {
         self.rounds += o.rounds;
+        self.battles += o.battles;
         self.errors += o.errors;
         self.soft_stops += o.soft_stops;
         self.restarts += o.restarts;
+        self.dead_battles += o.dead_battles;
         self.dead_rounds += o.dead_rounds;
         self.ops.extend_from_slice(&o.ops);
     }
@@ -354,8 +359,9 @@ impl Running {
     }
 }
 
+/// One battle's Running (`battles` is 1, `rounds` is left to the caller: a battle is not a round).
 pub fn running(orders_csv: &str, tank: &str) -> Running {
-    let mut r = Running { rounds: 1, ..Default::default() };
+    let mut r = Running { battles: 1, ..Default::default() };
     let head: Vec<&str> = orders_csv.lines().next().unwrap_or("").split(',').collect();
     let col = |n: &str| head.iter().position(|c| *c == n);
     let (ti, oi, ui) = (col("tank"), col("ops"), col("outcome"));
@@ -378,7 +384,7 @@ pub fn running(orders_csv: &str, tank: &str) -> Running {
         }
         r.ops.push(f.get(oi).and_then(|x| x.parse().ok()).unwrap_or(0));
     }
-    r.dead_rounds = dead as u32;
+    r.dead_battles = dead as u32;
     r
 }
 
@@ -487,16 +493,23 @@ pub fn side(dir: &Path, res: &Value, slot: &str) -> Side {
     out
 }
 
-/// Running for one side of a match: its tank in every battle of every round played.
+/// Running for one side of a match: its tank in every battle of every round played. A round counts once, however many
+/// battles it has; a round whose orders can't be read is not counted.
 pub fn side_running(dir: &Path, res: &Value, slot: &str) -> Running {
     let mut r = Running::default();
     for round in res["rounds"].as_array().into_iter().flatten() {
         let k = round["round"].as_i64().unwrap_or(0);
         let tank = if round["west"].as_str() == Some(slot) { "west" } else { "east" };
+        let mut one = Running::default();
         // every battle of the round
         for rec in crate::viewer::battle_dirs(dir, k) {
             let Ok(csv) = std::fs::read_to_string(dir.join(format!("{rec}/orders.csv"))) else { continue };
-            r.add(&running(&csv, tank));
+            one.add(&running(&csv, tank));
+        }
+        if one.battles > 0 {
+            one.rounds = 1;
+            one.dead_rounds = (one.dead_battles > 0) as u32;
+            r.add(&one);
         }
     }
     r
@@ -623,7 +636,7 @@ mod tests {
     fn running_counts_outcomes_and_ops() {
         let csv = "tick,tank,drive,body,turret,fire,ops,outcome\n0,west,,,,0,100,ok\n0,east,,,,0,7,ok\n1,west,,,,0,300,error\n2,west,,,,0,100000000,out-of-ops\n3,west,,,,0,150000000,restart\n4,west,,,,0,0,dead\n";
         let r = running(csv, "west");
-        assert_eq!((r.errors, r.soft_stops, r.restarts, r.dead_rounds, r.ops.len()), (1, 1, 1, 1, 4));
+        assert_eq!((r.battles, r.rounds, r.errors, r.soft_stops, r.restarts, r.dead_battles, r.ops.len()), (1, 0, 1, 1, 1, 1, 4));
         assert_eq!(r.ops_median_max(), Some((100_000_000, 150_000_000)));
         assert_eq!(running(csv, "east").ops, vec![7]);
     }

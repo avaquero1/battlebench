@@ -29,16 +29,21 @@ pub struct Cell {
     pub failures: Vec<String>,
     pub matches: [u32; 3], // won, lost, drawn (rated matches only)
     pub rounds: [u32; 3],
-    /// Dollars at list price of each completed side, and of each build and break (design 5.3).
+    /// Dollars at list price of each completed side, and of each build and break of the completed sides (design 5.3,
+    /// 5.5: failed sides are left out of the means and listed).
     pub usd: Vec<f64>,
+    /// Dollars at list price of every model side of the cell, whatever its end (refused, void and the rest too): the
+    /// real charge counts what was spent, not what was finished.
+    pub spent: f64,
     pub build_usd: Vec<f64>,
     pub break_usd: Vec<f64>,
-    /// Wall time of each build and break, and the time paused (the deal's pauses) and held (our caps).
+    /// Wall time of each build and break, and the time paused (the deal's pauses) and held (our caps), of the
+    /// completed sides.
     pub build_s: Vec<f64>,
     pub break_s: Vec<f64>,
     pub paused_s: f64,
     pub held_s: f64,
-    /// Practice battles the side ran (from its arena's log); `practice_floor` is set when only the records kept in
+    /// Practice battles the completed sides ran (from their arenas' logs); `practice_floor` is set when only the records kept in
     /// `work/practice` could be counted (an arena from before the log said so: a lower bound).
     pub practice: u32,
     pub practice_floor: bool,
@@ -48,7 +53,7 @@ pub struct Cell {
     pub limits: BTreeMap<String, u32>,
     /// Every flag of every side: (match id, flag).
     pub flags: Vec<(String, String)>,
-    /// Errors, soft stops, restarts and ops a tick over every round played (design 5.7's Running).
+    /// Errors, soft stops, restarts and ops a tick over every battle played, and the rounds they make (design 5.7's Running).
     pub running: crate::diag::Running,
     /// Each model side's Grounded and Size (design 5.7).
     pub sides: Vec<crate::diag::Side>,
@@ -81,7 +86,7 @@ impl Cell {
         if self.house {
             "—".into()
         } else if self.lane.starts_with("api-key/") {
-            format!("API credit {}", money(self.usd.iter().sum()))
+            format!("API credit {}", money(self.spent))
         } else if self.lane.starts_with("plan/") {
             "plan".into()
         } else if self.lane.starts_with("test/") {
@@ -112,6 +117,8 @@ pub struct Played {
     pub test: bool,
     /// The experiment the match belongs to: its deal and pack (see `experiment_key`).
     pub experiment: String,
+    /// What the experiment's key leaves out, as the match recorded it: the engine, the guest and the price file.
+    pub versions: [String; 3],
 }
 
 /// The cell a side plays as (design 5.2): its lane, model and effort, or the house bot.
@@ -126,16 +133,70 @@ pub fn cell_key(spec: &Value) -> String {
     }
 }
 
-/// The experiment of a match (its match.json): the deal's name and the pack's id. Ratings and costs from matches of
-/// different deals (other limits, other prices) or other packs (other instructions) are not comparable.
+/// A deal as one string with its keys in order and its `note` (prose) left out, for `deal_hash`.
+fn canonical(v: &Value, out: &mut String) {
+    match v {
+        Value::Object(m) => {
+            let mut keys: Vec<&String> = m.keys().collect();
+            keys.sort();
+            out.push('{');
+            for (i, k) in keys.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&Value::String(k.clone()).to_string());
+                out.push(':');
+                canonical(&m[k], out);
+            }
+            out.push('}');
+        }
+        Value::Array(a) => {
+            out.push('[');
+            for (i, x) in a.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                canonical(x, out);
+            }
+            out.push(']');
+        }
+        other => out.push_str(&other.to_string()),
+    }
+}
+
+/// The first 8 hex digits of the SHA-256 of the deal a match recorded, as canonical JSON without its `note`: two deals
+/// with the same name and different numbers (battles, limits, prices) have different hashes.
+pub fn deal_hash(deal: &Value) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let mut d = deal.as_object()?.clone();
+    d.remove("note");
+    let mut text = String::new();
+    canonical(&Value::Object(d), &mut text);
+    Some(Sha256::digest(text.as_bytes()).iter().take(4).map(|b| format!("{b:02x}")).collect())
+}
+
+/// The experiment of a match (its match.json): the deal's name, the pack's id and a hash of the deal as the match
+/// recorded it (`bb1/48df4e53c836abe2/9c1d04aa`). Ratings and costs from matches of different deals (other limits,
+/// other prices, a different number of battles) or other packs (other instructions) are not comparable. The engine, the
+/// guest and the price file stay out of the key until the v1 freeze, since every engine fix changes them; a report
+/// warns when matches of one experiment differ in them (`experiment_notes`).
 pub fn experiment_key(m: &Value) -> String {
     let deal = m["deal"]["name"].as_str().unwrap_or("?");
     let pack = m["versions"]["pack"].as_str().unwrap_or("");
-    if pack.is_empty() {
-        deal.to_string()
-    } else {
-        format!("{deal}/{pack}")
+    let mut key = deal.to_string();
+    if !pack.is_empty() {
+        key = format!("{key}/{pack}");
     }
+    if let Some(h) = deal_hash(&m["deal"]) {
+        key = format!("{key}/{h}");
+    }
+    key
+}
+
+/// Whether `want` names the experiment `key`: its whole key, or the front of it up to a `/` (the deal's name, or the
+/// deal's name and the pack's id).
+pub fn names_experiment(key: &str, want: &str) -> bool {
+    key == want || key.strip_prefix(want).is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// Which matches a report may combine.
@@ -151,6 +212,8 @@ pub struct Choice {
 #[derive(Debug, Default)]
 pub struct Selected {
     pub dirs: Vec<PathBuf>,
+    /// The match id of each folder in `dirs`.
+    pub ids: Vec<String>,
     /// (match id, why) of each folder left out.
     pub left_out: Vec<(String, String)>,
     /// The experiments of the folders used, with their match counts.
@@ -187,7 +250,7 @@ pub fn select(dirs: &[PathBuf], choice: &Choice) -> Result<Selected, String> {
     let mut keep: Vec<(PathBuf, String, String, bool)> = vec![];
     if let Some(want) = &choice.experiment {
         for a in all {
-            if a.2 == *want || a.2.split('/').next() == Some(want.as_str()) {
+            if names_experiment(&a.2, want) {
                 keep.push(a);
             } else {
                 out.left_out.push((a.1, format!("experiment {}, not {want}", a.2)));
@@ -221,6 +284,7 @@ pub fn select(dirs: &[PathBuf], choice: &Choice) -> Result<Selected, String> {
             list.join("\n")
         ));
     }
+    out.ids = keep.iter().map(|a| a.1.clone()).collect();
     out.dirs = keep.into_iter().map(|a| a.0).collect();
     Ok(out)
 }
@@ -315,7 +379,8 @@ fn practice(side: &Path) -> (u32, bool) {
     if !counted.is_empty() || log.contains("counts practice battles") {
         return (counted.iter().sum(), false);
     }
-    let kept = std::fs::read_dir(side.join("work/practice")).map(|d| d.count() as u32).unwrap_or(0);
+    // work/ is the model's: a link there must not take the count outside the match folder.
+    let kept = crate::hostfile::host_dir(side, "work/practice").and_then(|d| std::fs::read_dir(d).map_err(|e| e.to_string())).map(|d| d.count() as u32).unwrap_or(0);
     (kept, kept > 0)
 }
 
@@ -328,7 +393,7 @@ pub fn count(dirs: &[PathBuf]) -> Result<(BTreeMap<String, Cell>, Vec<Played>), 
         let res = read_json(&dir.join("result.json")).map_err(|e| format!("{}: {e}", dir.display()))?;
         let m = read_json(&dir.join("match.json")).unwrap_or(Value::Null);
         let rated = res["label"].as_str() == Some("rated");
-        let id = res["id"].as_str().unwrap_or("match").to_string();
+        let id = res["id"].as_str().map(String::from).unwrap_or_else(|| dir.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default());
         let winner = match res["winner"].as_str() {
             Some("A") => Some(0),
             Some("B") => Some(1),
@@ -354,7 +419,11 @@ pub fn count(dirs: &[PathBuf]) -> Result<(BTreeMap<String, Cell>, Vec<Played>), 
             c.house = spec["kind"].as_str() == Some("house");
             c.played += 1;
             let label = s["label"].as_str().unwrap_or("");
-            if matches!(label, "completed" | "house") {
+            let completed = matches!(label, "completed" | "house");
+            if !c.house {
+                c.spent += s["usd"].as_f64().unwrap_or(0.0);
+            }
+            if completed {
                 c.completed += 1;
                 if !c.house {
                     c.usd.push(s["usd"].as_f64().unwrap_or(0.0));
@@ -368,7 +437,9 @@ pub fn count(dirs: &[PathBuf]) -> Result<(BTreeMap<String, Cell>, Vec<Played>), 
                     *c.limits.entry(l).or_default() += 1;
                 }
             }
-            if !c.house {
+            // The means of cost and time are over completed sides: a side that failed at its build has no breaks, and one
+            // that was void has a clock of its own, so both would pull the means toward nothing (design 5.5).
+            if !c.house && completed {
                 for p in phase_costs(s["phases"].as_array().map(Vec::as_slice).unwrap_or(&[])) {
                     if p.name == "build" {
                         c.build_usd.push(p.usd);
@@ -383,6 +454,8 @@ pub fn count(dirs: &[PathBuf]) -> Result<(BTreeMap<String, Cell>, Vec<Played>), 
                 let (n, floor) = practice(&dir.join("sides").join(slot));
                 c.practice += n;
                 c.practice_floor |= floor;
+            }
+            if !c.house {
                 let mut versions: Vec<(String, PathBuf)> = vec![];
                 for x in s["scripts"].as_array().into_iter().flatten() {
                     let (Some(p), sha) = (x["script"].as_str(), x["sha256"].as_str().unwrap_or("")) else { continue };
@@ -442,6 +515,11 @@ pub fn count(dirs: &[PathBuf]) -> Result<(BTreeMap<String, Cell>, Vec<Played>), 
             ended: res["ended"].as_str().unwrap_or("").chars().take(10).collect(),
             test: m["deal"]["test"].as_bool().unwrap_or(false),
             experiment: experiment_key(&m),
+            versions: [
+                m["versions"]["engine_sha256"].as_str().unwrap_or("").to_string(),
+                m["versions"]["guest_sha256"].as_str().unwrap_or("").to_string(),
+                m["versions"]["prices"].as_str().unwrap_or("").to_string(),
+            ],
         });
     }
     Ok((cells, played))
@@ -562,7 +640,9 @@ fn dots(v: &[f64], f: impl Fn(f64) -> String) -> String {
 pub struct DiagText {
     pub read_first: String,
     pub tested: String,
+    /// Errors · soft stops · restarts a battle, and a round (a round is the sum of its battles).
     pub running: String,
+    pub running_round: String,
     pub ops: String,
     pub lines: String,
     pub changed: String,
@@ -588,13 +668,16 @@ pub fn diag_text(c: &Cell) -> DiagText {
         }
     };
     let r = &c.running;
-    let per = |n: u64| n as f64 / r.rounds.max(1) as f64;
-    let running = if r.rounds == 0 {
-        dash()
-    } else {
-        let dead = if r.dead_rounds > 0 { format!(" · dead in {}", r.dead_rounds) } else { String::new() };
-        format!("{:.1} · {:.1} · {:.1}{dead}", per(r.errors), per(r.soft_stops), per(r.restarts))
+    let each = |n: u64, of: u32| n as f64 / of.max(1) as f64;
+    let line = |of: u32, dead: u32| {
+        if of == 0 {
+            dash()
+        } else {
+            let dead = if dead > 0 { format!(" · dead in {dead} of {of}") } else { String::new() };
+            format!("{:.1} · {:.1} · {:.1}{dead}", each(r.errors, of), each(r.soft_stops, of), each(r.restarts, of))
+        }
     };
+    let (running, running_round) = (line(r.battles, r.dead_battles), line(r.rounds, r.dead_rounds));
     let ops = match r.ops_median_max() {
         Some((m, x)) => format!("{} · {} ({:.0}%)", count_k(m as f64), count_k(x as f64), x as f64 * 100.0 / crate::sandbox::Limits::BB1.tick_ops as f64),
         None => dash(),
@@ -614,8 +697,42 @@ pub fn diag_text(c: &Cell) -> DiagText {
     let changed = dots(&mean_at(&sides.iter().map(|s| f(&s.changed)).collect::<Vec<_>>()), num);
     let ctx: Vec<Vec<f64>> = sides.iter().map(|s| s.context.iter().filter_map(|(_, c)| c.map(|c| c as f64)).collect()).collect();
     let context = dots(&mean_at(&ctx), count_k);
-    DiagText { read_first: ground(sum(crate::diag::Side::read_first), "breaks"), tested: ground(sum(crate::diag::Side::tested), "phases"), running, ops, lines, changed, context }
+    DiagText { read_first: ground(sum(crate::diag::Side::read_first), "breaks"), tested: ground(sum(crate::diag::Side::tested), "phases"), running, running_round, ops, lines, changed, context }
 }
+
+/// The cost and time of one model cell as text (design 5.3), for the page and the Markdown report. Dollars, times, pauses
+/// and practice are per completed side; the real charge is everything the cell's sides spent, failed and void ones too.
+pub struct CostText {
+    pub usd: String,
+    pub build_usd: String,
+    pub break_usd: String,
+    pub charge: String,
+    pub build_s: String,
+    pub break_s: String,
+    pub paused: String,
+    pub held: String,
+    pub practice: String,
+}
+
+pub fn cost_text(c: &Cell) -> CostText {
+    let dash = || "—".to_string();
+    let sides = c.completed as f64;
+    let per_side = |v: f64| if c.completed == 0 { dash() } else { minutes(v / sides) };
+    CostText {
+        usd: c.usd_per_side().map(money).unwrap_or_else(dash),
+        build_usd: Cell::mean(&c.build_usd).map(money).unwrap_or_else(dash),
+        break_usd: Cell::mean(&c.break_usd).map(money).unwrap_or_else(dash),
+        charge: c.charge(),
+        build_s: Cell::mean(&c.build_s).map(minutes).unwrap_or_else(dash),
+        break_s: Cell::mean(&c.break_s).map(minutes).unwrap_or_else(dash),
+        paused: per_side(c.paused_s),
+        held: per_side(c.held_s),
+        practice: if c.completed == 0 { dash() } else { format!("{}{}", if c.practice_floor { "≥ " } else { "" }, thousands(c.practice as f64 / sides)) },
+    }
+}
+
+/// What the cost table's numbers count (the footnote under it, plain text).
+pub const COST_NOTE: &str = "Dollars at list price from the gateway's token counts and the dated price file, never the CLI's own figure; a plan is priced the same way, on paper. $ per side, Build $, Break $, the times, Paused · held and Practice battles are means over the cell's completed sides: a refused, no-script, stalled or void side is left out of them and listed under Completed. Real charge is what all the cell's sides spent, those too. Paused and held: per side (held = our own cap stopped both clocks). Practice battles: per side, from the arena's log (≥: only the records kept could be counted). The three numbers are never added together.";
 
 /// The gauntlet score of every script version, per side ("30% → 32%; 28%"), from the ratings file.
 pub fn versions_text(ratings: Option<&Value>, key: &str) -> String {
@@ -634,7 +751,7 @@ pub fn page(dirs: &[PathBuf], ratings: Option<&Value>, title: &str) -> Result<St
 }
 
 /// The note on top of a season page or report: the experiments the matches come from and what was left out.
-/// Plain text, one string a line.
+/// Plain text, one string a line. A note that starts as `is_warning` says is a warning.
 pub fn experiment_notes(played: &[Played], ratings: Option<&Value>) -> Vec<String> {
     let mut by: BTreeMap<&str, usize> = BTreeMap::new();
     for p in played {
@@ -647,6 +764,22 @@ pub fn experiment_notes(played: &[Played], ratings: Option<&Value>) -> Vec<Strin
     } else if let Some((k, n)) = by.iter().next() {
         v.push(format!("Experiment {k}: {n} match{}.", if *n == 1 { "" } else { "es" }));
     }
+    // What the key leaves out: matches of one experiment may still differ in the engine, the guest and the prices.
+    for (i, what) in ["engine", "guest", "price file"].iter().enumerate() {
+        let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
+        for p in played.iter().filter(|p| !p.versions[i].is_empty()) {
+            *seen.entry(p.versions[i].as_str()).or_default() += 1;
+        }
+        if seen.len() > 1 {
+            let list: Vec<String> = seen.iter().map(|(k, n)| format!("{} ({n})", if i < 2 { &k[..k.len().min(12)] } else { k })).collect();
+            v.push(format!("Differing {what}: {}. These matches are one experiment, but the {what} changed between them; compare their results with care.", list.join(", ")));
+        }
+    }
+    if let Some(r) = ratings {
+        if let Some(why) = ratings_mismatch(r, played) {
+            v.push(format!("The ratings file does not match these matches: {why}. Its ratings are for other matches; run `battlebench report` again."));
+        }
+    }
     let left: Vec<&Value> = ratings.and_then(|r| r["left_out"].as_array()).into_iter().flatten().collect();
     if !left.is_empty() {
         let list: Vec<String> = left.iter().map(|l| format!("{} ({})", l["id"].as_str().unwrap_or("?"), l["why"].as_str().unwrap_or("?"))).collect();
@@ -657,6 +790,32 @@ pub fn experiment_notes(played: &[Played], ratings: Option<&Value>) -> Vec<Strin
         v.push(format!("Cells that never met, even through other cells: {}. Their ratings cannot be compared with each other.", list.join(" | ")));
     }
     v
+}
+
+/// Whether a note of `experiment_notes` is a warning (the page and the report set it apart).
+pub fn is_warning(note: &str) -> bool {
+    note.starts_with("Mixed") || note.starts_with("Differing") || note.starts_with("The ratings file")
+}
+
+/// The match ids a ratings file says it was fitted from (`match_ids`), sorted; None for a file that doesn't list them.
+pub fn ratings_ids(r: &Value) -> Option<Vec<String>> {
+    let mut v: Vec<String> = r["match_ids"].as_array()?.iter().filter_map(|x| x.as_str().map(String::from)).collect();
+    v.sort();
+    Some(v)
+}
+
+/// Why `ratings` was not fitted from exactly `played` (None: it was, or it is a file that doesn't say, such as a ladder
+/// made from house-bot series or the made-up example).
+pub fn ratings_mismatch(ratings: &Value, played: &[Played]) -> Option<String> {
+    let have = ratings_ids(ratings)?;
+    let mut want: Vec<String> = played.iter().map(|p| p.id.clone()).collect();
+    want.sort();
+    if have == want {
+        return None;
+    }
+    let extra = have.iter().filter(|i| !want.contains(i)).count();
+    let missing = want.iter().filter(|i| !have.contains(i)).count();
+    Some(format!("it was fitted from {} match{}, {extra} not in this page's {} and {missing} of them missing from it", have.len(), if have.len() == 1 { "" } else { "es" }, want.len()))
 }
 
 /// The page. With `out` (the folder the page goes to) a match is a link only when its replay page is there.
@@ -701,7 +860,7 @@ pub fn page_in(dirs: &[PathBuf], ratings: Option<&Value>, title: &str, out: Opti
         None => h.push_str("<p class=\"note\">No ratings file: the rating columns are empty until the ladder has been fitted.</p>"),
     }
     for n in experiment_notes(&played, ratings) {
-        write!(h, "<p class=\"note{}\">{}</p>", if n.starts_with("Mixed") { " warn" } else { "" }, html_escape(&n)).unwrap();
+        write!(h, "<p class=\"note{}\">{}</p>", if is_warning(&n) { " warn" } else { "" }, html_escape(&n)).unwrap();
     }
     if played.iter().any(|p| p.test) {
         h.push_str("<p class=\"note\">Matches on a test deal (stand-ins and house bots) play the real rules with limits in seconds; their dollars are made-up test prices.</p>");
@@ -774,25 +933,24 @@ pub fn page_in(dirs: &[PathBuf], ratings: Option<&Value>, title: &str, out: Opti
     if !models.is_empty() {
         h.push_str("<section><h2 class=\"cap\">Cost and time per side</h2><div class=\"scroll\"><table><thead><tr><th>Cell</th><th>$ per side</th><th>Build $</th><th>Break $</th><th>Real charge</th><th>Build time</th><th>Break time</th><th>Paused · held</th><th>Practice battles</th></tr></thead><tbody>");
         for (_, c) in &models {
-            let sides = c.completed.max(1) as f64;
+            let t = cost_text(c);
             write!(
                 h,
-                "<tr><td><b>{}</b></td><td class=\"num\" data-l=\"$ per side\">{}</td><td class=\"num\" data-l=\"Build $\">{}</td><td class=\"num\" data-l=\"Break $\">{}</td><td data-l=\"Real charge\">{}</td><td class=\"num\" data-l=\"Build time\">{}</td><td class=\"num\" data-l=\"Break time\">{}</td><td class=\"num\" data-l=\"Paused · held\">{} · {}</td><td class=\"num\" data-l=\"Practice battles\">{}{}</td></tr>",
+                "<tr><td><b>{}</b></td><td class=\"num\" data-l=\"$ per side\">{}</td><td class=\"num\" data-l=\"Build $\">{}</td><td class=\"num\" data-l=\"Break $\">{}</td><td data-l=\"Real charge\">{}</td><td class=\"num\" data-l=\"Build time\">{}</td><td class=\"num\" data-l=\"Break time\">{}</td><td class=\"num\" data-l=\"Paused · held\">{} · {}</td><td class=\"num\" data-l=\"Practice battles\">{}</td></tr>",
                 html_escape(&c.display_name()),
-                c.usd_per_side().map(money).unwrap_or("—".into()),
-                Cell::mean(&c.build_usd).map(money).unwrap_or("—".into()),
-                Cell::mean(&c.break_usd).map(money).unwrap_or("—".into()),
-                html_escape(&c.charge()),
-                Cell::mean(&c.build_s).map(minutes).unwrap_or("—".into()),
-                Cell::mean(&c.break_s).map(minutes).unwrap_or("—".into()),
-                minutes(c.paused_s / sides),
-                minutes(c.held_s / sides),
-                if c.practice_floor { "≥ " } else { "" },
-                thousands(c.practice as f64 / c.played.max(1) as f64),
+                t.usd,
+                t.build_usd,
+                t.break_usd,
+                html_escape(&t.charge),
+                t.build_s,
+                t.break_s,
+                t.paused,
+                t.held,
+                t.practice,
             )
             .unwrap();
         }
-        h.push_str("</tbody></table></div><p class=\"foot\">Dollars at list price from the gateway's token counts and the dated price file, never the CLI's own figure; a plan is priced the same way, on paper. Build $ and time: the mean build; Break: the mean break. Paused and held: per side (held = our own cap stopped both clocks). Practice battles: per side, from the arena's log (≥: only the records kept could be counted). The three numbers are never added together.</p></section>");
+        write!(h, "</tbody></table></div><p class=\"foot\">{}</p></section>", html_escape(COST_NOTE)).unwrap();
     }
 
     // Diagnostics (5.7), beside the rating, never in it: two tables, each with the rating beside it for reading.
@@ -816,22 +974,23 @@ pub fn page_in(dirs: &[PathBuf], ratings: Option<&Value>, title: &str, out: Opti
         .unwrap();
     }
     h.push_str("</tbody></table></div><p class=\"foot\">Build: the gauntlet score of the first script (the six house bots on every gauntlet map, both sides, draws half). General: the last script's score minus the first's, in points. Gauntlet by version: every script version that played, in order; a version is played on the gauntlet once, whatever side or match hands it in again. Bounce-back: the win rate in the round after a lost round.</p>");
-    h.push_str("<h3 class=\"sub\">How it worked</h3><div class=\"scroll\"><table><thead><tr><th>Cell</th><th>Rating</th><th>Read the record first</th><th>Battled after the last edit</th><th>Errors · soft stops · restarts a battle</th><th>Ops a tick: median · largest</th></tr></thead><tbody>");
+    h.push_str("<h3 class=\"sub\">How it worked</h3><div class=\"scroll\"><table><thead><tr><th>Cell</th><th>Rating</th><th>Read the record first</th><th>Battled after the last edit</th><th>Errors · soft stops · restarts a battle</th><th>Errors · soft stops · restarts a round</th><th>Ops a tick: median · largest</th></tr></thead><tbody>");
     let diags: Vec<DiagText> = rows.iter().map(|(_, c)| diag_text(c)).collect();
     for ((key, c), d) in rows.iter().zip(&diags) {
         write!(
             h,
-            "<tr><td><b>{}</b></td><td class=\"num t3\" data-l=\"Rating\">{}</td><td class=\"full\" data-l=\"Read the record first\">{}</td><td class=\"full\" data-l=\"Battled after the last edit\">{}</td><td class=\"num full\" data-l=\"Errors · soft stops · restarts a battle\">{}</td><td class=\"num full\" data-l=\"Ops a tick: median · largest\">{}</td></tr>",
+            "<tr><td><b>{}</b></td><td class=\"num t3\" data-l=\"Rating\">{}</td><td class=\"full\" data-l=\"Read the record first\">{}</td><td class=\"full\" data-l=\"Battled after the last edit\">{}</td><td class=\"num full\" data-l=\"Errors · soft stops · restarts a battle\">{}</td><td class=\"num full\" data-l=\"Errors · soft stops · restarts a round\">{}</td><td class=\"num full\" data-l=\"Ops a tick: median · largest\">{}</td></tr>",
             html_escape(&c.display_name()),
             rating_text(key),
             html_escape(&d.read_first),
             html_escape(&d.tested),
             html_escape(&d.running),
+            html_escape(&d.running_round),
             html_escape(&d.ops),
         )
         .unwrap();
     }
-    h.push_str("</tbody></table></div><p class=\"foot\">Grounded, from the side's tool log: in how many breaks with an edit the model read that round's record before its first edit of tank.js, and in how many phases with an edit it battled (arena battle, series or ghost) after its last edit. Unseen: the script changed but no edit was in the log. Running: ticks a battle that ended in an error, a soft stop (out of ops) or a restart (the hard stop); ops a tick against the 100 M budget.</p>");
+    h.push_str("</tbody></table></div><p class=\"foot\">Grounded, from the side's tool log: in how many breaks with an edit the model read that round's record before its first edit of tank.js, and in how many phases with an edit it battled (arena battle, series or ghost) after its last edit. Unseen: the script changed but no edit was in the log. Running: ticks that ended in an error, a soft stop (out of ops) or a restart (the hard stop), as a mean per battle and per round (a round is the sum of its three battles); ops a tick against the 100 M budget.</p>");
     h.push_str("<h3 class=\"sub\">Size</h3><div class=\"scroll\"><table><thead><tr><th>Cell</th><th>Rating</th><th>Lines in tank.js</th><th>Lines changed per break</th><th>Context per phase</th></tr></thead><tbody>");
     for ((key, c), d) in rows.iter().zip(&diags) {
         write!(
@@ -1045,11 +1204,36 @@ fn chart(points: &[(String, Option<String>, f64, f64, f64, f64)], ratings: Optio
     s
 }
 
+/// The ratings file beside the page, when it is there and was fitted from exactly `ids`; otherwise None, and one line
+/// says why it was left out.
+fn beside(file: &Path, ids: &[String]) -> Option<Value> {
+    if !file.is_file() {
+        return None;
+    }
+    let left_out = |why: String| {
+        println!("left out {}: {why}", file.display());
+        None
+    };
+    let r = match read_json(file) {
+        Ok(r) => r,
+        Err(e) => return left_out(e),
+    };
+    let Some(have) = ratings_ids(&r) else {
+        return left_out("it does not list the matches it was fitted from; run `battlebench report` again, or pass it with --ratings".into());
+    };
+    let mut want = ids.to_vec();
+    want.sort();
+    if have != want {
+        return left_out(format!("it was fitted from {} match{}, these are {}; run `battlebench report` again, or pass it with --ratings", have.len(), if have.len() == 1 { "" } else { "es" }, want.len()));
+    }
+    Some(r)
+}
+
 const USAGE: &str = "battlebench season [MATCH_DIR...] [--matches DIR] [--ratings FILE] [--title T] [--name FILE.html] [--out DIR]
                   [--experiment KEY] [--mixed]
     The season page (design 5.4, 5.8): the match folders given, else every match folder under DIR (default: the
     settings' \"matches\"). Ratings come from FILE (bb1-ratings/1), else from NAME-ratings.json beside the page
-    (`battlebench report` writes it); without one the rating columns are empty. Written
+    (`battlebench report` writes it) when it was fitted from exactly these matches; without one the rating columns are empty. Written
     to --out (default: the settings' \"views\") as FILE.html (default season.html). A match is a link only when its
     replay page (`battlebench view`) is already in --out. The folders must be one experiment (a deal and a pack):
     matches on a test deal are left out when there are others, and several experiments are refused unless
@@ -1098,9 +1282,12 @@ pub fn main(args: &[String]) -> Result<(), String> {
     }
     let dirs = picked.dirs;
     let out = crate::viewer::out_dir(out)?;
-    // Without --ratings, the ratings file `battlebench report` wrote beside the page, if there is one.
-    let ratings = ratings.or_else(|| Some(out.join(format!("{}-ratings.json", name.trim_end_matches(".html")))).filter(|p| p.is_file()));
-    let ratings = ratings.map(|p| read_json(&p)).transpose()?;
+    // A ratings file from --ratings is used as given (the page warns when it names other matches). Without it, the one
+    // `battlebench report` wrote beside the page, but only when it was fitted from exactly these matches.
+    let ratings = match ratings {
+        Some(p) => Some(read_json(&p)?),
+        None => beside(&out.join(format!("{}-ratings.json", name.trim_end_matches(".html"))), &picked.ids),
+    };
     let page = page_in(&dirs, ratings.as_ref(), &title, Some(&out))?;
     let file = crate::viewer::write_page(&out, &name, &page)?;
     println!("{} ({} matches, {} KB)", file.display(), dirs.len(), page.len().div_ceil(1024));
