@@ -240,3 +240,42 @@ fn the_lanes_host_write_refuses_links() {
     };
     assert!(o.status.success(), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
 }
+
+#[test]
+fn the_diagnostics_and_the_season_read_a_match_folder_through_the_rule() {
+    // review #14's rest: a path in result.json that leaves the folder, a linked script, a linked orders.csv and a link in
+    // the matches folder. No box can make these (it writes only home/ and work/), but a match folder that was handed
+    // around can have them.
+    let host = target("diag-season");
+    let root = host.parent().unwrap().join("matches");
+    let dir = root.join("m1");
+    std::fs::create_dir_all(dir.join("sides/A/phases/build")).unwrap();
+    std::fs::create_dir_all(dir.join("rounds/1")).unwrap();
+    let ten = "line\n".repeat(10);
+    std::fs::write(host.join("outside.js"), &ten).unwrap();
+    std::fs::write(dir.join("sides/A/in.js"), &ten).unwrap();
+    std::os::unix::fs::symlink(host.join("outside.js"), dir.join("sides/A/linked.js")).unwrap();
+    std::fs::write(host.join("orders.csv"), "tick,drive\n").unwrap();
+    std::os::unix::fs::symlink(host.join("orders.csv"), dir.join("rounds/1/orders.csv")).unwrap();
+    let res = serde_json::json!({
+        "id": "m1", "ended": "2026-12-18T00:00:00Z", "label": "rated",
+        "rounds": [{"round": 1, "west": "A", "east": "B"}],
+        "sides": {"A": {"phases": [], "scripts": [
+            {"round": 1, "script": "sides/A/in.js", "sha256": "1"},
+            {"round": 2, "script": "../host/outside.js", "sha256": "2"},
+            {"round": 3, "script": "sides/A/linked.js", "sha256": "3"},
+        ]}},
+    });
+    std::fs::write(dir.join("result.json"), res.to_string()).unwrap();
+    let side = battlebench::diag::side(&dir, &res, "A");
+    assert_eq!(side.lines, [10, 0, 0], "only the script inside the folder is read");
+    let running = battlebench::diag::side_running(&dir, &res, "A");
+    assert_eq!(running.battles, 0, "a linked orders.csv is not read");
+    // the matches folder: a link to a match (`latest`) is not a second match
+    std::os::unix::fs::symlink(&dir, root.join("latest")).unwrap();
+    assert_eq!(battlebench::season::match_dirs(&root), [dir.clone()]);
+    // a linked result.json is not a match
+    std::fs::create_dir_all(root.join("m2")).unwrap();
+    std::os::unix::fs::symlink(dir.join("result.json"), root.join("m2/result.json")).unwrap();
+    assert_eq!(battlebench::season::match_dirs(&root), [dir]);
+}

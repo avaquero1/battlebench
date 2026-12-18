@@ -21,7 +21,7 @@ use serde_json::Value;
 use std::collections::HashSet;
 use std::path::Path;
 
-use crate::load::read_json;
+use crate::hostfile::{read_host_json, read_host_text, READ_MAX};
 
 /// One part of a tool call, as far as Grounded needs it.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -458,7 +458,6 @@ impl Side {
 /// The model side `slot` (A or B) of a match folder, with its result.json.
 pub fn side(dir: &Path, res: &Value, slot: &str) -> Side {
     let s = &res["sides"][slot];
-    let sd = dir.join("sides").join(slot);
     let mut out = Side::default();
     // the scripts that played, by round, and the text of each
     let played: Vec<(u32, String, String)> = s["scripts"]
@@ -467,7 +466,8 @@ pub fn side(dir: &Path, res: &Value, slot: &str) -> Side {
         .flatten()
         .filter_map(|x| Some((x["round"].as_u64()? as u32, x["script"].as_str()?.to_string(), x["sha256"].as_str().unwrap_or("").to_string())))
         .collect();
-    let text = |p: &str| std::fs::read_to_string(dir.join(p)).unwrap_or_default();
+    // every read is through the host-file rule: a path from result.json that leaves the folder or is a link reads as empty
+    let text = |p: &str| read_host_text(dir, p, READ_MAX).unwrap_or_default();
     let mut last_sha = None;
     for (_, p, sha) in &played {
         if last_sha.as_ref() != Some(sha) {
@@ -493,13 +493,13 @@ pub fn side(dir: &Path, res: &Value, slot: &str) -> Side {
         let mut logged = false;
         let mut ctx: Option<u64> = None;
         for d in [name.clone(), format!("{name}-retry")] {
-            let pd = sd.join("phases").join(&d);
-            let calls = calls(&std::fs::read_to_string(pd.join("lane.out")).unwrap_or_default());
+            let pd = format!("sides/{slot}/phases/{d}");
+            let calls = calls(&text(&format!("{pd}/lane.out")));
             logged |= !calls.is_empty();
             for (n, i, f) in &calls {
                 st.extend(steps(n, i, *f));
             }
-            if let Some(c) = context(&std::fs::read_to_string(pd.join("ledger.jsonl")).unwrap_or_default()) {
+            if let Some(c) = context(&text(&format!("{pd}/ledger.jsonl"))) {
                 ctx = Some(ctx.map_or(c, |x: u64| x.max(c)));
             }
         }
@@ -530,7 +530,7 @@ pub fn side_running(dir: &Path, res: &Value, slot: &str) -> Running {
         let mut one = Running::default();
         // every battle of the round
         for rec in crate::viewer::battle_dirs(dir, k).unwrap_or_default() {
-            let Ok(csv) = std::fs::read_to_string(dir.join(format!("{rec}/orders.csv"))) else { continue };
+            let Ok(csv) = read_host_text(dir, format!("{rec}/orders.csv"), READ_MAX) else { continue };
             one.add(&running(&csv, tank));
         }
         if one.battles > 0 {
@@ -544,7 +544,7 @@ pub fn side_running(dir: &Path, res: &Value, slot: &str) -> Running {
 
 /// Running and (for a model side) the rest, for both sides of a match folder.
 pub fn match_sides(dir: &Path) -> Result<[(Running, Option<Side>); 2], String> {
-    let res = read_json(&dir.join("result.json")).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let res = read_host_json(dir, "result.json").map_err(|e| format!("{}: {e}", dir.display()))?;
     let one = |slot: &str| {
         let house = res["sides"][slot]["spec"]["kind"] == "house";
         (side_running(dir, &res, slot), (!house).then(|| side(dir, &res, slot)))
