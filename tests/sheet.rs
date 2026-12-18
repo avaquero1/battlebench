@@ -246,8 +246,8 @@ fn nothing_is_fetched_and_the_page_is_small() {
 /// The sheet of a fixed match, as it was made when this test was written: the stand-in against `still` (seed 7), with a
 /// fixed start and end time, one clock for each side and one machine description. A change to the sheet (src/sheet.rs,
 /// viewer/sheet.*) changes this on purpose; then take the new hashes from the failure message.
-const FIXTURE_JSON_SHA256: &str = "695a26890d4f47085a3bebe58bdfc84a58c52e545cf07ba7bb2c1b9a3290420b";
-const FIXTURE_PAGE_SHA256: &str = "01182747f36ad73ada90b4bb79f43567244071b479b0d849cda51160116ea1e0";
+const FIXTURE_JSON_SHA256: &str = "4e1cea35d32f3127b71926801c8386795276d507761c54c1e432d3f400ecd96e";
+const FIXTURE_PAGE_SHA256: &str = "9cb3e7193a62c48c73485e320a61947afc3c5534d106e3f0850398bbec8e446e";
 
 #[test]
 fn the_sheet_of_a_fixed_match_is_as_it_was() {
@@ -278,7 +278,7 @@ fn the_sheet_of_a_fixed_match_is_as_it_was() {
         }
     });
     let (page, text, _) = battlebench::sheet::render(&dir, None).unwrap();
-assert_eq!(sha(text.as_bytes()), FIXTURE_JSON_SHA256, "the sheet's JSON changed");
+    assert_eq!(sha(text.as_bytes()), FIXTURE_JSON_SHA256, "the sheet's JSON changed");
     assert_eq!(sha(page.as_bytes()), FIXTURE_PAGE_SHA256, "the sheet's page changed");
 }
 
