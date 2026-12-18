@@ -583,5 +583,5 @@ fn the_neutral_harness_tests_pass() {
     };
     let out = String::from_utf8_lossy(&o.stdout);
     assert!(o.status.success(), "{out}{}", String::from_utf8_lossy(&o.stderr));
-    assert!(out.contains("pass 34") && out.contains("fail 0"), "{out}");
+    assert!(out.contains("pass 35") && out.contains("fail 0"), "{out}");
 }

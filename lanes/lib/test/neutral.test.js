@@ -653,7 +653,7 @@ function laneTurn(kind, name, model, effort, extra = {}) {
 
 test('an effort the lane does not know fails the lane (75, an infra line) and is never changed quietly; a known one gets past the check', () => {
     const cases = [['api-key', 'neutral-claude', 'claude-haiku-5-5', ['low', 'medium', 'high', 'xhigh', 'max']], ['api-key', 'neutral-openai', 'gpt-6.3-astra', ['low', 'medium', 'high', 'xhigh', 'max']],
-        ['plan', 'neutral-minimax', 'MiniMax-M4', ['low', 'medium', 'high', 'max']]].filter(([k, n]) => present.some(([pk, pn]) => pk === k && pn === n));
+        ['plan', 'neutral-minimax', 'MiniMax-M4', ['low', 'medium', 'high', 'xhigh', 'max']]].filter(([k, n]) => present.some(([pk, pn]) => pk === k && pn === n));
     for (const [k, n, model, levels] of cases) {
         for (const bad of ['ultra', 'minimal', 'MEDIUM', '', null]) {
             const r = laneTurn(k, n, model, bad);
@@ -672,6 +672,15 @@ test('an effort the lane does not know fails the lane (75, an infra line) and is
         assert.match(other.infra.join('\n'), /the lane has no effort_map for some-other-model/);
     }
     assert.ok(cases.length >= 2);
+});
+
+test('MiniMax\'s own models take xhigh on the Anthropic endpoint (its docs list low, medium, high, xhigh, max); the lane sends it as named', () => {
+    if (!present.some(([, n]) => n === 'neutral-minimax')) return; // a public copy has no plan lane
+    const map = readLane('plan', 'neutral-minimax').effort_map;
+    for (const m of ['MiniMax-M4', 'MiniMax-M3.1-Flash']) assert.deepStrictEqual(map[m], { low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max' }, m);
+    const r = laneTurn('plan', 'neutral-minimax', 'MiniMax-M3.1-Flash', 'xhigh');
+    assert.strictEqual(r.code, 75);
+    assert.doesNotMatch(r.infra.join('\n'), /effort/, 'xhigh gets past the effort check (it stops on the missing key)');
 });
 
 // ---- The trim and the context (N3; design 5.1, 5.3) ----
