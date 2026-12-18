@@ -12,7 +12,8 @@
 //      with a placeholder bearer. The proxy drops it and puts the real login on the request outside the box;
 //   4. on SIGINT (the runner's cut) sends SIGINT to the codex process inside the box, which ends the turn;
 //   5. prints Codex's JSON events as they come and, before them, one `tool_use` line per command or file change (the
-//      tool log, lanes/README.md), and exits with codex's exit code, or 75 when our side failed.
+//      tool log, lanes/README.md), and exits with codex's exit code, or 75 when our side failed, or 1 with a
+//      `host-refused` line when what the side left in home/ refused the config write (the side's own failure).
 // The session (Codex's thread id) is kept in BB_STATE/session.json and resumed with `codex exec resume`.
 // Settings: the local settings' lanes["<kind>/<name>"] (cli, upstream, login_dir, ...), with BB_CODEX_CLI and
 // BB_CODEX_UPSTREAM over them (tests point the upstream at a fake: unix:/path).
@@ -22,7 +23,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
-const { writeHostFile } = require('./hostfile');
+const { writeHostFile, homeWriteFailed } = require('./hostfile');
 const sockets = require('./sock');
 
 const LIB = __dirname;
@@ -158,6 +159,8 @@ function readMeter(login, upstream, lg, at) {
  */
 async function turn(login) {
     const fail = (what) => { ledger({ type: 'infra', what }); note(`our side failed: ${what}`); return 75; };
+    // a write into home/ that what the side left there refused is the side's own failure (hostfile.js homeWriteFailed)
+    const own = (e) => homeWriteFailed(e, { ledger, note, fail });
     const cli = cliCheck();
     if (cli.error) return fail(cli.error);
     if (login.secret.error) return fail(login.secret.error);
@@ -217,7 +220,7 @@ async function turn(login) {
 
     // home/ is the model's (read-write in its box): a link or a FIFO it left there is refused, never followed
     const conf = config(E.BB_MODEL, effort);
-    try { writeHostFile(path.join(E.BB_SIDE, 'home'), '.codex/config.toml', conf); } catch (e) { return fail(`home/${e.message}`); }
+    try { writeHostFile(path.join(E.BB_SIDE, 'home'), '.codex/config.toml', conf); } catch (e) { return own(e); }
 
     const sessionFile = path.join(STATE, 'session.json');
     let resumeId = null;

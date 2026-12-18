@@ -435,9 +435,10 @@ struct Side {
     phases: Vec<Value>,
     resumable: bool,
     kept_previous: Option<u32>,
-    /// The round whose records the host couldn't write into the side's `work/` because of what the side left there
-    /// (review #2): from the next round on the side plays with no script and has no break.
-    records_refused: Option<u32>,
+    /// The round after which a host write into the side's folders was refused because of what the side left there
+    /// (review #2): round k's records into its `work/`, or, at break k, its lane's write of the CLI's settings or session
+    /// into its `home/` (a `host-refused` ledger line). From the next round on the side plays with no script and has no break.
+    write_refused: Option<u32>,
     flags: Vec<String>,
     scripts: Vec<Value>,
 }
@@ -589,7 +590,7 @@ impl Runner {
                 phases: vec![],
                 resumable: false,
                 kept_previous: None,
-                records_refused: None,
+                write_refused: None,
                 flags: vec![],
                 scripts: vec![],
             });
@@ -968,6 +969,13 @@ impl Runner {
                     return Ok(false);
                 }
             }
+            if let Some(what) = t.sum.host_refused.last().cloned() {
+                // the lane couldn't write the CLI's settings or session into home/ because of what the side left there:
+                // the side's own failure (review #2), not a void. Every later launch would meet it too: the turn ends here.
+                t.ended = Some(HOME_REFUSED.into());
+                t.limits_hit.push(format!("the side's own failure: {what}"));
+                return self.finish(t);
+            }
             if cut.as_ref().is_none_or(|c| c.why == "void") && (code == 75 || infra) {
                 t.infra_seen = t.sum.infra.len();
                 t.voids += 1;
@@ -1108,6 +1116,7 @@ impl Runner {
             t.ended = Some("bad-file".into());
         }
         let res = match &t.handed_in {
+            _ if t.ended.as_deref() == Some(HOME_REFUSED) => (false, format!("the lane's write into home/ was refused: {}", t.sum.host_refused.last().map_or("", String::as_str))),
             Some(f) if std::fs::read(f).ok().as_deref() == Some(&self.pack_tank[..]) => (false, "tank.js is still the pack's empty script".to_string()),
             Some(f) => self.load_check(f),
             None if t.too_big.is_some() => (false, format!("tank.js is {} bytes; the limit is {}", t.too_big.unwrap(), Limits::BB1.source_bytes)),
@@ -1129,7 +1138,7 @@ impl Runner {
             t.done = true;
             return Ok(true);
         }
-        let failed_hard = t.ended.as_deref() == Some("void") || refused_file.is_some();
+        let failed_hard = matches!(t.ended.as_deref(), Some("void" | HOME_REFUSED)) || refused_file.is_some();
         if t.kind == Kind::Main && !failed_hard && (t.handed_in.is_some() || t.too_big.is_some()) && t.refused.is_none() {
             // one retry: the fixed message, 5 minutes, the phase's money left
             let err = first_error(&res.1);
@@ -1411,7 +1420,7 @@ impl Runner {
         // that what the side left in its work/ refused is the side's failure (review #2): it plays on with no script.
         // Any other failed write is ours, and stops the match.
         for (slot, &i) in order.iter().enumerate() {
-            if self.sides[i].lane.is_none() || self.sides[i].records_refused.is_some() {
+            if self.sides[i].lane.is_none() || self.sides[i].write_refused.is_some() {
                 continue;
             }
             if let Err(e) = self.deliver(k, &dir, &round, slot, i) {
@@ -1422,7 +1431,7 @@ impl Runner {
                 let later = if k < self.deal.rounds { format!("; rounds {} to {} are played with no script for it, and it has no more breaks", k + 1, self.deal.rounds) } else { String::new() };
                 self.log(&format!("side {who}: round {k}'s records were refused: {e}{later}"));
                 self.sides[i].flags.push(format!("round {k}: records not delivered (the side's own failure): {e}{later}"));
-                self.sides[i].records_refused = Some(k);
+                self.sides[i].write_refused = Some(k);
             }
         }
         for &i in &order {
@@ -1434,15 +1443,20 @@ impl Runner {
             let from = if self.sides[i].lane.is_some() { self.rel(Path::new(&s)) } else { format!("house:{s}") };
             self.sides[i].scripts.push(json!({"round": k, "script": from, "sha256": sha}));
         }
-        // a side whose records were refused plays the pack's empty script from the next round on: its no-script rounds
         for &i in &order {
-            if self.sides[i].records_refused == Some(k) {
-                let f = self.sides[i].dir.join("handed-in").join("no-script.js");
-                std::fs::create_dir_all(f.parent().unwrap()).and_then(|_| std::fs::write(&f, &self.pack_tank)).map_err(|e| format!("{}: {e}", f.display()))?;
-                self.sides[i].script = Some(f.to_string_lossy().to_string());
+            if self.sides[i].write_refused == Some(k) {
+                self.no_script(i)?;
             }
         }
         Ok((round, order))
+    }
+
+    /// A side whose host write was refused plays the pack's empty script from the next round on: its no-script rounds.
+    fn no_script(&mut self, i: usize) -> Result<(), String> {
+        let f = self.sides[i].dir.join("handed-in").join("no-script.js");
+        std::fs::create_dir_all(f.parent().unwrap()).and_then(|_| std::fs::write(&f, &self.pack_tank)).map_err(|e| format!("{}: {e}", f.display()))?;
+        self.sides[i].script = Some(f.to_string_lossy().to_string());
+        Ok(())
     }
 
     /// Writes round k's records and the side's script of the round into side `i`'s `work/` (`slot`: its tank in the round).
@@ -1598,7 +1612,7 @@ impl Runner {
             let next_west = if (k + 1) % 2 == 1 { 0 } else { 1 };
             let mut turns = vec![];
             for i in 0..2 {
-                if self.sides[i].lane.is_none() || self.sides[i].records_refused.is_some() {
+                if self.sides[i].lane.is_none() || self.sides[i].write_refused.is_some() {
                     continue;
                 }
                 let slot = order.iter().position(|&x| x == i).unwrap();
@@ -1626,6 +1640,18 @@ impl Runner {
             let turns = self.run_turns(turns)?;
             let mut void = false;
             for t in &turns {
+                if t.ended.as_deref() == Some(HOME_REFUSED) {
+                    // the side's own failure (review #2), as a round's refused records: the match goes on and stays rated
+                    self.no_script(t.slot)?;
+                    self.sides[t.slot].write_refused = Some(k);
+                    let later = format!("rounds {} to {} are played with no script for it, and it has no more breaks", k + 1, self.deal.rounds);
+                    self.log(&format!("side {}: break-{k}: its lane's write into home/ was refused (the side's own failure); {later}", SIDE_NAMES[t.slot]));
+                    let s = &mut self.sides[t.slot];
+                    for l in &t.limits_hit {
+                        s.flags.push(format!("break-{k}: {l}; {later}"));
+                    }
+                    continue;
+                }
                 let s = &mut self.sides[t.slot];
                 let passed = t.check.as_ref().is_some_and(|c| c.0) || t.retry_check.as_ref().is_some_and(|c| c.0);
                 if t.ended.as_deref() == Some("void") {
@@ -1656,9 +1682,9 @@ impl Runner {
         }
         for s in &mut self.sides {
             if s.label.is_none() {
-                // a side whose records were refused played its later rounds with no script: it failed, so it is left out of
-                // the means (design 5.5), and the match stays rated (review #2)
-                s.label = Some(if s.records_refused.is_some() { "records-refused" } else { "completed" }.into());
+                // a side whose records (or its lane's write into home/) were refused played its later rounds with no
+                // script: it failed, so it is left out of the means (design 5.5), and the match stays rated (review #2)
+                s.label = Some(if s.write_refused.is_some() { "records-refused" } else { "completed" }.into());
             }
         }
         let v = self.result(&self.rounds, self.score, None);
@@ -2010,6 +2036,8 @@ const LANE_HOLD_RETRY_S: f64 = 300.0;
 
 /// What hand_in adds to a turn's `limits_hit` when tank.js is not a plain file (see src/hostfile.rs); finish() reads it.
 const HOST_FILE_REFUSED: &str = "host file refused: ";
+/// A turn's `ended` when its lane's write into the side's home/ was refused (a `host-refused` ledger line).
+const HOME_REFUSED: &str = "home-refused";
 
 /// A length of time in words: seconds, minutes or hours.
 fn span(s: f64) -> String {

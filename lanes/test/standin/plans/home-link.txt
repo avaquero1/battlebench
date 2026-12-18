@@ -1,0 +1,4 @@
+# home-link: the build leaves a link where the lane writes its CLI's settings (home/.claude/settings.json), and break 1's
+# lane write meets it: the side's own failure (review #2), so no void; it plays rounds 2 to 5 with no script (tests/match.rs)
+build main link-home
+break-1 main home

@@ -290,6 +290,57 @@ fn a_tool_the_proxy_refused_is_the_models_side_and_voids_nothing() {
 }
 
 #[test]
+fn a_link_where_the_lane_writes_its_cli_settings_is_the_sides_failure_and_the_match_stays_rated() {
+    // The build leaves a link at home/.claude/settings.json; break 1's lane write meets it (lanes/lib/hostfile.js, as
+    // the real lanes). Were that a void, every resume would meet it too and the match would be void: a model could void
+    // a match it is losing. It is the side's own failure (review #2): no void, rounds 2 to 5 with no script, rated.
+    let (out, r) = play("test/standin:home-link", "house:still", "home-link");
+    assert_eq!(r["label"], "rated", "{r:#}");
+    assert_eq!((r["sides"]["A"]["label"].as_str(), r["sides"]["B"]["label"].as_str()), (Some("records-refused"), Some("house")), "{r:#}");
+    let rounds = r["rounds"].as_array().unwrap();
+    assert_eq!(rounds.len(), 5, "every round is played: {r:#}");
+    let won = |s: &str| rounds.iter().filter(|x| x["winner"] == s).count() as u64;
+    assert_eq!((r["score"]["A"].as_u64(), r["score"]["B"].as_u64()), (Some(won("A")), Some(won("B"))), "{r:#}");
+    let phases = r["sides"]["A"]["phases"].as_array().unwrap().clone();
+    let row = phases.iter().find(|p| p["phase"] == "break-1").unwrap();
+    assert_eq!((row["ended"].as_str(), row["voids"].as_u64(), row["launches"].as_u64()), (Some("home-refused"), Some(0), Some(1)), "{row:#}");
+    assert!(row["ledger"]["infra"].as_array().unwrap().is_empty(), "{row:#}");
+    assert!(row["ledger"]["host_refused"][0].as_str().unwrap().starts_with("home/.claude/settings.json: is a symbolic link"), "{row:#}");
+    assert!(!phases.iter().any(|p| p["phase"] == "break-1" && p["turn"] == "retry"), "no retry after the side's own failure");
+    assert!(!phases.iter().any(|p| p["phase"] == "break-2"), "no more breaks: {phases:#?}");
+    let flags = r["sides"]["A"]["flags"].to_string();
+    assert!(flags.contains("break-1: the side's own failure: home/.claude/settings.json: is a symbolic link"), "{flags}");
+    assert!(flags.contains("rounds 2 to 5 are played with no script for it, and it has no more breaks") && !flags.contains("our side failed"), "{flags}");
+    // rounds 2 to 5: the pack's empty script
+    let scripts = r["sides"]["A"]["scripts"].as_array().unwrap();
+    assert!(scripts.iter().filter(|s| s["round"].as_u64() >= Some(2)).all(|s| s["script"].as_str().unwrap().ends_with("handed-in/no-script.js")), "{scripts:#?}");
+    assert_eq!(std::fs::read(out.join("sides/A/handed-in/no-script.js")).unwrap(), std::fs::read(repo().join("pack/tank.js")).unwrap());
+    // the host followed no link: the link is still there, and nothing was written at its target
+    assert!(std::fs::symlink_metadata(out.join("sides/A/home/.claude/settings.json")).unwrap().file_type().is_symlink());
+    assert!(!out.join("sides/A/work/x").exists());
+    // the season leaves the side out of the means and still rates the match
+    let (cells, played) = battlebench::season::count(&[out.clone()]).unwrap();
+    assert_eq!(played[0].label, "rated", "the season rates the match");
+    let left: Vec<String> = cells.values().flat_map(|c| c.failures.clone()).collect();
+    assert_eq!(left, ["records-refused"], "the side is left out of the means and named");
+}
+
+#[test]
+fn a_host_failure_at_the_lanes_settings_write_still_voids() {
+    // The same write failing for the host's reason (a file size limit of 0: EFBIG, as a full disk) is our side: an
+    // `infra` line and 75, resumed twice, then the match is void, as before.
+    let (out, r) = play("test/standin:home-full", "house:still", "home-full");
+    assert_eq!(r["label"], "void", "{r:#}");
+    assert_eq!(r["sides"]["A"]["label"], "void", "{r:#}");
+    let row = r["sides"]["A"]["phases"].as_array().unwrap().iter().find(|p| p["phase"] == "break-1").unwrap().clone();
+    assert_eq!((row["ended"].as_str(), row["voids"].as_u64(), row["launches"].as_u64()), (Some("void"), Some(3), Some(3)), "{row:#}");
+    assert!(row["ledger"]["host_refused"].as_array().unwrap().is_empty(), "{row:#}");
+    let infra = row["ledger"]["infra"].to_string();
+    assert!(infra.contains("home/.claude/settings.json") && infra.contains("EFBIG") && infra.contains("the host's error"), "{infra}");
+    assert!(!out.join("rounds/2").exists(), "nothing after break 1 was played");
+}
+
+#[test]
 fn a_retry_after_failures_on_our_side_gets_the_check_message_and_is_not_voided() {
     // Review #13: the build fails on our side twice (both resumed), then hands in a script that fails the load check.
     // The retry shares the build's ledger: it must not count the two old failures again (a third void would end it).

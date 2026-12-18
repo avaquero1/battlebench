@@ -15,7 +15,8 @@
 //   5. on SIGINT (the runner's cut): SIGINT to bbn, which stops after its current request or command (a command still
 //      running 2 s later is stopped) and ends the turn; the proxy refuses any later request;
 //   6. exits 0 when the turn ended, or 75 when our side failed (the harness is not the pinned one, the proxy died, the
-//      provider kept failing, the harness crashed).
+//      provider kept failing, the harness crashed), or 1 with a `host-refused` line when what the side left in home/
+//      refused the session write (the side's own failure).
 // The lane prints the tool log (`tool_use` lines) and bbn's own events to stdout, which the runner keeps as lane.out; the
 // message lines go to the session file only.
 // Settings, as claude-turn.js: the local settings' lanes["<kind>/<name>"] (upstream), with BB_CLAUDE_UPSTREAM over it (tests
@@ -25,7 +26,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 
-const { writeHostFile, readHostFile } = require('./hostfile');
+const { writeHostFile, readHostFile, removeHostFile, homeWriteFailed } = require('./hostfile');
 const sockets = require('./sock');
 const { expand, laneCfg, proxyModelArgs, descendants, meterGate } = require('./claude-turn');
 const version = require('./neutral/version');
@@ -104,6 +105,8 @@ function effortFor(model, asked) {
 /** One turn. `login` is the lane's, as claude-turn.js has it: { auth, secret: {env} | {file} | {error}, boxEnv, oneModel, meter }. */
 async function turn(login) {
     const fail = (what) => { ledger({ type: 'infra', what }); note(`our side failed: ${what}`); return 75; };
+    // a write into home/ that what the side left there refused is the side's own failure (hostfile.js homeWriteFailed)
+    const own = (e) => homeWriteFailed(e, { ledger, note, fail });
     const hc = harnessCheck();
     if (hc.error) return fail(hc.error);
     const ef = effortFor(E.BB_MODEL, E.BB_EFFORT);
@@ -149,8 +152,8 @@ async function turn(login) {
     const lastCtx = messages.length ? readContext() : null;
     try {
         if (messages.length) { put = sessionText(messages); writeHostFile(home, IN_BOX, put); }
-        else { try { fs.rmSync(path.join(home, IN_BOX), { force: true }); } catch (e) { /* none */ } }
-    } catch (e) { return fail(`home/${e.message}`); }
+        else removeHostFile(home, IN_BOX); // never through a link on the way
+    } catch (e) { return own(e); }
     const resumed = messages.length > 0;
     fs.writeFileSync(path.join(STATE, 'lane-info.json'), JSON.stringify({
         // `version` is the one the harness really is, as claude-turn.js and codex-turn.js write the CLI's: the runner compares it with lane.json

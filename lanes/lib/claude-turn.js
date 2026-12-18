@@ -14,7 +14,8 @@
 //      stdin; the stream-json output to stdout (the runner's activity);
 //   4. on SIGINT (the runner's cut) sends SIGINT to the claude process inside the box, which ends the turn;
 //   5. exits with claude's exit code, or 75 when our side failed (no CLI, no login, the proxy died, the provider kept
-//      failing until claude gave up).
+//      failing until claude gave up), or 1 with a `host-refused` line when what the side left in home/ refused the
+//      settings write (the side's own failure: lanes/README.md).
 // Settings: the local settings' lanes["<kind>/<name>"] (cli, upstream, and what the lane's login reads), with
 // BB_CLAUDE_CLI and BB_CLAUDE_UPSTREAM over them (tests point the upstream at a fake: unix:/path).
 const cp = require('child_process');
@@ -23,7 +24,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
-const { writeHostFile } = require('./hostfile');
+const { writeHostFile, homeWriteFailed } = require('./hostfile');
 const sockets = require('./sock');
 
 const LIB = __dirname;
@@ -145,6 +146,8 @@ async function meterGate(login, upstream, lg) {
  */
 async function turn(login) {
     const fail = (what) => { ledger({ type: 'infra', what }); note(`our side failed: ${what}`); return 75; };
+    // a write into home/ that what the side left there refused is the side's own failure (hostfile.js homeWriteFailed)
+    const own = (e) => homeWriteFailed(e, { ledger, note, fail });
     const cli = cliCheck();
     if (cli.error) return fail(cli.error);
     if (login.secret.error) return fail(login.secret.error);
@@ -188,7 +191,7 @@ async function turn(login) {
     if (lane.cli.version && version !== lane.cli.version) return fail(`the CLI says ${version}, the lane pins ${lane.cli.version}`);
 
     // home/ is the model's (read-write in its box): a link or a FIFO it left there is refused, never followed
-    try { writeHostFile(path.join(E.BB_SIDE, 'home'), '.claude/settings.json', JSON.stringify(SETTINGS, null, 1) + '\n'); } catch (e) { return fail(`home/${e.message}`); }
+    try { writeHostFile(path.join(E.BB_SIDE, 'home'), '.claude/settings.json', JSON.stringify(SETTINGS, null, 1) + '\n'); } catch (e) { return own(e); }
 
     const sessionFile = path.join(STATE, 'session.json');
     let resumeId = null;

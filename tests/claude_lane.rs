@@ -578,3 +578,35 @@ fn a_lane_whose_socket_cannot_listen_fails_at_once_with_the_reason() {
     let flags = r.result["sides"]["A"]["flags"].to_string();
     assert!(flags.contains("the proxy can't listen"), "{flags}");
 }
+
+/// A link the model left where the lane writes its CLI's settings: break 1's lane meets it. The side's own failure
+/// (review #2): the break ends with no request and no void, round 2 plays the pack's empty script, and the match is rated.
+/// Were it a void, every resume would meet the link too, and a model could void a match it is losing.
+fn assert_home_refused(out: &Path, result: &Value, file: &str) {
+    let a = &result["sides"]["A"];
+    assert_eq!(result["label"], "rated", "{result:#}");
+    assert_eq!(a["label"], "records-refused", "{a:#}");
+    assert_eq!(result["rounds"].as_array().unwrap().len(), 2, "round 2 is played: {result:#}");
+    let brk = a["phases"].as_array().unwrap().iter().find(|p| p["phase"] == "break-1").unwrap();
+    assert_eq!((brk["ended"].as_str(), brk["voids"].as_u64(), brk["launches"].as_u64()), (Some("home-refused"), Some(0), Some(1)), "{brk:#}");
+    assert!(brk["ledger"]["infra"].as_array().unwrap().is_empty(), "{brk:#}");
+    let why = brk["ledger"]["host_refused"][0].as_str().unwrap_or("");
+    assert!(why.starts_with(&format!("home/{file}: is a symbolic link")), "{brk:#}");
+    let flags = a["flags"].to_string();
+    assert!(flags.contains(&format!("break-1: the side's own failure: home/{file}: is a symbolic link")) && flags.contains("rounds 2 to 2 are played with no script"), "{flags}");
+    let r2 = a["scripts"].as_array().unwrap().iter().find(|s| s["round"] == 2).unwrap();
+    assert!(r2["script"].as_str().unwrap().ends_with("handed-in/no-script.js"), "{r2}");
+    assert!(std::fs::symlink_metadata(out.join("sides/A/home").join(file)).unwrap().file_type().is_symlink(), "the host followed and replaced nothing");
+}
+
+#[test]
+fn a_link_where_the_lane_writes_the_cli_settings_is_the_sides_failure() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    // the model's own Bash leaves the link in the build; the break's lane write of home/.claude/settings.json meets it
+    let plant = "cp example/tank.js tank.js && arena check && rm -f /home/model/.claude/settings.json && ln -s /work/x /home/model/.claude/settings.json && ls -l /home/model/.claude/settings.json";
+    let st = json!([{"tool": "Bash", "input": {"command": plant}}, {"text": "Done: tank.js is the example."}]);
+    let Some((r, _)) = play("home-link", Login::ApiKey, st, PLAIN) else { return };
+    assert_eq!(r.result["sides"]["A"]["phases"][0]["check"]["ok"], true, "{:#}", r.result);
+    assert_home_refused(&r.out, &r.result, ".claude/settings.json");
+    assert_eq!(r.fake_log.iter().filter(|x| x["main"] == true).count(), 2, "the break sent no request: {:#?}", r.fake_log);
+}
