@@ -44,7 +44,8 @@
 //     estimate). The money limit counts it; the runner reports it beside the counted cost.
 //   - At SIGTERM/SIGINT/SIGHUP, every request still in flight writes its line (partial, with its estimate) first.
 //   - A body it can't read (over MAX_BODY, not JSON, a shape the checks don't expect) gets a 400 or 413 and nothing in
-//     the ledger: the box can send any bytes to its proxy, and none of them may stop the proxy or void the turn.
+//     the ledger: the box can send any bytes to its proxy, and none of them may stop the proxy or void the turn. So does
+//     an output cap (max_tokens) that is not a positive whole number: it would reserve a negative sum of the money limit.
 //   - What the box sends can't fill the disk or the proxy's memory: every string in a log or ledger line is cut to CLIP
 //     characters (with a marker), at most --max-connections sockets are open (the rest are dropped) and at most
 //     --max-pending requests are in the proxy at once (the next gets a 400, the model's own error, never a void).
@@ -89,6 +90,8 @@ const clip = (s) => (typeof s === 'string' && s.length > CLIP ? `${s.slice(0, CL
 const clipAll = (x) => (typeof x === 'string' ? clip(x) : Array.isArray(x) ? x.map(clipAll) : isObj(x) ? Object.fromEntries(Object.entries(x).map(([k, v]) => [k, clipAll(v)])) : x);
 /** A string, or null: what a request says about its effort and thinking is logged only when it is text. */
 const textOrNull = (x) => (typeof x === 'string' ? x : null);
+/** Why an output cap can't be used, or null: it must be absent or a positive whole number (a negative one reserves a negative sum). */
+const badCap = (n) => (n === null || (Number.isSafeInteger(n) && n > 0) ? null : 'the output cap (max_tokens, max_output_tokens) must be a positive whole number');
 
 function args(argv) {
     const o = {};
@@ -329,6 +332,8 @@ function main() {
             const described = proto.describe(j);
             const { maxTokens, compaction } = described;
             const effort = textOrNull(described.effort), thinkingSent = textOrNull(described.thinking);
+            const capWhy = badCap(maxTokens);
+            if (capWhy) { logLine({ id, path: p, status: 400, why: capWhy }); return refuse(res, 400, 'invalid_request_error', capWhy); }
             const base = { id, path: p, model: j.model || null, effort, thinking: thinkingSent, maxTokens };
             if (compaction) base.compaction = true;
             if (fs.existsSync(closedFile)) {
@@ -408,7 +413,7 @@ function main() {
                 const lastPrompt = sum && sum.lastPrompt;
                 let done = false;
                 if (!count) {
-                    const reserve = prices.estimate({ lastPrompt, bodyBytes: raw.length, output: Math.min(base.maxTokens || prices.RESERVE_OUTPUT, prices.RESERVE_OUTPUT) });
+                    const reserve = prices.estimate({ lastPrompt, bodyBytes: raw.length, output: Math.max(0, Math.min(base.maxTokens || prices.RESERVE_OUTPUT, prices.RESERVE_OUTPUT)) });
                     flights.set(id, { usd: prices.priceRequest(prices.row(P, model), reserve).usd, cut: () => {
                         // no answer has come yet: the prompt as estimated, no output
                         if (done) return; done = true; flights.delete(id);
@@ -530,4 +535,4 @@ function main() {
 }
 
 if (require.main === module) main();
-module.exports = { PROTOCOLS, MAX_BODY, MAX_DECODED, MAX_CONNECTIONS, MAX_PENDING, CLIP, OWN_ERRORS, clip, clipAll, badShape, refuseBody, tokensOf, thinkingOf, sseUsage, priceId, readToken, envToken, upstreamOf };
+module.exports = { PROTOCOLS, MAX_BODY, MAX_DECODED, MAX_CONNECTIONS, MAX_PENDING, CLIP, OWN_ERRORS, clip, clipAll, badCap, badShape, refuseBody, tokensOf, thinkingOf, sseUsage, priceId, readToken, envToken, upstreamOf };

@@ -10,10 +10,10 @@ fn the_lane_proxy_tests_pass() {
     };
     let out = String::from_utf8_lossy(&o.stdout);
     assert!(o.status.success(), "{out}{}", String::from_utf8_lossy(&o.stderr));
-    // 13 proxy tests and the one-model test of each lane (the two plan lanes are private: skipped in a public copy)
+    // 14 proxy tests and the one-model test of each lane (the two plan lanes are private: skipped in a public copy)
     let passed: u32 = out.lines().find_map(|l| l.strip_prefix("ℹ pass ")).and_then(|n| n.trim().parse().ok()).unwrap_or(0);
     let private = root.join("lanes/plan/claude/lane.js").is_file();
-    assert!(passed == if private { 16 } else { 14 } && out.contains("fail 0"), "{out}");
+    assert!(passed == if private { 17 } else { 15 } && out.contains("fail 0"), "{out}");
 }
 
 #[test]

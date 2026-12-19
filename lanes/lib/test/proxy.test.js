@@ -338,6 +338,21 @@ test('proxy: more connections or pending requests than the caps are refused, not
     px2.stop(); fake.stop();
 });
 
+test('proxy: an output cap that is not a positive whole number is a 400, and reserves nothing', async () => {
+    const fake = await startFake('p-cap8', { steps: [{ text: 'ok' }], byCall: true });
+    const px = await startProxy('p-cap8', fake, { usd: 0.003 });
+    for (const cap of [-1e12, -1, 1.5, 'lots', [8000], { n: 1 }, true, 1e300]) {
+        const r = await call(px.sock, msg({ max_tokens: cap }));
+        assert.strictEqual(r.status, 400, `${JSON.stringify(cap)}`);
+        assert.match(r.body, /max_tokens/);
+    }
+    assert.strictEqual(fake.log().length, 0, 'nothing was forwarded');
+    assert.deepStrictEqual(px.ledger(), [], 'nothing in the ledger: the model\'s own error');
+    assert.strictEqual((await call(px.sock, msg({ max_tokens: 8000 }))).status, 200);
+    assert.strictEqual((await call(px.sock, { ...msg(), max_tokens: undefined })).status, 200); // no cap at all is fine
+    px.stop(); fake.stop();
+});
+
 test('after the tests: the test login is in no file the proxies or the fake wrote', () => {
     assert.deepStrictEqual(tokenHits(TMP), []);
 });
