@@ -18,9 +18,11 @@ python3 -I release/notices.py [--check]  # the crate table of THIRD-PARTY-NOTICE
 1. the licence check: `cargo test --test licences` (below) and `release/notices.py --check`;
 2. the guest rebuilt byte for byte: `sandbox/build.sh --check`;
 3. the export of HEAD into a temporary folder, and its scan;
-4. the whole test suite: `cargo test -j 2 --release`.
+4. the whole test suite: the test binaries of `cargo test -j 2 --release`, three at a time (`BB_CHECK_SLOTS`; 1 runs
+   them one after another, as `cargo test` does), the slowest first by the last check's times
+   (`target/release-check-times.txt`), then the doc tests. Each result line ends with its binary and time.
 
-It prints `release check: all passed`, or the steps that failed, and exits 1.
+It prints `release check: all passed`, or the steps that failed (and the test binaries that failed), and exits 1.
 
 ## Licences
 
