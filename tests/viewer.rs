@@ -390,3 +390,101 @@ fn a_live_page_counts_a_retrys_money_once_and_says_the_check_failed_twice() {
     let flags = d["sides"][0]["flags"].to_string();
     assert!(flags.contains("break-1: kept the previous script (the hand-in failed the check twice)"), "{flags}");
 }
+
+/// What the page's scripts after viewer.js leave in the headline, given the text viewer.js drew there: they run in node
+/// against a stub of the three things they touch (the data, the headline, a MutationObserver that never fires).
+/// Returns None when node is not here.
+fn headline_after_the_page_scripts(page: &str, drawn: &str) -> Option<String> {
+    if Command::new("node").arg("--version").output().is_err() {
+        eprintln!("no node: the headline check is skipped");
+        return None;
+    }
+    let mut scripts: Vec<&str> = vec![];
+    let mut rest = page;
+    while let Some(at) = rest.find("<script") {
+        let open = at + rest[at..].find('>').unwrap() + 1;
+        let close = open + rest[open..].find("</script>").unwrap();
+        if !rest[at..open].contains("application/json") {
+            scripts.push(&rest[open..close]);
+        }
+        rest = &rest[close..];
+    }
+    // the first is viewer.js, which drew `drawn`; the rest run after it
+    let data = {
+        let start = page.find("<script type=\"application/json\" id=\"data\">").unwrap();
+        let body = &page[start..];
+        body[body.find('>').unwrap() + 1..body.find("</script>").unwrap()].replace("<\\/", "</")
+    };
+    let harness = format!(
+        "const data = {{ textContent: {} }}; const head = {{ textContent: {} }};\n\
+         globalThis.document = {{ getElementById: (id) => (id === 'data' ? data : id === 'headline' ? head : null), querySelector: () => null, querySelectorAll: () => [], body: {{ insertBefore() {{}} }}, createElement: () => ({{ setAttribute() {{}}, style: {{}}, appendChild() {{}} }}) }};\n\
+         globalThis.MutationObserver = class {{ observe() {{}} }};\n",
+        serde_json::to_string(&data).unwrap(),
+        serde_json::to_string(drawn).unwrap()
+    );
+    let mut js = harness;
+    for s in scripts.iter().skip(1) {
+        js += &format!("(function(){{\n{s}\n}})();\n");
+    }
+    js += "console.log(head.textContent);\n";
+    let f = repo().join("target/test-view/headline.js");
+    std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+    std::fs::write(&f, js).unwrap();
+    let o = Command::new("node").arg(&f).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    Some(String::from_utf8_lossy(&o.stdout).trim().to_string())
+}
+
+#[test]
+fn the_headline_of_a_stopped_or_void_match_does_not_say_drawn() {
+    // viewer.js draws "A drawn match, a–b" for every match with no winner, and a void match has none: a stopped match
+    // that stood 1–0 read "A drawn match, 1–0" under its "Stopped" card. A match that really ended level keeps it.
+    let (a, _) = matches();
+    let case = |name: &str, edit: &dyn Fn(&mut Value)| {
+        let dir = repo().join("target/test-view").join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        copy_tree(a, &dir);
+        let path = dir.join("result.json");
+        let mut r: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        edit(&mut r);
+        std::fs::write(&path, r.to_string()).unwrap();
+        let (page, d) = battlebench::viewer::match_page(&dir).unwrap();
+        (page, d)
+    };
+    let two_rounds = |r: &mut Value| {
+        let kept: Vec<Value> = r["rounds"].as_array().unwrap().iter().take(2).cloned().collect();
+        r["rounds"] = Value::Array(kept);
+        r["score"] = serde_json::json!({"A": 1, "B": 0});
+    };
+    let stopped = serde_json::json!({"signal": "SIGTERM", "at": "2026-12-19T10:00:00Z", "phase": "break-2", "sides": {"A": "cut", "B": "house bot"}});
+    let drawn = "A drawn match, 1–0";
+
+    let (page, d) = case("headline-stopped", &|r| {
+        two_rounds(r);
+        r["label"] = "void".into();
+        r["winner"] = Value::Null;
+        r["stopped"] = stopped.clone();
+    });
+    assert_eq!((d["label"].as_str(), d["winner"].is_null(), d["stopped"].is_object()), (Some("void"), true, true));
+    if let Some(h) = headline_after_the_page_scripts(&page, drawn) {
+        assert_eq!(h, "Stopped at 1–0");
+    }
+
+    let (page, _) = case("headline-void", &|r| {
+        two_rounds(r);
+        r["label"] = "void".into();
+        r["winner"] = Value::Null;
+    });
+    if let Some(h) = headline_after_the_page_scripts(&page, drawn) {
+        assert_eq!(h, "Void at 1–0");
+    }
+
+    // a match that was played to the end and ended level, and a rated win, are as they were
+    let (page, _) = case("headline-level", &|r| {
+        r["label"] = "rated".into();
+        r["winner"] = "draw".into();
+    });
+    if let Some(h) = headline_after_the_page_scripts(&page, "A drawn match, 0–0") {
+        assert_eq!(h, "A drawn match, 0–0");
+    }
+}

@@ -139,3 +139,78 @@ fn a_record_has_the_hash_it_had_when_the_engine_was_frozen() {
     let rec = play(&rules, &map, ["seeker", "sentry"], 1, 1).unwrap();
     assert_eq!(record_hash(&rec), "602a4a8d07e414bc27fb870a21a615dff9de7e3cc1ec172b8a03d5fb90ed657d");
 }
+
+/// A neutral record of a battle, written to `tmp(name)`, with its map.json changed by `edit`.
+fn record_with_map(name: &str, edit: impl FnOnce(&mut serde_json::Value)) -> PathBuf {
+    let rules = Rules::BB1;
+    let map = generate(&rules, 11);
+    let rec = play(&rules, &map, ["seeker", "sentry"], 11, 1).unwrap();
+    let dir = tmp(name);
+    write(&dir, &rec, Pov::Neutral).unwrap();
+    let mut m: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("map.json")).unwrap()).unwrap();
+    edit(&mut m);
+    std::fs::write(dir.join("map.json"), serde_json::to_string_pretty(&m).unwrap()).unwrap();
+    dir
+}
+
+#[test]
+fn a_record_with_bad_starts_or_dimensions_is_refused_not_played() {
+    use serde_json::json;
+    // each of these made `replay` panic, or play on a board the record's own rows do not match
+    let cases: Vec<(&str, Box<dyn FnOnce(&mut serde_json::Value)>, &str)> = vec![
+        ("an empty start", Box::new(|m| m["starts"]["west"] = json!([])), "starts"),
+        ("a start with one number", Box::new(|m| m["starts"]["east"] = json!([5.5])), "starts"),
+        ("a start that is not a list", Box::new(|m| m["starts"]["west"] = json!("here")), "starts"),
+        ("a start outside the map", Box::new(|m| m["starts"]["west"] = json!([400.5, 3.5])), "starts"),
+        ("rules wider than the rows", Box::new(|m| m["rules"]["width"] = json!(41)), "rows"),
+        ("rules with no height", Box::new(|m| m["rules"]["height"] = json!(0)), "rules.height"),
+        ("a tick limit too big for a u32", Box::new(|m| m["rules"]["max_ticks"] = json!(5_000_000_000i64)), "max_ticks"),
+        ("no rows", Box::new(|m| m["rows"] = json!([])), "rows"),
+    ];
+    for (i, (what, edit, word)) in cases.into_iter().enumerate() {
+        let dir = record_with_map(&format!("replay-bad-map-{i}"), edit);
+        let err = replay(&dir).expect_err(what);
+        assert!(err.contains(word), "{what}: {err}");
+    }
+}
+
+#[test]
+fn a_record_with_other_rules_than_bb1_is_not_replayed_as_the_same() {
+    use serde_json::json;
+    // same size, a different damage: the battle made from these rules would differ from the record, but replay used to
+    // play the record's own rules and call the files that matched identical
+    for (what, edit) in [
+        ("damage", Box::new(|m: &mut serde_json::Value| m["rules"]["damage"] = json!(1)) as Box<dyn FnOnce(&mut serde_json::Value)>),
+        ("reload", Box::new(|m| m["rules"]["reload"] = json!(5))),
+        ("a tick limit", Box::new(|m| m["rules"]["max_ticks"] = json!(7))),
+        ("no practical tick limit", Box::new(|m| m["rules"]["max_ticks"] = json!(4_000_000_000i64))),
+    ] {
+        let dir = record_with_map(&format!("replay-rules-{what}"), edit);
+        let err = replay(&dir).expect_err(what);
+        assert!(err.contains("bb1"), "{what}: {err}");
+    }
+}
+
+#[test]
+fn a_ghost_plays_only_a_round_of_bb1_rules_on_a_sound_map() {
+    use serde_json::{json, Value};
+    // the ghost of an arena slot takes its rules from the record the model sends: a max_ticks of 4 billion played with
+    // no tick limit, and a speed_ahead of 0 divided by zero
+    let rules = Rules::BB1;
+    let map = generate(&rules, 12);
+    let rec = play(&rules, &map, ["seeker", "sentry"], 12, 1).unwrap();
+    let dir = tmp("ghost-record");
+    write(&dir, &rec, Pov::Side(0)).unwrap();
+    let good: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("replay.json")).unwrap()).unwrap();
+    assert!(battlebench::ghost::Ghost::from_replay(&good).is_ok());
+    for (what, edit) in [
+        ("max_ticks", Box::new(|v: &mut Value| v["map"]["rules"]["max_ticks"] = json!(4_000_000_000i64)) as Box<dyn Fn(&mut Value)>),
+        ("speed_ahead", Box::new(|v| v["map"]["rules"]["speed_ahead"] = json!(0))),
+        ("starts", Box::new(|v| v["map"]["starts"]["east"] = json!([]))),
+        ("width", Box::new(|v| v["map"]["rules"]["width"] = json!(400))),
+    ] {
+        let mut v = good.clone();
+        edit(&mut v);
+        assert!(battlebench::ghost::Ghost::from_replay(&v).is_err(), "{what}: the ghost took it");
+    }
+}

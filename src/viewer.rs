@@ -17,6 +17,8 @@ const CSS: &str = include_str!("../viewer/viewer.css");
 const JS: &str = include_str!("../viewer/viewer.js");
 /// Added after `JS` on the page of a match that is still being played.
 const LIVE_JS: &str = include_str!("../viewer/live.js");
+/// Added after `JS` on the page of a match that ended void after it played a round.
+const VOID_JS: &str = include_str!("../viewer/void.js");
 const GEIST: &[u8] = include_bytes!("../viewer/fonts/Geist.woff2");
 const GEIST_MONO: &[u8] = include_bytes!("../viewer/fonts/GeistMono.woff2");
 /// Geist's licence, written beside the pages that embed it.
@@ -769,6 +771,9 @@ pub fn match_page_with(dir: &Path, sheet: Option<&str>) -> Result<(String, Value
     };
     let page = match (d.get("live"), page.rfind("</body>")) {
         (Some(_), Some(at)) => format!("{}<script>{LIVE_JS}</script>\n{}", &page[..at], &page[at..]),
+        // a match that ended void after a round has no winner, and viewer.js calls that a draw: one more script says
+        // what it was (a finished match's page, which has none of it, keeps its bytes)
+        (None, Some(at)) if d["label"] == "void" && d["rounds"].as_array().is_some_and(|r| !r.is_empty()) => format!("{}<script>{VOID_JS}</script>\n{}", &page[..at], &page[at..]),
         _ => page,
     };
     Ok((page, d))
