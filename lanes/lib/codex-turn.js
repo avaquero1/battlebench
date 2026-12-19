@@ -1,11 +1,11 @@
 'use strict';
 // One turn of a Codex lane (lanes/README.md has the contract the runner keeps). The sibling of claude-turn.js, for
 // OpenAI's Codex CLI: the runner (src/runner.rs) owns the clock, the cut, the pauses and the resumes, so each launch is
-// one `codex exec` run. A lane's own lane.js calls run() with its login: lanes/plan/codex (a ChatGPT plan, with a
-// sign-in made once for the benchmark) and lanes/api-key/codex (an OpenAI API key). This file knows no login scheme. It:
+// one `codex exec` run. A lane's own lane.js calls run() with its login: lanes/api-key/codex (an OpenAI API key) or a
+// private lane's. This file knows no login scheme. It:
 //   1. checks the pinned CLI (lane.json cli: version and sha256 of bin/codex) and writes lane-info.json;
-//   2. checks the login (the auth module's status(): a plan's sign-in must be valid for the whole match), reads the plan's
-//      meter before the turn, and starts the proxy (proxy.js --protocol responses) for this turn: a unix socket in
+//   2. checks the login (the auth module's status(): it must be valid for the whole match), reads the lane's meter, if it
+//      has one, before the turn, and starts the proxy (proxy.js --protocol responses) for this turn: a unix socket in
 //      BB_STATE/sock/, the lane's auth module and login file, the phase's ledger and money limit;
 //   3. starts `codex exec` in the model's box. The box has no network and never holds a login: Codex's config (written
 //      into the side's home before every turn, config()) makes a custom provider of the bridge to the proxy's socket,
@@ -16,7 +16,7 @@
 //      code, or 75 when our side failed, or 1 with a `host-refused` line when what the side left in home/ refused the
 //      config write (the side's own failure).
 // The session (Codex's thread id) is kept in BB_STATE/session.json and resumed with `codex exec resume`.
-// Settings: the local settings' lanes["<kind>/<name>"] (cli, upstream, login_dir, ...), with BB_CODEX_CLI and
+// Settings: the local settings' lanes["<kind>/<name>"] (cli, upstream, ...), with BB_CODEX_CLI and
 // BB_CODEX_UPSTREAM over them (tests point the upstream at a fake: unix:/path).
 const cp = require('child_process');
 const crypto = require('crypto');
@@ -198,7 +198,7 @@ async function turn(login) {
     if (!effort) return fail(`the lane has no Codex effort for "${E.BB_EFFORT || ''}" (lane.json effort_map: ${Object.keys(lane.effort_map || {}).join(', ')})`);
     const auth = require(path.resolve(login.auth));
     if (auth.status && login.secret.file) {
-        // a sign-in that runs out during the match would end it half played: it must hold out the whole of it
+        // a login that runs out during the match would end it half played: it must hold out the whole of it
         const st = auth.status(expand(login.secret.file), { minValidS: login.minValidS });
         if (!st.ok) return fail(`the benchmark login is not usable: ${st.why}`);
     }

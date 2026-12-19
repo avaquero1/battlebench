@@ -12,11 +12,11 @@
 //   { "sseError": { "type": "...", "message": "..." } }    a 200 stream: message_start (with usage), then an `error` event
 //   any step may add "setMeter": {...} (written to the script's meterFile as JSON: a fake usage meter),
 //   "delayMs": N (wait before answering), "usage": {...} (this step's token counts),
-//   "window": true (a plan's 5-hour window, MiniMax's way: the first time, the fake meter's window empties and the answer
+//   "window": true (a 5-hour usage window: the first time, the fake meter's window empties and the answer
 //   is a 429 with error 2056; while the meter has nothing left it stays so, and the step isn't used up; once the test
 //   refills the meter (meterFile "left"), the step is answered).
 // script.perModel (with byCall): one count of main requests per model, so two sides on two models each play the steps.
-// GET /v1/api/openplatform/coding_plan/remains answers MiniMax's plan meter from meterFile ("left": percent left of the
+// GET the meter path (in the code) answers the usage meter from meterFile ("left": percent left of the
 // 5-hour window, 100 when unset).
 // The step is chosen by the number of the fake's own tool calls already in the request (so a resumed session goes on
 // where it stopped). Requests from the CLI that aren't the main loop (no tools: titles, quota checks) get a short text answer.

@@ -5,7 +5,7 @@
 loop, the system prompt, the five tools and their texts, the caps and the fixed texts are the same code and the same
 words. The OpenAI API key (`OPENAI_API_KEY`, given when the match starts) goes to the lane's proxy only, with
 `api-key/codex`'s login module (`Authorization: Bearer`); the box has no network and no login. Neutral OpenAI needs an
-API key: a ChatGPT plan sign-in is for Codex (the lead's answer, 2026-12-17).
+API key.
 
 ## What the Responses adapter sends
 

@@ -1,8 +1,8 @@
 'use strict';
 // One turn of a Claude Code lane (lanes/README.md has the contract the runner keeps). Copied from Screeps Bench's lane
 // and cut down: the runner (src/runner.rs) owns the clock, the cut, the pauses and the resumes, so each launch is one
-// `claude -p` run. A lane's own lane.js calls run() with its login: lanes/api-key/claude (the user's API key) and
-// lanes/plan/claude (a subscription's token). This file knows no login scheme. It:
+// `claude -p` run. A lane's own lane.js calls run() with its login: lanes/api-key/claude (the user's API key) or a
+// private lane's. This file knows no login scheme. It:
 //   1. checks the pinned CLI (lane.json cli: version and sha256) and writes lane-info.json in the lane's state folder;
 //   2. starts the proxy (proxy.js) for this turn: a unix socket in BB_STATE/sock/ (or, when that path is too long for
 //      a unix socket, in a short temp folder removed after the turn: sock.js), the lane's auth module and secret, the

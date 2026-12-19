@@ -77,7 +77,7 @@ any change a model could notice (a text, a tool, a cap): also raise `VERSION` in
 ## The other neutral lanes
 
 The same harness, the same pin: `api-key/neutral-openai` (the Responses adapter, `lib/neutral/responses.js`) and
-`plan/neutral-minimax` (private; this adapter against MiniMax's endpoint, with the plan's meter and hold). One
+`plan/neutral-minimax` (private, not in this copy). One
 `node lanes/lib/neutral/version.js --pin` call pins them all.
 
 ## Tests

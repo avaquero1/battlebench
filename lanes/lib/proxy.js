@@ -47,7 +47,7 @@
 //     the ledger: the box can send any bytes to its proxy, and none of them may stop the proxy or void the turn.
 //
 // The auth module exports `apply(headers, secret)` (sets the login headers on a request whose login headers were
-// removed), optionally `read(file)` (a login that is more than one line, such as a Codex sign-in's auth.json: it reads
+// removed), optionally `read(file)` (a login that is more than one line: it reads
 // the file, with the checks of login-file.js, and returns what `apply` needs; the proxy calls it again for each request,
 // so a login renewed on disk is used; with `fingerprint(secret)` for the log), optionally `planLimit(status, headers, error)` (null, or {reset_unix, claim, hold, why}; `error` is the
 // error body's JSON when there is one) and optionally `meter` ({path, parse(json)}: a plan's usage meter, read with

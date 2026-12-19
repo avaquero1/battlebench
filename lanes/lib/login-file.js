@@ -1,5 +1,5 @@
 'use strict';
-// The rule for a file that holds a login (a token file, an API key file, a Codex sign-in's auth.json): a regular file
+// The rule for a file that holds a login (a token file, an API key file, a login that is a file of more than one line): a regular file
 // (not a link), owned by this user, mode 600 or stricter. Shared by the proxy (lanes/lib/proxy.js) and the lanes' auth
 // modules, so the rule is written once. Nothing here prints or returns what is in the file.
 const fs = require('fs');
