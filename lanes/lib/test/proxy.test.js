@@ -341,7 +341,7 @@ test('proxy: more connections or pending requests than the caps are refused, not
 test('proxy: an output cap that is not a positive whole number is a 400, and reserves nothing', async () => {
     const fake = await startFake('p-cap8', { steps: [{ text: 'ok' }], byCall: true });
     const px = await startProxy('p-cap8', fake, { usd: 0.003 });
-    for (const cap of [-1e12, -1, 1.5, 'lots', [8000], { n: 1 }, true, 1e300]) {
+    for (const cap of [-1e12, -1, 0, false, '', 1.5, 'lots', [8000], { n: 1 }, true, 1e300]) {
         const r = await call(px.sock, msg({ max_tokens: cap }));
         assert.strictEqual(r.status, 400, `${JSON.stringify(cap)}`);
         assert.match(r.body, /max_tokens/);
@@ -400,6 +400,134 @@ test('neutral lanes: BB_CLAUDE_UPSTREAM sets the Messages protocol\'s upstream o
     // the Messages protocol takes the Claude variable (also when the lane names none), the Responses protocol the OpenAI one,
     // and a variable of the other protocol is ignored: the settings, then the lane's file, decide
     assert.deepStrictEqual(JSON.parse(r.stdout), ['unix:/claude', 'unix:/claude', 'unix:/openai', 'https://from-settings', 'https://from-lane']);
+});
+
+test('proxy: the zero, false and empty output caps are refused like a negative one, in both protocols', () => {
+    for (const [name, field] of [['anthropic', 'max_tokens'], ['responses', 'max_output_tokens']]) {
+        const why = (v) => proxy.badCap(proxy.PROTOCOLS[name].describe({ [field]: v }).maxTokens);
+        for (const bad of [0, false, '', -1, 1.5, 'lots', [8000], true]) assert.ok(why(bad), `${name}: ${JSON.stringify(bad)} is refused`);
+        for (const ok of [undefined, null, 1, 8000]) assert.strictEqual(why(ok), null, `${name}: ${JSON.stringify(ok)} is allowed`);
+    }
+});
+
+test('proxy: a string cut to 200 characters never splits a surrogate pair, and a lone surrogate is replaced: the ledger stays readable', async () => {
+    const fake = await startFake('p-emoji', { steps: [{ text: 'a' }], byCall: true });
+    const px = await startProxy('p-emoji', fake, { model: 'claude-haiku-5-5' });
+    const pair = '\u{1F600}';
+    // the pair starts at character 199 of the "tool …" note, and of the model name
+    assert.strictEqual((await call(px.sock, msg({ tools: [tool('a'.repeat(194) + pair + 'b'.repeat(80))] }))).status, 400);
+    assert.strictEqual((await call(px.sock, msg({ model: 'm'.repeat(199) + pair + 'n'.repeat(80) }))).status, 400);
+    assert.strictEqual((await call(px.sock, msg({ tools: [tool('x\ud83dy')] }))).status, 400); // a lone high surrogate, nothing to cut
+    assert.strictEqual((await call(px.sock, msg({ tools: [tool('x\ude00y')] }))).status, 400); // a lone low one
+    const raw = fs.readFileSync(path.join(px.dir, 'ledger.jsonl'), 'utf8');
+    assert.ok(!/\\ud[89a-f][0-9a-f]{2}/i.test(raw), `an escaped surrogate is in the ledger: ${raw.slice(0, 400)}`);
+    assert.ok(!/\\ud[89a-f][0-9a-f]{2}/i.test(fs.readFileSync(path.join(px.dir, 'proxy.log'), 'utf8')), 'nor in the log');
+    const l = px.ledger();
+    assert.deepStrictEqual(l.map((x) => x.type), ['blocked', 'off-model', 'blocked', 'blocked']);
+    assert.ok(l[0].why.includes('a'.repeat(190)) && /…\[\+\d+ chars\]$/.test(l[0].why));
+    assert.match(l[1].model, /^m{199}…\[\+82 chars\]$/); // 281 characters: the pair is left out whole, not cut through
+    assert.match(l[2].why, /x�y/);
+    px.stop(); fake.stop();
+});
+
+const nap = (ms) => new Promise((r) => setTimeout(r, ms));
+
+test('proxy: an upstream stream that is cut while the ledger can\'t be written still ends the client\'s reply', async () => {
+    const fake = await startFake('p-r2', { steps: [{ delayMs: 600, cutStream: true }], byCall: true });
+    const px = await startProxy('p-r2', fake);
+    const led = path.join(px.dir, 'ledger.jsonl');
+    const t0 = Date.now();
+    const ended = new Promise((resolve) => {
+        const data = Buffer.from(JSON.stringify(msg()));
+        const rq = require('http').request({ socketPath: px.sock, method: 'POST', path: '/v1/messages', headers: { 'content-type': 'application/json', 'content-length': data.length } }, (res) => {
+            res.on('data', () => {}); res.on('error', () => {});
+            res.on('close', () => resolve('closed'));
+        });
+        rq.on('error', () => resolve('closed'));
+        setTimeout(() => { rq.destroy(); resolve('still waiting'); }, 3500);
+        rq.end(data);
+    });
+    await nap(300); // forwarded, not answered yet
+    fs.rmSync(led); fs.mkdirSync(led); // every write to the ledger now fails
+    assert.strictEqual(await ended, 'closed', 'the client was left waiting');
+    assert.ok(Date.now() - t0 < 3000, `the reply ended after ${Date.now() - t0} ms`);
+    assert.strictEqual(px.child.exitCode, null, 'the proxy is still up');
+    const log = fs.readFileSync(path.join(px.dir, 'proxy.log'), 'utf8');
+    assert.match(log, /could not handle the request/, 'the failed write is in the log');
+    px.stop(); fake.stop();
+});
+
+/** A short folder with a unix socket for an upstream the test plays itself (the fake is not slow or silent enough). */
+const silentUpstream = async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bb-up-'));
+    const sock = path.join(dir, 'u.sock');
+    const st = { open: 0, max: 0, total: 0, sock };
+    const server = require('http').createServer((req, res) => {
+        st.open++; st.total++; st.max = Math.max(st.max, st.open);
+        req.resume();
+        res.on('close', () => { st.open--; }); // it never answers
+    });
+    await new Promise((r) => server.listen(sock, r));
+    st.stop = () => { server.close(); server.closeAllConnections(); fs.rmSync(dir, { recursive: true, force: true }); };
+    return st;
+};
+const leaveAfter = (sock, pathName, body, ms) => new Promise((resolve) => {
+    const data = Buffer.from(JSON.stringify(body));
+    const rq = require('http').request({ socketPath: sock, method: 'POST', path: pathName, headers: { 'content-type': 'application/json', 'content-length': data.length, 'x-api-key': 'x', 'anthropic-version': '2023-06-01' } });
+    rq.on('error', () => {});
+    rq.end(data);
+    setTimeout(() => { rq.destroy(); resolve(); }, ms);
+});
+test('proxy: a request the box hung up on before the provider answered is stopped upstream, and its prompt is charged', async () => {
+    const up = await silentUpstream();
+    const px = await startProxy('p-gone', { sock: up.sock }, { args: ['--max-pending', '2'] });
+    test.after(() => { px.stop(); up.stop(); }); // also when an assertion below fails: the silent upstream would hold the run open
+    // 12 count requests that each leave after 60 ms: with the cap at 2, they were all open upstream at once (the
+    // proxy let go of a request when the box left, not when its work ended)
+    for (let i = 0; i < 12; i++) await leaveAfter(px.sock, '/v1/messages/count_tokens', { model: 'claude-haiku-5-5', messages: [{ role: 'user', content: 'hi' }] }, 60);
+    // and 3 that reserve money and reach the provider
+    for (let i = 0; i < 3; i++) await leaveAfter(px.sock, '/v1/messages', msg(), 60);
+    await nap(300);
+    assert.strictEqual(up.total, 15, 'none was refused: each one ended before the next came');
+    assert.strictEqual(up.open, 0, `${up.open} requests are still open at the provider (at most ${up.max} at once)`);
+    assert.ok(up.max <= 2, `${up.max} were open at once, over the cap of 2`);
+    // the three that reached the provider are charged as a stream the proxy cut itself: the prompt as estimated
+    const l = px.ledger();
+    assert.deepStrictEqual(l.map((x) => x.type), ['request', 'request', 'request'], JSON.stringify(l));
+    assert.ok(l.every((x) => x.partial === true && x.usage === 'missing' && x.estimate && x.estimate.input > 0), JSON.stringify(l[0]));
+    // the box leaving is not the provider failing
+    assert.ok(!l.some((x) => x.type === 'upstream-error' || x.type === 'retry'));
+});
+
+test('proxy: one run\'s log has a byte budget, the lines a box can make in the ledger have a count, and the money lines go on', async () => {
+    const http = require('http');
+    const fake = await startFake('p-flood', { steps: [{ text: 'a' }], byCall: true });
+    const px = await startProxy('p-flood', fake, { args: ['--max-log-bytes', '30000'] });
+    const plog = path.join(px.dir, 'proxy.log');
+    const run = async (n, conc, one) => { let i = 0; await Promise.all(Array.from({ length: conc }, async () => { while (i < n) { i++; await one(); } })); };
+    const get = () => new Promise((resolve) => { const r = http.get({ socketPath: px.sock, path: '/x' }, (res) => { res.resume(); res.on('end', resolve); }); r.on('error', resolve); });
+    await run(1500, 8, get);
+    const size = fs.statSync(plog).size;
+    assert.ok(size <= 30000, `the log is ${size} bytes after 1500 bad requests`);
+    const lines = fs.readFileSync(plog, 'utf8').split('\n').filter(Boolean).map((x) => JSON.parse(x));
+    assert.strictEqual(lines[0].event, 'up');
+    const last = lines[lines.length - 1];
+    assert.strictEqual(last.event, 'log-full');
+    assert.strictEqual(lines.filter((x) => x.event === 'log-full').length, 1);
+    // 250 requests with a tool off the list: each is a `blocked` line the model's side may make
+    await run(250, 4, () => call(px.sock, msg({ tools: [tool('Nope')] })));
+    const l = px.ledger();
+    const blocked = l.filter((x) => x.type === 'blocked');
+    assert.ok(blocked.length >= 100 && blocked.length <= 101, `${blocked.length} blocked lines`);
+    assert.match(blocked[0].why, /Nope/, 'the first lines say what the tool was');
+    assert.strictEqual(blocked[blocked.length - 1].capped, true);
+    assert.ok(fs.statSync(plog).size <= 30000, 'the log stays under its budget');
+    // with the log full and the box's lines capped, a request that costs money is counted all the same
+    assert.strictEqual((await call(px.sock, msg())).status, 200);
+    const req = px.ledger().filter((x) => x.type === 'request');
+    assert.strictEqual(req.length, 1);
+    assert.ok(req[0].tokens.output > 0 && !req[0].partial);
+    px.stop(); fake.stop();
 });
 
 test('after the tests: the test login is in no file the proxies or the fake wrote', () => {
