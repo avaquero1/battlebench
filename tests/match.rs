@@ -867,17 +867,67 @@ fn replay_of_a_match_compares_every_use_of_a_script_path_and_the_house_sides() {
     // an entry of the house side whose sha256 is not the script that played its round
     let copy = copy_of(honest, "replay-match-house-entry");
     let mut r = json(&copy.join("result.json"));
-    r["sides"]["B"]["scripts"].as_array_mut().unwrap().push(json!({"round": 2, "script": "house:still", "sha256": "0".repeat(64)}));
+    r["sides"]["B"]["scripts"][1]["sha256"] = json!("0".repeat(64));
     std::fs::write(copy.join("result.json"), serde_json::to_string_pretty(&r).unwrap()).unwrap();
     fails(&copy, "side B: house:still in round 2: the sha256 result.json gives it");
     // a house entry for a round that was not played, and one on a side that is not a house bot's
     let copy = copy_of(honest, "replay-match-house-round");
     let mut r = json(&copy.join("result.json"));
     r["sides"]["B"]["scripts"].as_array_mut().unwrap().push(json!({"round": 9, "script": "house:still", "sha256": "0".repeat(64)}));
-    r["sides"]["A"]["scripts"].as_array_mut().unwrap().push(json!({"round": 1, "script": "house:still", "sha256": "0".repeat(64)}));
+    r["sides"]["A"]["scripts"][0]["script"] = json!("house:still");
     std::fs::write(copy.join("result.json"), serde_json::to_string_pretty(&r).unwrap()).unwrap();
-    fails(&copy, "side B: house:still names round Some(9), which is not a round that was played");
+    fails(&copy, "side B: house:still names round 9, which is not a round that was played");
     fails(&copy, "side A: house:still in result.json, but match.json says the side is not a house bot");
+}
+
+#[test]
+fn replay_of_a_match_allows_one_script_entry_per_round_played_and_the_bot_match_json_names() {
+    // the runner writes one entry per round and side. An extra entry that repeats a played round's sha256 used to pass:
+    // a house name that match.json does not give the side, a round number past 2^32 (it wrapped to a played round) and
+    // a round named twice. The gauntlet reads the last entry of a side as its final version.
+    let honest = standin_match();
+    let fails = |copy: &Path, want: &str| {
+        let (ok, said) = replay_cmd(copy);
+        assert!(!ok, "{said}");
+        let line = said.lines().find(|l| l.starts_with("match: different: ")).unwrap_or_else(|| panic!("no match line:\n{said}"));
+        assert!(line.contains(want), "no {want:?} in:\n{said}");
+    };
+    let edit = |name: &str, f: &dyn Fn(&mut Value)| {
+        let copy = copy_of(honest, name);
+        let mut r = json(&copy.join("result.json"));
+        f(&mut r);
+        std::fs::write(copy.join("result.json"), serde_json::to_string_pretty(&r).unwrap()).unwrap();
+        copy
+    };
+    // the house side's round-3 entry under another bot's name, with the sha256 of the script that played
+    let copy = edit("replay-match-entry-bot", &|r| r["sides"]["B"]["scripts"][2]["script"] = json!("house:rush"));
+    fails(&copy, "side B: house:rush in result.json, but match.json says the side is house:still");
+    // a round number that wraps to round 3 when cut to 32 bits
+    let copy = edit("replay-match-entry-wrap", &|r| {
+        let mut e = r["sides"]["B"]["scripts"][2].clone();
+        e["round"] = json!((1u64 << 32) + 3);
+        r["sides"]["B"]["scripts"].as_array_mut().unwrap().push(e);
+    });
+    fails(&copy, "side B: house:still names round 4294967299, which is not a round that was played");
+    // a round named twice, by the house side and by the lane side
+    let copy = edit("replay-match-entry-twice-house", &|r| {
+        let e = r["sides"]["B"]["scripts"][2].clone();
+        r["sides"]["B"]["scripts"].as_array_mut().unwrap().push(e);
+    });
+    fails(&copy, "side B: result.json names round 3 twice (house:still)");
+    let copy = edit("replay-match-entry-twice-lane", &|r| {
+        let e = r["sides"]["A"]["scripts"][1].clone();
+        r["sides"]["A"]["scripts"].as_array_mut().unwrap().push(e);
+    });
+    fails(&copy, "side A: result.json names round 2 twice");
+    // a lane side's entry for a round that was not played
+    let copy = edit("replay-match-entry-lane-round", &|r| {
+        let mut e = r["sides"]["A"]["scripts"][1].clone();
+        e["round"] = json!(6);
+        r["sides"]["A"]["scripts"].as_array_mut().unwrap().push(e);
+    });
+    fails(&copy, "side A: ");
+    fails(&copy, "names round 6, which is not a round that was played");
 }
 
 #[test]
