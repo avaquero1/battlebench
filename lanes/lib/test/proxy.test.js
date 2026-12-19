@@ -499,6 +499,37 @@ test('proxy: a request the box hung up on before the provider answered is stoppe
     assert.ok(!l.some((x) => x.type === 'upstream-error' || x.type === 'retry'));
 });
 
+test('proxy: one run\'s log has a byte budget, the lines a box can make in the ledger have a count, and the money lines go on', async () => {
+    const http = require('http');
+    const fake = await startFake('p-flood', { steps: [{ text: 'a' }], byCall: true });
+    const px = await startProxy('p-flood', fake, { args: ['--max-log-bytes', '30000'] });
+    const plog = path.join(px.dir, 'proxy.log');
+    const run = async (n, conc, one) => { let i = 0; await Promise.all(Array.from({ length: conc }, async () => { while (i < n) { i++; await one(); } })); };
+    const get = () => new Promise((resolve) => { const r = http.get({ socketPath: px.sock, path: '/x' }, (res) => { res.resume(); res.on('end', resolve); }); r.on('error', resolve); });
+    await run(1500, 8, get);
+    const size = fs.statSync(plog).size;
+    assert.ok(size <= 30000, `the log is ${size} bytes after 1500 bad requests`);
+    const lines = fs.readFileSync(plog, 'utf8').split('\n').filter(Boolean).map((x) => JSON.parse(x));
+    assert.strictEqual(lines[0].event, 'up');
+    const last = lines[lines.length - 1];
+    assert.strictEqual(last.event, 'log-full');
+    assert.strictEqual(lines.filter((x) => x.event === 'log-full').length, 1);
+    // 250 requests with a tool off the list: each is a `blocked` line the model's side may make
+    await run(250, 4, () => call(px.sock, msg({ tools: [tool('Nope')] })));
+    const l = px.ledger();
+    const blocked = l.filter((x) => x.type === 'blocked');
+    assert.ok(blocked.length >= 100 && blocked.length <= 101, `${blocked.length} blocked lines`);
+    assert.match(blocked[0].why, /Nope/, 'the first lines say what the tool was');
+    assert.strictEqual(blocked[blocked.length - 1].capped, true);
+    assert.ok(fs.statSync(plog).size <= 30000, 'the log stays under its budget');
+    // with the log full and the box's lines capped, a request that costs money is counted all the same
+    assert.strictEqual((await call(px.sock, msg())).status, 200);
+    const req = px.ledger().filter((x) => x.type === 'request');
+    assert.strictEqual(req.length, 1);
+    assert.ok(req[0].tokens.output > 0 && !req[0].partial);
+    px.stop(); fake.stop();
+});
+
 test('after the tests: the test login is in no file the proxies or the fake wrote', () => {
     assert.deepStrictEqual(tokenHits(TMP), []);
 });

@@ -46,9 +46,18 @@
 //   - A body it can't read (over MAX_BODY, not JSON, a shape the checks don't expect) gets a 400 or 413 and nothing in
 //     the ledger: the box can send any bytes to its proxy, and none of them may stop the proxy or void the turn. So does
 //     an output cap (max_tokens) that is not a positive whole number: it would reserve a negative sum of the money limit.
-//   - What the box sends can't fill the disk or the proxy's memory: every string in a log or ledger line is cut to CLIP
-//     characters (with a marker), at most --max-connections sockets are open (the rest are dropped) and at most
-//     --max-pending requests are in the proxy at once (the next gets a 400, the model's own error, never a void).
+//   - What the box sends is bounded, so it can't make the proxy write or hold without end:
+//       a string in a log or ledger line is cut to CLIP characters, never inside a surrogate pair, and a lone surrogate
+//         becomes U+FFFD (the Rust reader skips a line that has one);
+//       the log has a byte budget for one run (--max-log-bytes, LOG_MAX_BYTES): its last line says it is full, then it
+//         writes nothing more. The ledger is never cut short of what costs money (request, upstream-error, retry, limit,
+//         plan-limit). The lines only the box can make (blocked, off-model, a request for a model with no price) stop
+//         after BOX_LINES of each kind, with one line that says so;
+//       at most --max-connections sockets are open (the rest are dropped), and at most --max-pending requests are in the
+//         proxy at once (the next gets a 400, the model's own error, never a void). A request counts until its work
+//         ends: when the box hangs up before the provider answers, the request to the provider is stopped and its
+//         prompt is charged as an estimate (a `request` line, partial), like a stream cut at shutdown. So at most
+//         --max-pending bodies (each up to MAX_BODY) are held or forwarded at once.
 //
 // The auth module exports `apply(headers, secret)` (sets the login headers on a request whose login headers were
 // removed), optionally `read(file)` (a login that is more than one line: it reads
@@ -82,6 +91,10 @@ const HOLD_POLL_MS = 200;
 const CLIP = 200;
 /** How many sockets the proxy keeps open, and how many requests it holds or forwards at once (--max-connections, --max-pending). */
 const MAX_CONNECTIONS = 64, MAX_PENDING = 32;
+/** One run's log may be this many bytes (--max-log-bytes); LOG_LAST of it is kept for the line that says the log is full. */
+const LOG_MAX_BYTES = 20 * 1024 * 1024, LOG_LAST = 400;
+/** How many lines of each kind only the box can make (blocked, off-model, a model with no price) one ledger takes. */
+const BOX_LINES = 100;
 const OWN_ERRORS = new Set(['context_length_exceeded', 'invalid_prompt', 'invalid_request_error']);
 const isObj = (x) => !!x && typeof x === 'object' && !Array.isArray(x);
 /** A UTF-16 unit that is half of a surrogate pair with no other half: JSON writes it as \udXXX, and serde_json refuses that line. */
@@ -114,7 +127,7 @@ function args(argv) {
     for (const k of need) if (!o[k]) throw new Error(`proxy: need --${k.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`);
     if (!o.tokenFile === !o.tokenEnv) throw new Error('proxy: need --token-file or --token-env (one of them)');
     if (o.protocol && !PROTOCOLS[o.protocol]) throw new Error(`proxy: --protocol ${o.protocol} (anthropic or responses)`);
-    for (const k of ['maxConnections', 'maxPending']) if (o[k] !== undefined && !(Number.isInteger(+o[k]) && +o[k] > 0)) throw new Error(`proxy: --${k.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)} ${o[k]} is not a positive whole number`);
+    for (const k of ['maxConnections', 'maxPending', 'maxLogBytes']) if (o[k] !== undefined && !(Number.isInteger(+o[k]) && +o[k] > 0)) throw new Error(`proxy: --${k.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)} ${o[k]} is not a positive whole number`);
     return o;
 }
 
@@ -265,10 +278,35 @@ function main() {
     const o = args(process.argv.slice(2));
     if (o.meter) return meterMain(o);
     const iso = () => new Date().toISOString();
-    const logLine = (x) => fs.appendFileSync(o.log, JSON.stringify(Object.assign({ t: iso() }, clipAll(x))) + '\n');
+    // One run's log has a byte budget: a line that would take it past the budget (less the room for one last line) is
+    // replaced by that last line, which says the log is full, and nothing is written after it.
+    const maxLog = +o.maxLogBytes || LOG_MAX_BYTES;
+    let logged = 0, logFull = false;
+    const writeLog = (x) => {
+        if (logFull) return;
+        let text = JSON.stringify(Object.assign({ t: iso() }, x)) + '\n';
+        if (logged + Buffer.byteLength(text) > maxLog - LOG_LAST) {
+            logFull = true;
+            text = JSON.stringify({ t: iso(), event: 'log-full', why: `this run's log is full (${maxLog} bytes): nothing more is written to it; the ledger goes on` }) + '\n';
+        }
+        fs.appendFileSync(o.log, text);
+        logged += Buffer.byteLength(text);
+    };
+    const logLine = (x) => writeLog(clipAll(x));
     // The proxy's own events (its start, why it can't start) say what the operator's files are: nothing a request wrote.
-    const logEvent = (x) => fs.appendFileSync(o.log, JSON.stringify(Object.assign({ t: iso() }, x)) + '\n');
+    const logEvent = writeLog;
     const ledger = (x) => fs.appendFileSync(o.ledger, JSON.stringify(Object.assign({ t: iso() }, clipAll(x))) + '\n');
+    // The lines only the box can make: BOX_LINES of each kind, then one that says the rest are not written (the log counts them).
+    const boxSeen = {};
+    const boxLedger = (x) => {
+        const n = boxSeen[x.type] = (boxSeen[x.type] || 0) + 1;
+        if (n <= BOX_LINES) return ledger(x);
+        if (n === BOX_LINES + 1) {
+            const why = `${BOX_LINES} lines of this kind are written; the ones after them are not`;
+            ledger({ type: x.type, why, what: why, capped: true });
+            logLine({ event: 'ledger-capped', type: x.type, why });
+        }
+    };
     const maxPending = +o.maxPending || MAX_PENDING;
     const auth = require(path.resolve(o.auth));
     const proto = PROTOCOLS[o.protocol || 'anthropic'];
@@ -353,18 +391,18 @@ function main() {
             const bad = clip(proto.refuseBody(j, allowed));
             if (bad) {
                 logLine(Object.assign(base, { status: 400, why: `refused: ${bad}` }));
-                ledger({ type: 'blocked', why: bad }); // the model's side (the header): the turn goes on as the CLI takes the 400
+                boxLedger({ type: 'blocked', why: bad }); // the model's side (the header): the turn goes on as the CLI takes the 400
                 return refuse(res, 400, 'invalid_request_error', `refused ${bad}: provider-side tools, MCP servers and tools off the list are off in this benchmark`);
             }
             if (o.model && j.model !== o.model) {
                 logLine(Object.assign(base, { status: 400, why: `off-model: this side runs ${o.model}` }));
-                ledger({ type: 'off-model', model: j.model || null, count });
+                boxLedger({ type: 'off-model', model: j.model || null, count });
                 return refuse(res, 400, 'invalid_request_error', `this side runs ${o.model} only (asked: ${clip(j.model)})`);
             }
             const model = priceId(P, j.model);
             if (!model) {
                 logLine(Object.assign(base, { status: 400, why: 'no price row' }));
-                ledger({ type: 'infra', what: `a request for ${j.model}, which has no price row (design 7.1)` });
+                boxLedger({ type: 'infra', what: `a request for ${j.model}, which has no price row (design 7.1)` });
                 return refuse(res, 400, 'invalid_request_error', `no price row for ${clip(j.model)}`);
             }
             let gone = false, heldTimer = null;
