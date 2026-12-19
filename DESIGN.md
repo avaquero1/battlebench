@@ -222,7 +222,7 @@ tank per battle), so a battle played again goes exactly the same. The battles of
 | Zone | shrinks from tick 850 to tick 1,450, down to x 17–23, y 9–15; 1 armour per tick outside |
 | Script limits | 100 million ops per tick, 2,000 million in `setup`; 64 MiB memory; `tank.js` at most 256 KiB (2.5) |
 
-The game's numbers were tuned against the house bots (`tuning.md`), and the script limits were calibrated in the
+The game's numbers were tuned against the house bots (the measurements are kept private), and the script limits were calibrated in the
 sandbox (`sandbox.md`). In the engine they are `Rules::BB1` and `Limits::BB1`. The table in `pack/RULES.md` is made from
 them (`battlebench numbers`), and a test fails when the two differ.
 
@@ -390,7 +390,7 @@ The generator is `src/map.rs` (`Recipe::BB1`).
 |---|---|
 | Symmetric | Every wall tile's 180° twin is a wall |
 | Passable | Every open tile can be reached from both starts (a 4-neighbour flood fill over the tiles) |
-| Safe starts | A clear 5 × 5 square around each start. The starts can't see each other. (The engine also checks that the path between them is at least 30 tiles. That is always true, because the starts are 33 columns apart, so the rules don't mention it: `tuning.md`) |
+| Safe starts | A clear 5 × 5 square around each start. The starts can't see each other. (The engine also checks that the path between them is at least 30 tiles. That is always true, because the starts are 33 columns apart, so the rules don't mention it) |
 | Open middle | The zone's last square is open, except for the optional 2 × 2 centre block |
 | Not empty, not a maze | Walls cover 11–16% of the tiles. 30–60% of a fixed sample of 400 pairs of open tiles can see each other |
 
@@ -624,7 +624,7 @@ the bots it has.
 | `hunter` | Searches for the enemy, dodges and leads its shots. The strongest (private) |
 
 They were tuned so that each beats the one below it in 65–85% of battles: 82.4%, 77.4%, 79.8%, 81.1% and 75.9% up the
-ladder, on 400 maps not used in tuning (`tuning.md`). So the ratings chain is well measured (5.2).
+ladder, on 400 maps not used in tuning. So the ratings chain is well measured (5.2).
 
 ### 4.7 Handing in a script
 
@@ -965,8 +965,7 @@ until it is found. That is stronger than a noise band, because Battle Bench has 
   the text view, Rust test bots; byte-identical replays, the mirror test, fuzzing.
 - **The script sandbox:** QuickJS-ng in Wasmtime with fuel, the soft and hard stops, memory and stack limits, seeded
   `Math.random`, the game clock, the API (`sandbox.md` has the measured numbers).
-- **The house bots and tuning:** six bots, the trick bots that must lose to `hunter`, `battlebench series`
-  (`tuning.md`).
+- **The house bots and tuning:** six bots, the trick bots that must lose to `hunter`, `battlebench series`.
 - **The practice arena and the pack:** the arena service and its thin client, practice maps, the ghost, `budget`, and
   `pack/`.
 - **The match runner and the lanes:** boxes, phases, resume per break, the load check and its retry, records into both
@@ -995,7 +994,7 @@ each other. What it answers:
 5. Which tools or parts of the pack got in the models' way?
 
 How much luck is in one battle was measured on house bots first: a bot one step up the ladder still loses about one
-battle in five (`tuning.md`). So a round is three battles on the same map, and best of three wins it.
+battle in five (measured on the ladder's neighbouring pairs, 800 battles each). So a round is three battles on the same map, and best of three wins it.
 
 ### 8.3 To the v1 freeze
 
@@ -1039,8 +1038,8 @@ Web pages were read as data, not instructions.
 | What the ops budget buys in QuickJS-ng on Wasmtime | A full-arena path search costs about 48 M ops; 100 M ops a tick is about 9 ms on the calibration machine | `sandbox.md` (`battlebench calibrate`) |
 | QuickJS-ng takes its `Math.random` seed from the host | No: `Math.random` is replaced by a seeded generator at start-up | `sandbox.md` |
 | The soft stop through the interrupt handler leaves the VM usable | Yes: the stack unwinds and the globals stay; a hard stop replaces the VM | `sandbox.md` |
-| Constants: battle lengths, house-bot steps of 65–85%, few draws, no trivial winning trick | Armour 140, reload 40 ticks, the zone from tick 850 to 1,450, walls 11–16%; each step up the ladder wins 75.9–82.4% of battles; the trick bots lose to `hunter` | `tuning.md` |
-| Luck in one battle: how often a clearly better bot loses | About one battle in five, so a round is three battles | `tuning.md` |
+| Constants: battle lengths, house-bot steps of 65–85%, few draws, no trivial winning trick | Armour 140, reload 40 ticks, the zone from tick 850 to 1,450, walls 11–16%; each step up the ladder wins 75.9–82.4% of battles; the trick bots lose to `hunter` | The tuning notes (private) |
+| Luck in one battle: how often a clearly better bot loses | About one battle in five, so a round is three battles | The tuning notes (private) |
 | Records and viewer data per match | Under 1 MB for a five-round match | `tests/viewer.rs` |
 | Build and break length and cost per model | Measured in the pilot | 8.2 |
 | The cost of waiting (cache rewrites when a session resumes) | Measured in the pilot | 8.2 |

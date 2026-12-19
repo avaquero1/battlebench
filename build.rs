@@ -13,6 +13,9 @@ const ENGINE: [&str; 11] = [
     "src/trig.rs", "src/bots.rs", "js/house/lib.js",
 ];
 
+/// The helpers only the stronger house bots use. The public copy of the code leaves this file out.
+const STRONG: &str = "js/house/lib-strong.js";
+
 const LADDER: [&str; 6] = ["still", "wander", "rush", "strafe", "sniper", "hunter"];
 const TRICKS: [&str; 4] = ["spinner", "circler", "camper", "centre"];
 
@@ -36,12 +39,19 @@ fn main() {
             writeln!(arms, "        {n:?} => include_str!({:?}),", path.display().to_string()).unwrap();
         }
     }
+    let strong = root.join(STRONG);
+    let strong = if strong.is_file() { format!("include_str!({:?})", strong.display().to_string()) } else { "\"\"".to_string() };
+    writeln!(out, "\n/// `lib-strong.js`, or nothing where that file is not part of this copy of the code.\nconst LIB_STRONG: &str = {strong};").unwrap();
     writeln!(out, "\nfn part(name: &str) -> Option<&'static str> {{\n    Some(match name {{\n{arms}        _ => return None,\n    }})\n}}").unwrap();
     let mut h = Sha256::new();
     for f in ENGINE {
         println!("cargo:rerun-if-changed={f}");
         h.update(f.as_bytes());
         h.update(std::fs::read(root.join(f)).unwrap_or_default());
+        // the shared helpers are `lib.js` followed by `lib-strong.js` where that file is present
+        if f == "js/house/lib.js" {
+            h.update(std::fs::read(root.join(STRONG)).unwrap_or_default());
+        }
     }
     let engine: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
     println!("cargo:rustc-env=BB_ENGINE_SHA256={engine}");

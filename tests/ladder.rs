@@ -69,7 +69,7 @@ fn the_fit_rates_the_six_house_bots_in_the_ladder_order() {
     assert_eq!(zero, "still");
     let r = bootstrap(players.len(), &games, &fixed, 300, report::SEED);
     let at = |b: &str| players.iter().position(|p| p == &format!("house:{b}")).unwrap();
-    // tuning.md's order: still < wander < rush < strafe < sniper < hunter.
+    // the ladder's order: still < wander < rush < strafe < sniper < hunter.
     for w in HOUSE.windows(2) {
         assert!(r.rating[at(w[0])] < r.rating[at(w[1])], "{} {} !< {} {}", w[0], r.rating[at(w[0])], w[1], r.rating[at(w[1])]);
     }

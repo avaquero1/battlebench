@@ -1,6 +1,6 @@
 //! The house bots play full battles, the trivial tricks (spinning in place, driving in circles,
 //! camping a corner, camping the middle) lose to `hunter`, a house battle replays byte for byte, and the tuning
-//! overrides parse. The ladder itself is measured by `battlebench series` (tuning.md), not here: it takes minutes.
+//! overrides parse. The ladder itself is measured by `battlebench series`, not here: it takes minutes.
 //!
 //! The battles run in one test, 2 at a time, so with the replay test beside them at most 3 run at once.
 use battlebench::api::Outcome;

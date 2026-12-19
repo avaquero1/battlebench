@@ -18,7 +18,8 @@ sandbox/build.sh
 sandbox/guest.c
 sandbox/quickjs.wasm
 
-# Scripts: the calibration workloads, the trick bots, the house bots' shared code and the public house bots
+# Scripts: the calibration workloads, the trick bots, the house bots' shared code (js/house/lib-strong.js, the helpers
+# only strafe, sniper and hunter use, stays private) and the public house bots
 js/example.js
 js/pathfinder.js
 js/spin.js
@@ -39,12 +40,10 @@ lanes/api-key/
 lanes/lib/
 lanes/test/
 
-# The design (section numbers the code's "design X.Y" comments point to), and how the sandbox's budgets and the
-# game's numbers were measured
+# The design (section numbers the code's "design X.Y" comments point to), and how the sandbox's budgets were measured
 DESIGN.md
 NEUTRAL-HARNESS.md
 sandbox.md
-tuning.md
 
 # The viewer, the tests, the tools, the model's system image recipe
 viewer/

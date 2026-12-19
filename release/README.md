@@ -51,9 +51,11 @@ with it, every record's `summary.json` (and so `replay.json`) has it as `"canary
 - **`public.txt`** is the allow-list: only the paths it matches leave the repository, in the export and in the public
   history. One pattern a line: a path, a folder ending in `/`, `*`, `**` and `{a,b}`.
 - **The house bots** are one line of it: `js/house/{still,wander,rush}.js` makes those three public, and
-  `js/house/{still,wander,rush,strafe,sniper,hunter}.js` (or `js/house/*.js`) all six. `js/house/lib.js`, which every
-  bot uses, is always public. `build.rs` builds the bots whose files are there, so the public copy builds with
-  whichever bots it has.
+  `js/house/{still,wander,rush,strafe,sniper,hunter}.js` all six. `js/house/lib.js`, the helpers every bot uses, is
+  always public. `js/house/lib-strong.js`, the helpers only `strafe`, `sniper` and `hunter` use (shell dodging, curving
+  leads, skirmishing), is always private, as is `tuning.md`: both are in `private.txt`. A bot's script is `lib.js`, then
+  `lib-strong.js` where it is present, then the bot's own file. `build.rs` builds the bots whose files are there, so the
+  public copy builds with whichever bots it has.
 - **`export.sh DEST [REV]`** copies the listed files of REV with `git archive` into an empty folder outside the
   repository (`target/` is allowed, for the tests), then scans it.
 - **The scan** (`public.py scan`) fails on:
@@ -75,7 +77,7 @@ with it, every record's `summary.json` (and so `replay.json`) has it as `"canary
 | File | What |
 |---|---|
 | `bb1-env-public.tar.zst` | The export of REV: the engine, the guest, the pack, the prompts, the deals, the scoring code, the public house bots |
-| `bb1-env-private.tar.zst` | `private/seed`, `private/maps/` (the match sets and the gauntlet maps, as `battlebench mapset` wrote them; `--sets` points elsewhere) and the house bots `public.txt` leaves out |
+| `bb1-env-private.tar.zst` | `private/seed`, `private/maps/` (the match sets and the gauntlet maps, as `battlebench mapset` wrote them; `--sets` points elsewhere) and the house bots and `js/house/lib-strong.js` that `public.txt` leaves out |
 | `bb1-env-*/SHA256SUMS` | Every file of that part |
 | `SHA256SUMS` | Both archives. Its SHA-256 is the environment id |
 
