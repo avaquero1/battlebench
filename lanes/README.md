@@ -150,6 +150,18 @@ A request line the proxy marks `"compaction": true` is Codex's own compaction (`
   (where a lane's unix socket goes: a socket path must fit in 107 bytes, so a deep match folder's socket goes in a short
   temp folder for the turn; a proxy that can't listen ends the turn at once, as our side's, with the reason), `box/`, `neutral-turn.js` and `neutral/` (one turn of a neutral lane, and the harness it runs in the box).
 
+## The box needs node
+
+Every lane that is not a `test/` lane starts node inside the model's box: the bridge to the proxy, and for a neutral lane
+the harness. The box's system is the workbench image (`workbench/build.sh`), or the host's `/usr` when no image is set.
+The box binds nothing of `/home`, so a node installed by a version manager in a user's folder is on the host's PATH and
+not in the box, and `/usr/bin/node` linked into such a folder doesn't count either.
+
+A box without node is the operator's setup, never the model's play. The runner checks it before it creates anything: a
+match with a lane on a side is refused with the reason, nothing is asked of a model, and nothing is rated or labelled. The
+tests that play a model lane in the host's `/usr` say they are skipped when it has no node. To give the box one, install node into
+`/usr` (a system package) or build the workbench image and set `"workbench"`.
+
 ## The hook
 
 Host-only rules (a plan's usage window, a nightly cap, a quiet machine, rows for a usage ledger) stay out of the runner:

@@ -66,6 +66,38 @@ fn play_with(a: &str, b: &str, name: &str, deal: &str, config: &Path) -> (PathBu
     (out, r)
 }
 
+/// A box whose system has bash and no node: the settings' workbench is a folder with `usr/bin/bash` only.
+#[test]
+fn a_box_without_node_refuses_a_model_match_before_any_side_is_played() {
+    let dir = repo().join("target/test-match/no-node");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("image/usr/bin")).unwrap();
+    std::fs::write(dir.join("image/usr/bin/bash"), "").unwrap();
+    let mut cfg = json(&repo().join("config.example.json"));
+    cfg["workbench"] = json!(dir.join("image"));
+    std::fs::write(dir.join("config.json"), cfg.to_string()).unwrap();
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    // every lane that is not a test lane starts node in the box (its bridge, and bbn): the three kinds of real lane
+    for lane in ["api-key/neutral-claude:claude-opus-5-5", "api-key/claude:claude-opus-5-5", "api-key/codex:gpt-6.2-sol"] {
+        if !repo().join("lanes").join(lane.split(':').next().unwrap()).is_dir() {
+            continue;
+        }
+        let out = dir.join(lane.replace(['/', ':'], "-"));
+        let o = Command::new(env!("CARGO_BIN_EXE_battlebench"))
+            .args(["match", "--a", &format!("{lane}:medium"), "--b", "house:still", "--deal", "test", "--out"])
+            .arg(&out)
+            .env("BB_QUIET", "1")
+            .env("BB_CONFIG", dir.join("config.json"))
+            .env_remove("BB_HOOK")
+            .output()
+            .unwrap();
+        let said = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        assert!(!o.status.success(), "{lane}: {said}");
+        assert!(said.contains("side A's box has no node") && said.contains("the operator's setup, not the model's play"), "{lane}: {said}");
+        assert!(!out.exists(), "{lane}: no folder was made, nothing was set up or rated");
+    }
+}
+
 #[test]
 fn a_whole_match_with_stand_ins_on_both_sides() {
     let (out, r) = play("test/standin:plan-a", "test/standin:plan-b", "whole");

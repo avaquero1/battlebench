@@ -12,6 +12,7 @@
 //! file. A second match is cut at its build's time limit: the lane's SIGINT reaches bbn inside the box, which stops the
 //! running command and ends the turn before the runner's grace is over.
 //! Without node or bwrap the tests say so and pass without running.
+mod common;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -168,7 +169,7 @@ fn play(name: &str, steps: Value, build_s: u32) -> Option<(Run, String)> {
 }
 
 fn play_on(lane: Lane, name: &str, steps: Value, build_s: u32) -> Option<(Run, String)> {
-    if !have("node") || !have("bwrap") {
+    if !have("node") || !have("bwrap") || !common::box_has_node(module_path!()) {
         eprintln!("no node or bwrap: skipped");
         return None;
     }

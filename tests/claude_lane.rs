@@ -16,6 +16,7 @@
 //! The CLI comes from BB_CLAUDE_CLI, else the settings' lanes["api-key/claude"].cli (a private lane's own setting is the
 //! last fallback). Without a CLI, node or bwrap the tests say so and pass without running (the lane's pinned sha256 is
 //! checked by the lane itself).
+mod common;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -148,7 +149,7 @@ fn play(name: &str, login: Login, steps: Value, case: Case) -> Option<(Run, Stri
         eprintln!("no Claude Code CLI (BB_CLAUDE_CLI or lanes[\"api-key/claude\"].cli in battlebench.local.json): skipped");
         return None;
     };
-    if !have("node") || !have("bwrap") {
+    if !have("node") || !have("bwrap") || !common::box_has_node(module_path!()) {
         eprintln!("no node or bwrap: skipped");
         return None;
     }
