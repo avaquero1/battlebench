@@ -184,7 +184,7 @@ fn a_cap_of_ours_holds_the_whole_match_until_the_hook_lets_it_go_on_and_cuts_no_
 fn a_limit_the_lane_exits_on_before_the_runner_sees_it_still_holds_or_pauses() {
     // Codex ends its turn ~0.1 s after the plan's 429, so a runner slowed by load (in a hook call, or between polls)
     // finds the lane already gone with the plan-limit line in its ledger. That is the same hold as one seen while the
-    // lane runs, not the end of the turn (the Codex lane's test failed this way in a release check, 12-18). The
+    // lane runs, not the end of the turn (the Codex lane's test failed this way in a release check). The
     // stand-in writes the line and exits at once.
     let script = json!({"meter": [{"ok": true}], "hold": [{"wait": "test: the window is empty", "retry_s": 1}, {"go": true}]});
     let (o, out, log) = play_with("hold-exit", "test/metered:hold-exit", "test/standin:held", json!({}), script, false);

@@ -119,7 +119,7 @@ fn a_linked_tank_js_in_a_break_keeps_the_previous_script_and_the_match_is_rated(
     assert!(!out.join("sides/A/handed-in/break-2.js").exists(), "nothing was copied from the linked file");
 }
 
-/// A side that broke the host's write into its own work/ after round `k` (review #2, the lead's call in decisions.md):
+/// A side that broke the host's write into its own work/ after round `k`:
 /// its own failure, not the match's. The rounds up to k keep their score, the later rounds are played with no script
 /// for the side (the pack's empty tank.js) and it has no more breaks, and the match is rated. The side is labelled failed,
 /// with the reason, so the season's diagnostics leave it out of their means and name it (design 5.5).
@@ -243,7 +243,7 @@ fn the_lanes_host_write_refuses_links() {
 
 #[test]
 fn the_diagnostics_and_the_season_read_a_match_folder_through_the_rule() {
-    // review #14's rest: a path in result.json that leaves the folder, a linked script, a linked orders.csv and a link in
+    // The rest of the host-file rule: a path in result.json that leaves the folder, a linked script, a linked orders.csv and a link in
     // the matches folder. No box can make these (it writes only home/ and work/), but a match folder that was handed
     // around can have them.
     let host = target("diag-season");

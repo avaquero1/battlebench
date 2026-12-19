@@ -4,7 +4,7 @@
  "unit": "USD per million tokens, standard tier (no batch discount, no regional surcharge)",
  "note": "Design 7.1: tokens of each kind x the public list price on the day. A session is priced with the file of its day; an old session can be re-priced with a later file. No row, no session. Token kinds in a ledger: input, output, cacheRead, cacheWrite_<lifetime>. A tier applies to the whole request when its prompt (input + cacheRead + every cacheWrite) is over 'abovePromptTokens'.",
  "sources": {
-  "anthropic": { "url": "https://platform.claude.com/docs/en/about-claude/pricing", "read": "2026-12-13", "agrees": "the key gateway's table of 2026-11-11 (design 7.1)" },
+  "anthropic": { "url": "https://platform.claude.com/docs/en/about-claude/pricing", "read": "2026-12-13" },
   "openai": { "url": "https://developers.openai.com/api/docs/pricing", "read": "2026-12-13" },
   "minimax": { "url": "https://platform.minimax.io/docs/guides/pricing-paygo", "read": "2026-12-17", "note": "MiniMax-M4 and MiniMax-M3.1-Flash unchanged since 2026-12-13. DeepSeek-Flash (a third-party model, version DeepSeek-V4.1-Flash-1214) has a peak and an off-peak price: its row is the peak price (Mon-Fri 01:00-04:00 and 06:00-10:00 UTC); off-peak (all other hours and weekends) is 50% off." }
  },

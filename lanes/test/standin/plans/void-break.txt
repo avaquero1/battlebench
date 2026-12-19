@@ -1,2 +1,2 @@
-# void-break: our side fails three times in break 2, past the deal's two resumes: the match is void (review #1)
+# void-break: our side fails three times in break 2, past the deal's two resumes: the match is void
 break-2 main void-always

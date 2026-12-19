@@ -451,8 +451,8 @@ struct Side {
     phases: Vec<Value>,
     resumable: bool,
     kept_previous: Option<u32>,
-    /// The round after which a host write into the side's folders was refused because of what the side left there
-    /// (review #2): round k's records into its `work/`, or, at break k, its lane's write of the CLI's settings or session
+    /// The round after which a host write into the side's folders was refused because of what the side left there:
+    /// round k's records into its `work/`, or, at break k, its lane's write of the CLI's settings or session
     /// into its `home/` (a `host-refused` ledger line). From the next round on the side plays with no script and has no break.
     write_refused: Option<u32>,
     flags: Vec<String>,
@@ -499,7 +499,7 @@ pub struct Runner {
     /// 0 in the build, k in break k (for the time a hold's match has left).
     phase_no: u32,
     /// The rounds played so far and the score, kept while the match plays, so a match that stops with an error still
-    /// has them in result.json (review #2).
+    /// has them in result.json.
     rounds: Vec<Value>,
     score: [u32; 2],
     /// Where the match was when it was stopped (a signal to the runner): the phase and what each side's lane was doing
@@ -908,7 +908,7 @@ impl Runner {
     fn activity(&self, t: &Turn) -> u64 {
         let size = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
         let mut a = size(&t.dir.join("lane.out")) + size(&t.dir.join("lane.err")) + size(&self.ledger_of(t));
-        // work/ is the box's while it runs: the walk never follows a link out of it (review #14)
+        // work/ is the box's while it runs: the walk never follows a link out of it
         let _ = hostfile::walk_tree(&self.sides[t.slot].dir, "work", 20_000, &mut |m| {
             if !m.is_dir() {
                 let t = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_nanos() as u64).unwrap_or(0);
@@ -1106,7 +1106,7 @@ impl Runner {
             }
             if let Some(what) = t.sum.host_refused.last().cloned() {
                 // the lane couldn't write the CLI's settings or session into home/ because of what the side left there:
-                // the side's own failure (review #2), not a void. Every later launch would meet it too: the turn ends here.
+                // the side's own failure, not a void. Every later launch would meet it too: the turn ends here.
                 t.ended = Some(HOME_REFUSED.into());
                 t.limits_hit.push(format!("the side's own failure: {what}"));
                 return self.finish(t);
@@ -1698,7 +1698,7 @@ impl Runner {
         std::fs::write(dir.join("summary.json"), serde_json::to_string_pretty(&round).unwrap() + "\n").map_err(|e| e.to_string())?;
         std::fs::write(dir.join("summary.md"), round_md(&round, None)).map_err(|e| e.to_string())?;
         // each model side's own view into its workspace, and its own script as scripts/round-k.js (design 4.4). A write
-        // that what the side left in its work/ refused is the side's failure (review #2): it plays on with no script.
+        // that what the side left in its work/ refused is the side's failure: it plays on with no script.
         // Any other failed write is ours, and stops the match.
         for (slot, &i) in order.iter().enumerate() {
             if self.sides[i].lane.is_none() || self.sides[i].write_refused.is_some() {
@@ -1818,7 +1818,7 @@ impl Runner {
                     Some(_) => format!("match {}: void — {e}", self.id),
                     None => format!("the runner failed: {e}"),
                 });
-                // the rounds played before the error and their score stay on the record (review #2)
+                // the rounds played before the error and their score stay on the record
                 let mut v = self.result(&self.rounds, self.score, Some(&e));
                 v["canary"] = json!(crate::record::CANARY);
                 if let Some(sig) = stopped {
@@ -1960,7 +1960,7 @@ impl Runner {
             let mut void = false;
             for t in &turns {
                 if matches!(t.ended.as_deref(), Some(HOME_REFUSED | DISK_CAP)) {
-                    // the side's own failure (review #2), as a round's refused records: the match goes on and stays rated
+                    // the side's own failure, as a round's refused records: the match goes on and stays rated
                     self.no_script(t.slot)?;
                     self.sides[t.slot].write_refused = Some(k);
                     let later = format!("rounds {} to {} are played with no script for it, and it has no more breaks", k + 1, self.deal.rounds);
@@ -2006,7 +2006,7 @@ impl Runner {
         for s in &mut self.sides {
             if s.label.is_none() {
                 // a side whose records (or its lane's write into home/) were refused played its later rounds with no
-                // script: it failed, so it is left out of the means (design 5.5), and the match stays rated (review #2)
+                // script: it failed, so it is left out of the means (design 5.5), and the match stays rated
                 s.label = Some(if s.write_refused.is_some() { "records-refused" } else { "completed" }.into());
             }
         }
@@ -2110,7 +2110,7 @@ impl Runner {
             let estimate_usd: f64 = by_phase.values().map(|v| v.2).sum::<f64>() + 0.0;
             let estimated: u64 = by_phase.values().map(|v| v.3).sum();
             // a phase's last row has its whole ledger: a session the model edited in the box (the neutral harness puts the host's copy back)
-            // and requests the proxy refused for a tool the lane doesn't give: the model's side (review #7), so a flag, not a void
+            // and requests the proxy refused for a tool the lane doesn't give: the model's side, so a flag, not a void
             let mut tampered: Vec<(String, Vec<String>)> = vec![];
             let mut blocked: Vec<(String, Vec<String>)> = vec![];
             for p in &s.phases {
@@ -2375,7 +2375,7 @@ const FREE_MIN_BYTES: u64 = 16 << 20;
 
 /// The signal that asked the runner to stop the match (SIGINT, SIGTERM or SIGHUP), 0 while none came. A lane runs in a
 /// process group of its own, so the runner's signal never reaches it: without this a stopped runner left its lanes
-/// running, able to spend the plan (12-18, cycles.md Stabilize 2 item 7a). The handler only sets the number; the runner
+/// running, able to spend the plan. The handler only sets the number; the runner
 /// sees it within one poll and stops the match (`reap_turns`).
 static STOP: AtomicI32 = AtomicI32::new(0);
 const STOP_SIGNALS: [(i32, &str); 3] = [(2, "SIGINT"), (15, "SIGTERM"), (1, "SIGHUP")];

@@ -133,7 +133,7 @@ pub fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
-/// A model id as Siren names models: `claude-opus-5-5` → "Opus 5.5"; anything else as it is.
+/// A model id as the viewer names models: `claude-opus-5-5` → "Opus 5.5"; anything else as it is.
 pub fn model_name(id: &str) -> String {
     let Some(rest) = id.strip_prefix("claude-") else { return id.to_string() };
     let mut parts = rest.split('-');

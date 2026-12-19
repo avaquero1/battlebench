@@ -1,4 +1,4 @@
-//! Battle Bench (bb1): the headless engine of design.md section 1-3. Integers only in the rules.
+//! Battle Bench (bb1): the headless engine of DESIGN.md sections 1-3. Integers only in the rules.
 
 pub mod api;
 pub mod arena;

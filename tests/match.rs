@@ -97,7 +97,7 @@ fn a_whole_match_with_stand_ins_on_both_sides() {
         let seeds: std::collections::BTreeSet<u64> = (1..=3).map(|b| json(&out.join(format!("rounds/{k}/{b}/summary.json")))["seed"].as_u64().unwrap()).collect();
         assert_eq!(seeds.len(), 3, "round {k}: each battle has its own seed");
     }
-    // the whole folder replays: each round's three battles and its own files, then the match's facts (review #15),
+    // the whole folder replays: each round's three battles and its own files, then the match's facts,
     // which here include the hand-ins of both sides and the scripts their breaks changed
     let (ok, said) = replay_cmd(&out);
     assert!(ok && said.matches("identical: ").count() == 20 && said.contains("match: agrees: "), "{said}");
@@ -307,7 +307,7 @@ fn a_tool_the_proxy_refused_is_the_models_side_and_voids_nothing() {
 fn a_link_where_the_lane_writes_its_cli_settings_is_the_sides_failure_and_the_match_stays_rated() {
     // The build leaves a link at home/.claude/settings.json; break 1's lane write meets it (lanes/lib/hostfile.js, as
     // the real lanes). Were that a void, every resume would meet it too and the match would be void: a model could void
-    // a match it is losing. It is the side's own failure (review #2): no void, rounds 2 to 5 with no script, rated.
+    // a match it is losing. It is the side's own failure: no void, rounds 2 to 5 with no script, rated.
     let (out, r) = play("test/standin:home-link", "house:still", "home-link");
     assert_eq!(r["label"], "rated", "{r:#}");
     assert_eq!((r["sides"]["A"]["label"].as_str(), r["sides"]["B"]["label"].as_str()), (Some("records-refused"), Some("house")), "{r:#}");
@@ -566,7 +566,7 @@ fn a_pause_stops_both_sides_clocks() {
 
 #[test]
 fn a_tool_call_that_runs_past_the_stall_rule_is_not_a_stall() {
-    // A release check (12-19) cut a relaunched stand-in as `stall`: its practice battle (about 1.7 s, 2.6 s seen) ran
+    // A release check cut a relaunched stand-in as `stall`: its practice battle (about 1.7 s, 2.6 s seen) ran
     // past the test deal's 3 s stall rule on the loaded machine, with nothing written while it played. A model's CLI
     // waiting on its tool is not stalled; the stand-in says it is still there while a tool call runs. Here the call is a
     // 5 s sleep, so the turn is not cut whatever the load.
@@ -742,7 +742,7 @@ fn replay_checks_a_whole_match_folder() {
 
 #[test]
 fn replay_of_a_match_catches_rounds_that_are_not_the_matchs() {
-    // review #15: every battle consistent with itself, but not with the match. Each case changes nothing a lone round's
+    // Every battle consistent with itself, but not with the match. Each case changes nothing a lone round's
     // replay can see, so only the match-wide checks catch it.
     let fails = |copy: &Path, want: &[&str]| {
         let (ok, said) = replay_cmd(copy);
@@ -802,7 +802,7 @@ fn replay_of_a_match_catches_rounds_that_are_not_the_matchs() {
 
 #[test]
 fn replay_of_a_match_never_follows_a_link() {
-    // review #14: the whole match folder is read through the host-file rule. A linked record file, a linked round and a
+    // The whole match folder is read through the host-file rule. A linked record file, a linked round and a
     // FIFO each fail by name, and nothing outside the folder is read (a FIFO would hang a plain read).
     let copy = still_copy("replay-match-links");
     let outside = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("replay-match-links-outside");

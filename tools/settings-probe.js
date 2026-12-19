@@ -1,5 +1,5 @@
 'use strict';
-// Can a model make its lane's CLI send a tool the proxy refuses (review #7)? The proxy refuses provider-side tools, MCP
+// Can a model make its lane's CLI send a tool the proxy refuses? The proxy refuses provider-side tools, MCP
 // servers and tools off the lane's list, and writes `infra`: the turn is void and resumed, our side's failure. That is
 // right only if nothing the model can write changes what its CLI sends. This probe plants, in a side's home/ and work/
 // (the two folders the model's box can write), every setting the CLI reads from there that could add a tool, runs one

@@ -110,7 +110,7 @@ function removeHostFile(base, rel) {
 
 /**
  * What a lane does when its write of the CLI's settings or session into the side's home/ failed with `e`. Refused by what
- * the side left there (a link, a FIFO, a file it made read-only): the side's own failure (review #2), not ours, and every
+ * the side left there (a link, a FIFO, a file it made read-only): the side's own failure, not ours, and every
  * later launch would meet it too. The lane writes a `host-refused` line and ends the turn with exit 1; the runner fails
  * the side and the match goes on. Any other error (a full disk) is ours: `fail` writes `infra` and returns 75, a void.
  */

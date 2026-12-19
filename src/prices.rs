@@ -95,10 +95,10 @@ pub struct Sum {
     /// `session-tampered` lines: the model changed (or removed) its copy of the session file in the box (what the lane said).
     pub session_tampered: Vec<String>,
     /// `blocked` lines: requests the proxy refused for a tool the lane doesn't give (a provider-side tool, an MCP server, a
-    /// tool off the lane's list). The model's side (review #7): it set its CLI's settings or edited its session to add one.
+    /// tool off the lane's list). The model's side: it set its CLI's settings or edited its session to add one.
     pub blocked: Vec<String>,
     /// `host-refused` lines: the lane couldn't write its CLI's settings or session into the side's home/ because of what
-    /// the side left there (a link, a FIFO, a file it made read-only). The side's own failure (review #2), not a void.
+    /// the side left there (a link, a FIFO, a file it made read-only). The side's own failure, not a void.
     pub host_refused: Vec<String>,
     pub lines: u64,
 }

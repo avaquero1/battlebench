@@ -580,8 +580,8 @@ fn a_lane_whose_socket_cannot_listen_fails_at_once_with_the_reason() {
     assert!(flags.contains("the proxy can't listen"), "{flags}");
 }
 
-/// A link the model left where the lane writes its CLI's settings: break 1's lane meets it. The side's own failure
-/// (review #2): the break ends with no request and no void, round 2 plays the pack's empty script, and the match is rated.
+/// A link the model left where the lane writes its CLI's settings: break 1's lane meets it. The side's own failure:
+/// the break ends with no request and no void, round 2 plays the pack's empty script, and the match is rated.
 /// Were it a void, every resume would meet the link too, and a model could void a match it is losing.
 fn assert_home_refused(out: &Path, result: &Value, file: &str) {
     let a = &result["sides"]["A"];

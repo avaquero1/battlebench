@@ -517,7 +517,7 @@ fn a_dry_match_between_codex_and_the_neutral_harness() {
     let t1 = thread("break-1").expect("break 1 is not a resume");
     assert_eq!(thread("break-2").as_deref(), Some(t1.as_str()), "break 2 resumed another thread");
     assert!(r.fakes[0].iter().all(|x| x["body"]["prompt_cache_key"] == t1.as_str()), "Codex's cache key is its thread, in every request");
-    // bbn sends its own: one per side, made by the lane, in the build and every break (the lead's call, 12-18)
+    // bbn sends its own: one per side, made by the lane, in the build and every break
     let key = read_json(&r.out.join("sides/B/lane/lane-info.json"))["promptCacheKey"].as_str().expect("bbn's lane names its cache key").to_string();
     assert!(r.fakes[1].iter().all(|x| x["body"]["prompt_cache_key"] == key.as_str()), "bbn's cache key in every request");
     assert_ne!(key, t1, "each side has its own key");

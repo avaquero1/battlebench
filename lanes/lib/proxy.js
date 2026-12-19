@@ -15,7 +15,7 @@
 //     (a CLI's background "small model" request) is refused and written to the ledger as `off-model`.
 //   - Refuses provider-side tools (any tool with a `type` other than "custom": web search, web fetch, code execution…),
 //     MCP servers and containers, and any client tool that isn't on the lane's list: a `blocked` line. That is the
-//     model's side, not a void (review #7): the pinned CLI with the lane's flags sends exactly the
+//     model's side, not a void: the pinned CLI with the lane's flags sends exactly the
 //     lane's tools, and the model can change what it sends from its own folders (Claude Code's settings `env` and
 //     `advisorModel`, Codex's session rollout; tools/settings-probe.js). A void there would let a model void its
 //     own bad turns, and with two resumes the whole match.
