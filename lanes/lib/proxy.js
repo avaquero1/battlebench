@@ -486,7 +486,19 @@ function main() {
                     });
                     ures.on('data', (d) => { if (isSse) sse.push(d.toString('utf8')); else body.push(d); res.write(d); });
                     ures.on('end', () => { finish(false); res.end(); }); // the ledger line first, then the reply
-                    ures.on('error', () => finish(true));
+                    // The upstream's stream is cut (its connection lost, or closed before the reply was whole): the line of what
+                    // came, an upstream error (the provider failing, not the model), and the client's reply ended at once.
+                    const cutUp = (why) => guarded(id, p, null, () => {
+                        if (done) return;
+                        finish(true);
+                        if (!count && st === 200) {
+                            failedAt = failedAt === null ? t0 : failedAt;
+                            ledger({ type: 'upstream-error', status: st, code: 'stream_cut', what: why });
+                        }
+                        if (!res.writableEnded) res.destroy();
+                    });
+                    ures.on('error', (e) => cutUp(`the upstream stream failed (${e.code || e.message})`));
+                    ures.on('close', () => { if (!ures.complete) cutUp('the upstream stream ended before its reply was whole'); });
                     res.on('close', () => { if (!res.writableFinished) { ures.destroy(); finish(true); } });
                     if (flights.has(id)) flights.get(id).cut = () => finish(true);
                 });

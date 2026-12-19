@@ -353,6 +353,39 @@ test('proxy: an output cap that is not a positive whole number is a 400, and res
     px.stop(); fake.stop();
 });
 
+test('proxy: an upstream stream cut mid-way ends the client\'s reply at once and is an upstream error, not the model\'s', async () => {
+    const fake = await startFake('p-cutstream', { steps: [{ cutStream: true }, { text: 'ok' }], byCall: true });
+    const px = await startProxy('p-cutstream', fake);
+    const t0 = Date.now();
+    const seen = await new Promise((resolve) => {
+        const data = Buffer.from(JSON.stringify(msg()));
+        const ev = [];
+        const req = require('http').request({ socketPath: px.sock, method: 'POST', path: '/v1/messages', headers: { 'content-type': 'application/json', 'content-length': data.length } }, (res) => {
+            ev.push(`status ${res.statusCode}`);
+            res.on('data', () => {});
+            res.on('end', () => ev.push('end'));
+            res.on('aborted', () => ev.push('aborted'));
+            res.on('error', () => ev.push('error'));
+            res.on('close', () => { ev.push('close'); clearTimeout(timer); resolve(ev); });
+        });
+        req.on('error', () => ev.push('req-error'));
+        const timer = setTimeout(() => { req.destroy(); resolve(ev.concat('still waiting')); }, 3000);
+        req.end(data);
+    });
+    assert.ok(!seen.includes('still waiting'), `the client waited: ${seen}`);
+    assert.ok(Date.now() - t0 < 2500, `the client's reply ended after ${Date.now() - t0} ms`);
+    assert.ok(!seen.includes('end'), `a cut reply must not look complete: ${seen}`);
+    const l = px.ledger();
+    assert.deepStrictEqual(l.map((x) => x.type), ['request', 'upstream-error']);
+    assert.strictEqual(l[0].partial, true);
+    assert.ok(l[0].estimate && l[0].estimate.output > 0, 'the cut stream is estimated');
+    assert.deepStrictEqual([l[1].status, l[1].code], [200, 'stream_cut']);
+    // the next request that goes through is a `retry` line, as after any upstream error
+    assert.strictEqual((await call(px.sock, msg())).status, 200);
+    assert.deepStrictEqual(px.ledger().map((x) => x.type), ['request', 'upstream-error', 'retry', 'request']);
+    px.stop(); fake.stop();
+});
+
 test('after the tests: the test login is in no file the proxies or the fake wrote', () => {
     assert.deepStrictEqual(tokenHits(TMP), []);
 });
