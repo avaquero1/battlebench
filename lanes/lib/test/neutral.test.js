@@ -879,19 +879,20 @@ test('a stream with no token counts gets an estimate from the last count, and is
     a.push('data: {"type":"message_start","message":{"usage":{"input_tokens":12,"cache_read_input_tokens":3000,"cache_creation_input_tokens":40,"output_tokens":1}}}\n');
     a.push('data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":0,"output_tokens":9}}\n');
     assert.strictEqual(a.result().context, 3052, 'a later 0 does not erase the count');
-    // bbn with an adapter that gives no count: 4 requests, the estimate follows the conversation's size
-    const { turn } = require('../neutral/bbn');
+    // bbn with an adapter that gives no count: 4 requests, the estimate follows the conversation's size. The turn runs
+    // in its own node: bbn writes its lines to stdout, and node --test sends this file's results over this process's
+    // stdout, so swapping process.stdout.write here swallowed the test before this one from the report.
     const work = path.join(TMP, 'ctx-est');
     fs.mkdirSync(work, { recursive: true });
-    const out = [];
-    const write = process.stdout.write;
-    process.stdout.write = (c) => { out.push(String(c)); return true; };
-    try {
+    const child = `
+        const { turn } = require(process.argv[1]);
+        const { Tools } = require(process.argv[2]);
         let k = 0;
-        const api = { abort() {}, request: async () => ({ kind: 'ok', stopReason: 'tool_use', context: k++ === 0 ? 1000 : null, content: [{ type: 'tool_use', id: `c${k}`, name: k < 3 ? 'shell' : 'end_turn', input: { command: 'echo 12345' } }] }) };
-        await turn({ tools: new Tools({ work }), api, prompt: 'P', messages: [], last: null });
-    } finally { process.stdout.write = write; }
-    const rq = out.join('').split('\n').filter((l) => l.startsWith('{"type":"bbn"')).map((l) => JSON.parse(l)).filter((l) => l.event === 'request');
+        const api = { abort() {}, request: async () => ({ kind: 'ok', stopReason: 'tool_use', context: k++ === 0 ? 1000 : null, content: [{ type: 'tool_use', id: \`c\${k}\`, name: k < 3 ? 'shell' : 'end_turn', input: { command: 'echo 12345' } }] }) };
+        turn({ tools: new Tools({ work: process.argv[3] }), api, prompt: 'P', messages: [], last: null }).then(() => process.stdout.write('', () => process.exit(0)));`;
+    const c = cp.spawnSync(NODE, ['-e', child, BBN, path.join(__dirname, '..', 'neutral', 'tools.js'), work], { encoding: 'utf8', timeout: 20000 });
+    assert.strictEqual(c.status, 0, c.stderr);
+    const rq = c.stdout.split('\n').filter((l) => l.startsWith('{"type":"bbn"')).map((l) => JSON.parse(l)).filter((l) => l.event === 'request');
     assert.deepStrictEqual(rq.map((l) => !!l.estimated), [false, true, true]);
     assert.ok(rq[1].context > 1000 && rq[2].context > rq[1].context, JSON.stringify(rq));
 });
