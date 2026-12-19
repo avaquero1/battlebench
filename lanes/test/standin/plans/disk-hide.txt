@@ -1,0 +1,3 @@
+# disk-hide: break 1 puts 90 MiB into a folder it made unreadable (mode 0300), so the host cannot count it, and idles: the runner ends
+# the side for a disk it cannot read, as for one that is over the cap, and the match plays on (tests/match.rs)
+break-1 main disk-hide

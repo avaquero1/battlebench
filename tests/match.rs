@@ -421,6 +421,40 @@ fn a_side_over_its_disk_cap_in_a_break_fails_alone_and_the_match_stays_rated() {
     assert_eq!(left, ["disk-cap"], "the side is left out of the means and named");
 }
 
+/// Gives a folder the side made unreadable back its owner's rights and removes it, so the next run can clear the match
+/// folder (the runner can't list it, and neither can `remove_dir_all`).
+struct Unhide(PathBuf);
+impl Drop for Unhide {
+    fn drop(&mut self) {
+        let _ = Command::new("chmod").arg("-R").arg("u+rwx").arg(&self.0).status();
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn a_side_that_hides_its_files_in_an_unreadable_folder_is_over_its_disk_cap() {
+    // Break 1 makes work/hide with mode 0300 (the box runs as the host's user: it can write there, and nothing, the
+    // host's walk included, can list it) and puts 90 MiB in it, over the 64 MiB cap. A walk that skips what it can't
+    // read counts 0 bytes and the side never meets its cap (the cap failed open). A folder the walk can't read counts as
+    // over the cap: the same cut, and the same side's own failure as a disk the side filled in plain sight.
+    let name = "disk-hide";
+    let hidden = repo().join("target/test-match").join(name).join("sides/A/work/hide");
+    let _ = Command::new("chmod").arg("-R").arg("u+rwx").arg(repo().join("target/test-match").join(name)).stderr(std::process::Stdio::null()).status();
+    let _unhide = Unhide(hidden);
+    let (out, r) = play_with("test/standin:disk-hide", "house:still", name, "test", &small_disk_config(name));
+    assert_eq!(r["label"], "rated", "{r:#}");
+    assert_eq!((r["sides"]["A"]["label"].as_str(), r["sides"]["B"]["label"].as_str()), (Some("disk-cap"), Some("house")), "{r:#}");
+    assert_eq!(r["rounds"].as_array().unwrap().len(), 5, "every round is played: {r:#}");
+    let phases = r["sides"]["A"]["phases"].as_array().unwrap().clone();
+    let row = phases.iter().find(|p| p["phase"] == "break-1").unwrap();
+    assert_eq!((row["ended"].as_str(), row["voids"].as_u64(), row["launches"].as_u64()), (Some("disk-cap"), Some(0), Some(1)), "{row:#}");
+    let flags = r["sides"]["A"]["flags"].to_string();
+    assert!(flags.contains("break-1: the side's own failure:") && flags.contains("can't be read"), "the reason says what the walk couldn't read: {flags}");
+    let log = std::fs::read_to_string(out.join("runner.log")).unwrap();
+    assert!(log.contains("side A break-1: cut (disk)"), "{log}");
+    assert!(out.join("sides/A/work/hide").is_dir(), "the folder is the side's: the host leaves it");
+}
+
 #[test]
 fn a_refused_hand_in_after_the_disk_cap_cut_keeps_the_disk_cap_as_the_reason() {
     // Break 1 goes over the disk cap and leaves tank.js a link. The cut copies tank.js first, and the host refuses the

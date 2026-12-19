@@ -914,19 +914,27 @@ impl Runner {
 
     /// What the side's home/ and work/ hold on disk together (allocated blocks: a sparse file counts what it holds),
     /// when it is over the side's disk cap: in words, else None. A walk that meets DISK_WALK_MAX entries is over too
-    /// (what is past them can't be counted). The walk follows no link out of the side's folder.
+    /// (what is past them can't be counted), and so is one that couldn't read a folder (a side can make a folder it
+    /// writes to and nothing lists, mode 0300): what is in it can't be counted either, so the cap fails closed. The
+    /// walk follows no link out of the side's folder.
     fn over_disk(&self, slot: usize) -> Option<String> {
         use std::os::unix::fs::MetadataExt;
-        let (mut bytes, mut n) = (0u64, 0u32);
+        let (mut bytes, mut n, mut unread) = (0u64, 0u32, 0u32);
         for sub in ["home", "work"] {
-            let _ = hostfile::walk_tree(&self.sides[slot].dir, sub, DISK_WALK_MAX, &mut |m| {
+            match hostfile::walk_tree(&self.sides[slot].dir, sub, DISK_WALK_MAX, &mut |m| {
                 n += 1;
                 bytes = bytes.saturating_add(m.blocks().saturating_mul(512));
-            });
+            }) {
+                Ok(k) => unread += k,
+                // a folder that isn't there holds nothing; one that is there and can't be opened can't be counted
+                Err(_) => unread += u32::from(std::fs::symlink_metadata(self.sides[slot].dir.join(sub)).is_ok()),
+            }
         }
         let cap = self.disk_bytes();
         if n >= DISK_WALK_MAX {
             Some(format!("home/ and work/ hold {DISK_WALK_MAX} files and folders or more, past what the disk cap can count"))
+        } else if unread > 0 {
+            Some(format!("{unread} folder{} in home/ and work/ can't be read, so what {} hold can't be counted against the side's disk cap of {cap} bytes", if unread == 1 { "" } else { "s" }, if unread == 1 { "it" } else { "they" }))
         } else if bytes > cap {
             Some(format!("home/ and work/ hold {bytes} bytes, over the side's disk cap of {cap} bytes"))
         } else {
