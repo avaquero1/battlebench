@@ -371,6 +371,12 @@ impl Cut {
     }
 }
 
+/// A turn's lane has exited: its clock stops, at the SIGINT of a pause or a hold and else now.
+fn stop_clock(t: &mut Turn, cut: Option<&Cut>) {
+    let pause_at = cut.filter(|c| c.stops_clock()).map(|c| c.at);
+    t.used_s += t.launched.take().map(|l| pause_at.map_or(l.elapsed(), |p| p.saturating_duration_since(l)).as_secs_f64()).unwrap_or(0.0);
+}
+
 /// The match held by a cap of the host's (design 5.6, rule 3: our limit, not the model's). Every turn of the phase
 /// waits with its clock stopped; the hook's `hold` answer says when the match goes on.
 struct Hold {
@@ -1011,6 +1017,12 @@ impl Runner {
         })
     }
 
+    /// The turn's money and requests from its phase's whole ledger, as it is now.
+    fn sum_turn(&self, t: &mut Turn) {
+        let tp = self.sides[t.slot].lane.as_ref().and_then(|l| l.test_price().cloned());
+        t.sum = sum_ledger(&std::fs::read_to_string(self.ledger_of(t)).unwrap_or_default(), &self.prices, tp.as_ref());
+    }
+
     /// One look at a running turn. Returns true when the turn is finished.
     fn poll(&mut self, t: &mut Turn) -> Result<bool, String> {
         if t.done {
@@ -1034,8 +1046,7 @@ impl Runner {
             let code = st.code().unwrap_or(128);
             let cut = t.cut.take();
             // a pause stops the clock when the runner pauses, not when the lane has finished stopping
-            let pause_at = cut.as_ref().filter(|c| c.stops_clock()).map(|c| c.at);
-            t.used_s += t.launched.take().map(|l| pause_at.map_or(l.elapsed(), |p| p.saturating_duration_since(l)).as_secs_f64()).unwrap_or(0.0);
+            stop_clock(t, cut.as_ref());
             t.child = None;
             let infra = t.sum.infra.len() > t.infra_seen;
             self.log(&format!("side {} {}: lane exited {code}{}", SIDE_NAMES[t.slot], t.phase, cut.as_ref().map(|c| format!(" after the cut ({})", c.why)).unwrap_or_default()));
@@ -1226,8 +1237,7 @@ impl Runner {
             t.pause_follow = false;
             self.log(&format!("side {} {}: resumed after a pause ({why}, {:.1} s)", SIDE_NAMES[t.slot], t.phase, since.elapsed().as_secs_f64()));
             // a plan limit its lane wrote while it was being stopped was this pause's or hold's, not a new one
-            let tp = self.sides[t.slot].lane.as_ref().and_then(|l| l.test_price().cloned());
-            t.sum = sum_ledger(&std::fs::read_to_string(self.ledger_of(t)).unwrap_or_default(), &self.prices, tp.as_ref());
+            self.sum_turn(t);
             t.plan_limit_seen = t.sum.plan_limits;
             // a turn held before its first launch starts with its own message
             if t.launches > 0 {
@@ -1257,10 +1267,7 @@ impl Runner {
             None => (false, refused_file.as_deref().map_or("there is no tank.js".to_string(), |r| format!("tank.js was not taken: {r}"))),
         };
         self.log(&format!("side {} {}{}: ended ({}); load check {}", SIDE_NAMES[t.slot], t.phase, if t.kind == Kind::Retry { " retry" } else { "" }, t.ended.as_deref().unwrap_or("?"), if res.0 { "ok" } else { "FAILED" }));
-        let _ = std::fs::write(t.dir.join("check.txt"), &res.1);
-        let row = self.phase_row(t, &res);
-        self.sides[t.slot].phases.push(row.clone());
-        let _ = std::fs::write(t.dir.join("phase.json"), serde_json::to_string_pretty(&row).unwrap() + "\n");
+        let row = self.write_row(t, &res);
         self.hook("event", &json!({"event": "phase-end", "match": self.id, "side": SIDE_NAMES[t.slot], "row": row}));
         match t.kind {
             Kind::Main => t.check = Some(res.clone()),
@@ -1293,6 +1300,15 @@ impl Runner {
         }
         t.done = true;
         Ok(true)
+    }
+
+    /// Writes the turn's check.txt and phase.json and adds its row to the side's phases (what result.json sums).
+    fn write_row(&mut self, t: &Turn, res: &(bool, String)) -> Value {
+        let _ = std::fs::write(t.dir.join("check.txt"), &res.1);
+        let row = self.phase_row(t, res);
+        self.sides[t.slot].phases.push(row.clone());
+        let _ = std::fs::write(t.dir.join("phase.json"), serde_json::to_string_pretty(&row).unwrap() + "\n");
+        row
     }
 
     fn phase_row(&self, t: &Turn, check: &(bool, String)) -> Value {
@@ -1435,6 +1451,8 @@ impl Runner {
                     Ok(None) => running = true,
                     st => {
                         let code = st.ok().flatten().map(|s| s.code().unwrap_or(128)).unwrap_or(128);
+                        let cut = t.cut.take();
+                        stop_clock(t, cut.as_ref());
                         t.child = None;
                         self.log(&format!("side {} {}: lane exited {code} after the cut ({why})", SIDE_NAMES[t.slot], t.phase));
                     }
@@ -1463,6 +1481,28 @@ impl Runner {
         }
         for &pid in &groups {
             Self::signal(pid, "KILL", true);
+        }
+        self.close_turns(turns, if why == "stop" { "stopped" } else { "runner-error" });
+    }
+
+    /// The turns the phase ended on, cut short: each gets its row, `ended` as given, with the money its ledger holds now
+    /// and the time its lane ran, so the match's cost and time, and the season's API credit, count it. A turn that
+    /// finished has its row already, and one whose lane never started spent nothing.
+    fn close_turns(&mut self, turns: &mut [Turn], ended: &str) {
+        for t in turns.iter_mut().filter(|t| !t.done && t.launches > 0) {
+            // a lane that would not exit (reap_turns said so): its clock runs to now
+            stop_clock(t, None);
+            if let Some((since, _, why)) = t.paused.take() {
+                t.paused_s += since.elapsed().as_secs_f64();
+                if why == "hold" {
+                    t.held_s += since.elapsed().as_secs_f64();
+                }
+            }
+            self.sum_turn(t);
+            t.ended = Some(ended.into());
+            let res = (false, format!("the turn was cut short ({ended}) before its lane ended it"));
+            self.log(&format!("side {} {}{}: ended ({ended}) after {:.1} s and ${:.4}", SIDE_NAMES[t.slot], t.phase, if t.kind == Kind::Retry { " retry" } else { "" }, t.used_s, t.sum.spent()));
+            self.write_row(t, &res);
         }
     }
 

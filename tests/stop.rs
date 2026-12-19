@@ -222,6 +222,17 @@ fn stop_with(sig: &str, code: i32, when: When, how: How, name: &str) {
     assert_eq!(r["canary"], battlebench::record::CANARY);
     let played = if when == When::Break { 1 } else { 0 };
     assert_eq!(r["rounds"].as_array().map_or(0, Vec::len), played, "the rounds played before the stop stay on the record: {r:#}");
+    // what the cut turns spent and how long they ran stays on the record (both lanes wrote a request, and ran for seconds):
+    // the match's cost and the season's API credit are summed from the phases' rows
+    for side in ["A", "B"] {
+        let s = &r["sides"][side];
+        let row = s["phases"].as_array().unwrap().last().cloned().unwrap_or_default();
+        assert_eq!((row["phase"].as_str(), row["ended"].as_str(), row["turn"].as_str()), (Some(phase), Some("stopped"), Some("main")), "side {side}'s cut turn has its row: {s:#}");
+        assert!(row["ledger"]["usd"].as_f64().unwrap_or(0.0) > 0.0 && row["time_s"].as_f64().unwrap_or(0.0) > 1.0, "side {side}'s row: {row:#}");
+        let usd: f64 = s["phases"].as_array().unwrap().iter().map(|p| p["ledger"]["usd"].as_f64().unwrap_or(0.0)).sum();
+        assert!(s["usd"].as_f64().unwrap_or(0.0) > 0.0 && (s["usd"].as_f64().unwrap() - usd).abs() < 1e-3, "side {side}'s cost counts the cut turn: {s:#}");
+        assert!(s["time_s"].as_f64().unwrap_or(0.0) > 1.0, "side {side}'s time counts the cut turn: {s:#}");
+    }
     let md = std::fs::read_to_string(out.join("summary.md")).unwrap();
     assert!(md.contains(&format!("{sig} to the runner. Every lane was cut and has exited")), "{md}");
     // the pages say it plainly: the runner's sheet, and the replay page `view` writes with the test's own settings
@@ -310,4 +321,11 @@ fn a_runner_error_in_a_phase_cuts_the_lane_that_is_running() {
     }
     assert_eq!(left, Vec::<String>::new(), "processes of the match left after the runner failed:\n{log}");
     assert!(log.contains("side A build: cut (error): SIGINT to the lane") && log.contains("side A build: lane exited"), "{log}");
+    // the cut turn has its row, ended by the error
+    let r: Value = serde_json::from_str(&std::fs::read_to_string(out.join("result.json")).unwrap()).unwrap();
+    assert_eq!(r["label"], "void", "{r:#}");
+    assert!(r["stopped"].is_null(), "an error is not a stop: {r:#}");
+    let rows = r["sides"]["A"]["phases"].as_array().unwrap();
+    assert_eq!((rows.len(), rows[0]["phase"].as_str(), rows[0]["ended"].as_str()), (1, Some("build"), Some("runner-error")), "{rows:#?}");
+    assert!(r["sides"]["B"]["phases"].as_array().unwrap().is_empty(), "side B's turn never launched: no row");
 }
