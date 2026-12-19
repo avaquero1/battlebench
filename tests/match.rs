@@ -422,6 +422,26 @@ fn a_side_over_its_disk_cap_in_a_break_fails_alone_and_the_match_stays_rated() {
 }
 
 #[test]
+fn a_refused_hand_in_after_the_disk_cap_cut_keeps_the_disk_cap_as_the_reason() {
+    // Break 1 goes over the disk cap and leaves tank.js a link. The cut copies tank.js first, and the host refuses the
+    // link (a hand-in that is not a plain file). That refusal must not replace the reason the turn ended: it is the disk
+    // cap, so the side is labelled for it and gets no more breaks, as in the plain case above.
+    let name = "disk-link";
+    let (out, r) = play_with("test/standin:disk-link", "house:still", name, "test", &small_disk_config(name));
+    assert_eq!(r["label"], "rated", "{r:#}");
+    assert_eq!((r["sides"]["A"]["label"].as_str(), r["sides"]["B"]["label"].as_str()), (Some("disk-cap"), Some("house")), "{r:#}");
+    let phases = r["sides"]["A"]["phases"].as_array().unwrap().clone();
+    let row = phases.iter().find(|p| p["phase"] == "break-1").unwrap();
+    assert_eq!(row["ended"], "disk-cap", "{row:#}");
+    let log = std::fs::read_to_string(out.join("runner.log")).unwrap();
+    assert!(log.contains("side A break-1: ended (disk-cap)"), "{log}");
+    assert!(std::fs::read_to_string(out.join("sides/A/phases/break-1/check.txt")).unwrap().starts_with("the side went over its disk cap:"));
+    let flags = r["sides"]["A"]["flags"].to_string();
+    assert!(flags.contains("rounds 2 to 5 are played with no script for it, and it has no more breaks"), "{flags}");
+    assert!(!phases.iter().any(|p| p["phase"] == "break-2"), "no more breaks: {phases:#?}");
+}
+
+#[test]
 fn a_full_disk_met_while_the_side_is_over_its_cap_is_the_sides_failure_not_a_void() {
     // The build goes over the disk cap at once, and the lane's own write then meets a full disk: an ENOSPC that
     // hostfile.js words as the host's error, an `infra` line and 75. Before the cap, that voided the match (a model

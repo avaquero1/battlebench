@@ -1234,8 +1234,10 @@ impl Runner {
     /// A turn's lane has ended: the load check, and the retry when it fails (design 4.7).
     fn finish(&mut self, t: &mut Turn) -> Result<bool, String> {
         let refused_file = t.limits_hit.iter().find_map(|l| l.strip_prefix(HOST_FILE_REFUSED).map(String::from));
-        if refused_file.is_some() && t.ended.as_deref() != Some("void") {
-            // the side's own failure, like a build with no tank.js: the match is unrated and the other side completed
+        if refused_file.is_some() && !matches!(t.ended.as_deref(), Some("void" | HOME_REFUSED | DISK_CAP)) {
+            // the side's own failure, like a build with no tank.js: the match is unrated and the other side completed.
+            // A turn that ended for the disk cap or a refused write into home/ keeps that reason: the refused hand-in is
+            // the cut's own copy of a tank.js the side left as a link, and the first reason is the one that counts.
             t.ended = Some("bad-file".into());
         }
         let res = match &t.handed_in {

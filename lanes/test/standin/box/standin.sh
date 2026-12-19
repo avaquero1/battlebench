@@ -85,6 +85,11 @@ case "$BB_DO" in
     [ "$BB_PHASE" = build ] && cp example/tank.js tank.js
     for f in /work/fill-1 /work/fill-2 /home/model/fill-3; do head -c 30M /dev/zero > "$f"; done
     [ "$BB_DO" = disk-fill ] && exec sleep 1000 ;;
+  # over the disk cap, and tank.js a link: the hand-in at the cut refuses it (tests/match.rs)
+  disk-link)
+    for f in /work/fill-1 /work/fill-2 /home/model/fill-3; do head -c 30M /dev/zero > "$f"; done
+    rm -f tank.js; ln -s /work/example/tank.js tank.js
+    exec sleep 1000 ;;
   stall) printf '// stalled\n' >> tank.js; exec sleep 1000 ;;
   idle) exec sleep 1000 ;;
   work) cp example/tank.js tank.js; while :; do budget | head -2 | tail -1; sleep 0.3; done ;;
