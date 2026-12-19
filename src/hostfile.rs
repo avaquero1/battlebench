@@ -324,6 +324,43 @@ pub fn walk_tree(base: &Path, rel: impl AsRef<Path>, max: u32, each: &mut dyn Fn
     Ok(())
 }
 
+/// Removes every regular file of `min_bytes` or more on disk (allocated blocks) in the tree `base/rel`, looking at no more
+/// than `max` entries, the way `walk_tree` walks it: no link is followed and a link itself is never removed. Each file
+/// is removed through its folder's open descriptor, so a folder swapped for a link meanwhile removes nothing outside.
+/// Gives how many files were removed and their bytes. For a side that filled its disk (the runner's `free_disk`).
+pub fn remove_big_files(base: &Path, rel: impl AsRef<Path>, min_bytes: u64, max: u32) -> Result<(u32, u64), String> {
+    use std::os::unix::io::AsRawFd;
+    fn open_dir(p: &Path) -> io::Result<File> {
+        OpenOptions::new().read(true).custom_flags(O_NOFOLLOW | O_DIRECTORY | O_NONBLOCK).open(p)
+    }
+    fn walk(d: &File, n: &mut u32, max: u32, min_bytes: u64, out: &mut (u32, u64)) {
+        let at = PathBuf::from(format!("/proc/self/fd/{}", d.as_raw_fd()));
+        let Ok(rd) = std::fs::read_dir(&at) else { return };
+        for e in rd.flatten() {
+            *n += 1;
+            if *n > max {
+                return;
+            }
+            let Ok(m) = e.metadata() else { continue };
+            if m.is_dir() {
+                if let Ok(sub) = open_dir(&at.join(e.file_name())) {
+                    walk(&sub, n, max, min_bytes, out);
+                }
+            } else if m.is_file() && m.blocks().saturating_mul(512) >= min_bytes && std::fs::remove_file(at.join(e.file_name())).is_ok() {
+                out.0 += 1;
+                out.1 += m.blocks() * 512;
+            }
+        }
+    }
+    let rel = rel.as_ref();
+    let p = host_dir(base, rel)?;
+    let d = open_dir(&p).map_err(|e| io_err(rel, &e))?;
+    opened_here(&d, base, rel)?;
+    let (mut n, mut out) = (0, (0, 0));
+    walk(&d, &mut n, max, min_bytes, &mut out);
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -334,6 +371,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn remove_big_files_removes_only_big_plain_files_and_follows_no_link() {
+        let d = tmp("big");
+        let base = d.join("side");
+        let outside = d.join("outside");
+        std::fs::create_dir_all(base.join("work/deep")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let mib = |n: usize| vec![7u8; n << 20];
+        std::fs::write(base.join("work/fill"), mib(3)).unwrap();
+        std::fs::write(base.join("work/deep/fill"), mib(2)).unwrap();
+        std::fs::write(base.join("work/tank.js"), "function tick(view) { return {}; }\n").unwrap();
+        // sparse: 1 GiB long, nothing on disk
+        std::fs::File::create(base.join("work/sparse")).unwrap().set_len(1 << 30).unwrap();
+        std::fs::write(outside.join("host-big"), mib(2)).unwrap();
+        symlink(outside.join("host-big"), base.join("work/link-to-big")).unwrap();
+        symlink(&outside, base.join("work/link-dir")).unwrap();
+        let (n, bytes) = remove_big_files(&base, "work", 1 << 20, 1000).unwrap();
+        assert_eq!(n, 2);
+        assert!(bytes >= 5 << 20, "{bytes}");
+        assert!(!base.join("work/fill").exists() && !base.join("work/deep/fill").exists());
+        assert!(base.join("work/tank.js").exists() && base.join("work/sparse").exists());
+        assert!(std::fs::symlink_metadata(base.join("work/link-to-big")).unwrap().file_type().is_symlink(), "a link is never removed");
+        assert_eq!(std::fs::metadata(outside.join("host-big")).unwrap().len(), 2 << 20, "nothing outside is touched");
+        // work/ itself a link: refused, nothing removed
+        std::fs::remove_dir_all(base.join("work")).unwrap();
+        symlink(&outside, base.join("work")).unwrap();
+        assert!(remove_big_files(&base, "work", 1 << 20, 1000).is_err());
+        assert!(outside.join("host-big").exists());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     fn mkfifo(p: &Path) {

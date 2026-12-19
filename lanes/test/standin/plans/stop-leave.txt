@@ -1,0 +1,2 @@
+# Exits on the runner's SIGINT and leaves a process in its group (tests/stop.rs).
+build main leave

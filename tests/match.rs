@@ -36,6 +36,20 @@ fn play(a: &str, b: &str, name: &str) -> (PathBuf, Value) {
 static ONE: Mutex<()> = Mutex::new(());
 
 fn play_deal(a: &str, b: &str, name: &str, deal: &str) -> (PathBuf, Value) {
+    play_with(a, b, name, deal, &repo().join("config.example.json"))
+}
+
+/// The example settings with a side's disk cap of 64 MiB (`box.disk_bytes`), for the disk tests.
+fn small_disk_config(name: &str) -> PathBuf {
+    let mut v = json(&repo().join("config.example.json"));
+    v["box"]["disk_bytes"] = json!(64 << 20);
+    let p = repo().join("target/test-match").join(format!("{name}-config.json"));
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(&p, v.to_string()).unwrap();
+    p
+}
+
+fn play_with(a: &str, b: &str, name: &str, deal: &str, config: &Path) -> (PathBuf, Value) {
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let out = repo().join("target/test-match").join(name);
     let _ = std::fs::remove_dir_all(&out);
@@ -43,7 +57,7 @@ fn play_deal(a: &str, b: &str, name: &str, deal: &str) -> (PathBuf, Value) {
         .args(["-n", "19", env!("CARGO_BIN_EXE_battlebench"), "match", "--a", a, "--b", b, "--deal", deal, "--out"])
         .arg(&out)
         .env("BB_QUIET", "1")
-        .env("BB_CONFIG", repo().join("config.example.json"))
+        .env("BB_CONFIG", config)
         .env_remove("BB_HOOK")
         .output()
         .unwrap();
@@ -338,6 +352,63 @@ fn a_host_failure_at_the_lanes_settings_write_still_voids() {
     let infra = row["ledger"]["infra"].to_string();
     assert!(infra.contains("home/.claude/settings.json") && infra.contains("EFBIG") && infra.contains("the host's error"), "{infra}");
     assert!(!out.join("rounds/2").exists(), "nothing after break 1 was played");
+}
+
+#[test]
+fn a_side_over_its_disk_cap_in_a_break_fails_alone_and_the_match_stays_rated() {
+    // Break 1 writes 90 MiB into home/ and work/, over the test settings' disk cap of 64 MiB, and idles. A model could fill
+    // the host's disk this way: the runner cuts the turn, removes the big files, and it is the side's own failure (no
+    // void, no retry), as a refused write into home/ is: rounds 2 to 5 with no script, and the match stays rated.
+    let (out, r) = play_with("test/standin:disk-break", "house:still", "disk-break", "test", &small_disk_config("disk-break"));
+    assert_eq!(r["label"], "rated", "{r:#}");
+    assert_eq!((r["sides"]["A"]["label"].as_str(), r["sides"]["B"]["label"].as_str()), (Some("disk-cap"), Some("house")), "{r:#}");
+    assert_eq!(r["rounds"].as_array().unwrap().len(), 5, "every round is played: {r:#}");
+    let phases = r["sides"]["A"]["phases"].as_array().unwrap().clone();
+    let row = phases.iter().find(|p| p["phase"] == "break-1").unwrap();
+    assert_eq!((row["ended"].as_str(), row["voids"].as_u64(), row["launches"].as_u64()), (Some("disk-cap"), Some(0), Some(1)), "{row:#}");
+    assert!(!phases.iter().any(|p| p["phase"] == "break-1" && p["turn"] == "retry"), "no retry after the side's own failure");
+    assert!(!phases.iter().any(|p| p["phase"] == "break-2"), "no more breaks: {phases:#?}");
+    let flags = r["sides"]["A"]["flags"].to_string();
+    assert!(flags.contains("break-1: the side's own failure: home/ and work/ hold") && flags.contains("over the side's disk cap of 67108864 bytes"), "{flags}");
+    assert!(flags.contains("rounds 2 to 5 are played with no script for it, and it has no more breaks") && !flags.contains("our side failed"), "{flags}");
+    let scripts = r["sides"]["A"]["scripts"].as_array().unwrap();
+    assert!(scripts.iter().filter(|s| s["round"].as_u64() >= Some(2)).all(|s| s["script"].as_str().unwrap().ends_with("handed-in/no-script.js")), "{scripts:#?}");
+    // the disk is the host's again: the big files are gone, the rest of the side's work stays
+    for f in ["work/fill-1", "work/fill-2", "home/fill-3"] {
+        assert!(!out.join("sides/A").join(f).exists(), "{f} was removed");
+    }
+    assert!(out.join("sides/A/work/tank.js").is_file() && out.join("sides/A/work/notes").is_dir());
+    let log = std::fs::read_to_string(out.join("runner.log")).unwrap();
+    assert!(log.contains("side A break-1: cut (disk)") && log.contains("over its disk cap: removed its files of 16777216 bytes or more"), "{log}");
+    // the box's caps are in match.json, from the settings: the deal is the deal file as it was, so the match is in the
+    // same experiment (the season's key) as every match before the caps
+    let m = json(&out.join("match.json"));
+    assert_eq!((m["box_caps"]["disk_bytes"].as_u64(), m["box_caps"]["file_bytes"].as_u64()), (Some(64 << 20), Some(64 << 20)), "{m:#}");
+    assert_eq!(m["deal"], json(&repo().join("deals/test.json")), "the deal recorded is the deal file, nothing added");
+    let file_hash = battlebench::season::deal_hash(&json(&repo().join("deals/test.json"))).unwrap();
+    assert!(battlebench::season::experiment_key(&m).ends_with(&format!("/{file_hash}")), "{}", battlebench::season::experiment_key(&m));
+    let (cells, played) = battlebench::season::count(&[out.clone()]).unwrap();
+    assert_eq!(played[0].label, "rated", "the season rates the match");
+    let left: Vec<String> = cells.values().flat_map(|c| c.failures.clone()).collect();
+    assert_eq!(left, ["disk-cap"], "the side is left out of the means and named");
+}
+
+#[test]
+fn a_full_disk_met_while_the_side_is_over_its_cap_is_the_sides_failure_not_a_void() {
+    // The build goes over the disk cap at once, and the lane's own write then meets a full disk: an ENOSPC that
+    // hostfile.js words as the host's error, an `infra` line and 75. Before the cap, that voided the match (a model
+    // could void a match it was losing). With the side over its cap it is the side's failure: no script, unrated.
+    let (out, r) = play_with("test/standin:disk-infra", "test/standin:ok", "disk-infra", "test", &small_disk_config("disk-infra"));
+    assert_eq!(r["label"], "unrated", "{r:#}");
+    assert_eq!((r["sides"]["A"]["label"].as_str(), r["sides"]["B"]["label"].as_str()), (Some("no-script"), Some("completed")), "{r:#}");
+    let row = r["sides"]["A"]["phases"].as_array().unwrap().iter().find(|p| p["phase"] == "build").unwrap().clone();
+    assert_eq!((row["ended"].as_str(), row["voids"].as_u64(), row["launches"].as_u64()), (Some("disk-cap"), Some(0), Some(1)), "{row:#}");
+    assert!(row["ledger"]["infra"].to_string().contains("ENOSPC"), "{row:#}");
+    let check = std::fs::read_to_string(out.join("sides/A/phases/build/check.txt")).unwrap();
+    assert!(check.starts_with("the side went over its disk cap: the side's own failure: home/ and work/ hold"), "{check}");
+    let flags = r["sides"]["A"]["flags"].to_string();
+    assert!(flags.contains("build: the side's own failure: home/ and work/ hold") && !flags.contains("void"), "{flags}");
+    assert!(!out.join("sides/A/work/fill-1").exists() && !out.join("sides/A").join("home").join("fill-3").exists(), "the big files were removed");
 }
 
 #[test]

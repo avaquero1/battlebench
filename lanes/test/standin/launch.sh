@@ -58,6 +58,22 @@ case "$what" in
     [ -n "$out" ] && printf '%s\n' "$out" >> "$BB_LEDGER"
     [ "$c" = 0 ] || exit "$c"
     what=ok ;;
+  # a match the runner is asked to stop (tests/stop.rs). Both stay busy (no stall) and leave a process of their own in
+  # the lane's group, as a proxy is: `leave` exits on the runner's SIGINT without it, `deaf` ignores SIGINT, so only the
+  # group's SIGKILL ends it. (A background job of a script ignores SIGINT.) `deaf`'s is a box, as a real lane's model
+  # runs in one (its bwrap starts a session of its own inside; --die-with-parent ends it with the bwrap).
+  leave|deaf)
+    req
+    if [ "$what" = deaf ]; then "$BB_BOX_EXE" box "$BB_SIDE" -- sleep 1000 & else sleep 1000 & fi
+    if [ "$what" = deaf ]; then trap '' INT; else trap 'exit 0' INT; fi
+    while :; do echo "standin lane: busy"; sleep 0.3; done ;;
+  # the box goes over its disk cap at once, and then the lane's own write meets the full disk (ENOSPC, the host's
+  # error as hostfile.js words it): with the side over its cap, the side's own failure, never a void (tests/match.rs)
+  disk-infra)
+    "$BB_BOX_EXE" box "$BB_SIDE" --ro-at "$here/box" /opt/lane --env "BB_DO=disk-burst" --env "BB_PHASE=$BB_PHASE" --env "BB_TURN=$BB_TURN" \
+      -- /bin/bash /opt/lane/standin.sh < "$BB_PROMPT"
+    led '{"type":"infra","what":"home/.claude/settings.json: ENOSPC: no space left on device, write (the host'"'"'s error)"}'
+    exit 75 ;;
 esac
 req
 if [ "$what" = money ]; then ( while :; do req; sleep 0.2; done ) & fi

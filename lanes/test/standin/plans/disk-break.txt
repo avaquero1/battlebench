@@ -1,0 +1,3 @@
+# disk-break: break 1 goes over the side's disk cap (the disk tests' box.disk_bytes, 64 MiB, in home/ + work/) and idles: the runner cuts
+# it, removes the big files, and it is the side's own failure, no void; it plays rounds 2 to 5 with no script (tests/match.rs)
+break-1 main disk-fill

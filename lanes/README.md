@@ -59,6 +59,17 @@ breaks, the rounds already played keep their score, and the match stays rated; t
 (failed), so it leaves the means. A write that fails for the host's own
 reason (a full disk) stops the match as void, with the rounds played so far and their score in `result.json`.
 
+**The box's caps** (src/boxes.rs, decided 12-18). They sit far above any real match (a side used at most 2.3 MB of
+`home/` and 13 MB of `work/`). The box's memory is capped in a systemd user scope (settings `box.memory_max`, default 6G;
+past it the kernel kills the box's biggest program and the box goes on), its `/tmp` has a size (`box.tmp_bytes`, 2 GiB),
+`/dev/shm` and `/run` are small, and `/` and `/dev` are read-only. Each side has a disk cap, `box.disk_bytes` (2 GiB;
+a setting of the host's, not the deal's, so the deal's hash and the season's experiments stay as they were): no file can
+be bigger, and the runner checks what `home/` and `work/` hold together twice a second while a turn runs. Past it is the side's own failure, never a void: the turn is cut, the side's files of 16 MiB or more are
+removed (so the host's disk is free again), and the side is handled as a refused write above (in the build: `no-script`,
+unrated; in a break: labelled `disk-cap`, no script after it, rated). A full disk that the lane or the runner meets while
+the side is over its cap is the side's failure too. A burst of files between two checks can still fill the host's disk
+for a moment: the host-safe fix is the matches on their own size-capped filesystem.
+
 **A tool the proxy refuses is the model's side** (review #7, decided 12-18). The proxy refuses a request that carries a
 provider-side tool, an MCP server, a container or a tool off `lane.json`'s list: a 400 to the CLI and a `blocked` line
 (`why`), no `infra`. The CLI ends the turn on the 400, the turn is not void, and `result.json` flags the side per phase

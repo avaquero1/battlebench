@@ -1,0 +1,2 @@
+# Ignores the runner's SIGINT: only the group's SIGKILL ends it (tests/stop.rs).
+build main deaf

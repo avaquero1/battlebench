@@ -1,0 +1,3 @@
+# disk-infra: the build goes over the disk cap and the lane then meets a full disk (ENOSPC, an `infra` line and 75): the
+# side is over its cap, so the side's own failure (no script, unrated), never a void (tests/match.rs)
+build main disk-infra

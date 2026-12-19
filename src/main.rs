@@ -32,6 +32,10 @@ battlebench (bb1): the engine core and the script sandbox
   battlebench match --a LANE:MODEL[:EFFORT]|house:BOT --b ... [--deal bb1|smoke|test|FILE] [--maps S1,..,S5 | --set FILE]
                     [--seed N] [--id ID] [--out DIR] [--wait]
       Plays a whole match (design 4): the build, five rounds and four breaks, and writes the match folder (RUNNER.md).
+      Exits 0 when the match ran to its end (result.json says rated, unrated or void), 1 when the run failed.
+      SIGINT, SIGTERM or SIGHUP stops it: every lane
+      is cut and waited for, the match is void with `stopped` in result.json, and the exit code is 128 + the signal
+      (130 SIGINT, 143 SIGTERM, 129 SIGHUP).
   battlebench box SIDE_DIR [--ro-at SRC DEST]... [--env K=V]... -- CMD...
       Runs CMD in a side's model box (lanes call it).
   battlebench view MATCH_DIR... [--out DIR] [--open]
@@ -456,8 +460,10 @@ fn main() -> ExitCode {
     match run(std::env::args().skip(1).collect()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("{e}");
-            ExitCode::FAILURE
+            // not eprintln!, which panics (exit 101) when stderr is gone, as it is after a hang-up
+            let _ = writeln!(std::io::stderr(), "{e}");
+            // a stopped match has a code of its own (128 + the signal), not a failure's 1
+            battlebench::runner::stopped_exit_code(&e).map_or(ExitCode::FAILURE, ExitCode::from)
         }
     }
 }

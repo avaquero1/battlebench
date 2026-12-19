@@ -774,7 +774,7 @@ pub fn sheet_data(dir: &Path) -> Result<Value, String> {
         }
         sides.insert((*slot).into(), t);
     }
-    Ok(json!({
+    let mut sheet = json!({
         "format": FORMAT,
         "id": res.get("id").or(m.get("id")).cloned().unwrap_or(Value::Null),
         "deal": m["deal"].get("name").cloned().unwrap_or(Value::Null),
@@ -792,7 +792,12 @@ pub fn sheet_data(dir: &Path) -> Result<Value, String> {
         "left_out": LEFT_OUT.iter().map(|(what, why)| json!({"what": what, "why": why})).collect::<Vec<_>>(),
         "glossary": GLOSSARY.iter().map(|(key, name, text)| json!({"key": key, "name": name, "text": text})).collect::<Vec<_>>(),
         "bands": {"close_below_tiles": CLOSE / 1000, "mid_below_tiles": MID / 1000},
-    }))
+    });
+    // only a stopped match has it (a signal to the runner), so the sheet of any other match keeps its bytes
+    if let Some(st) = res.get("stopped").filter(|v| v.is_object()) {
+        sheet["stopped"] = st.clone();
+    }
+    Ok(sheet)
 }
 
 /// The first two lines of a break note, or null when the side wrote none.
@@ -1268,6 +1273,9 @@ pub fn sheet_page(d: &Value, replay_link: Option<&str>) -> String {
         html_escape(d["label"].as_str().unwrap_or("")),
         if d["error"].is_string() { format!(" · {}", html_escape(d["error"].as_str().unwrap_or(""))) } else { String::new() }
     ));
+    if let Some(w) = crate::viewer::stopped_words(&d["stopped"], ["A", "B"].map(|s| d["sides"][s]["name"].as_str().unwrap_or(s))) {
+        body.push_str(&format!("<section class=\"card\" id=\"stopped\"><h2>Stopped</h2><p class=\"t2\">{}</p></section>\n", html_escape(&w)));
+    }
     body.push_str(&tape_html(d));
     if d["rounds_played"].as_i64().unwrap_or(0) == 0 {
         body.push_str("<section class=\"card\"><h2>No rounds were played</h2><p class=\"t2\">There is nothing to measure.</p></section>\n");
