@@ -245,7 +245,8 @@ fn nothing_is_fetched_and_the_page_is_small() {
 
 /// The sheet of a fixed match, as it was made when this test was written: the stand-in against `still` (seed 7), with a
 /// fixed start and end time, one clock for each side and one machine description. A change to the sheet (src/sheet.rs,
-/// viewer/sheet.*) changes this on purpose; then take the new hashes from the failure message.
+/// viewer/sheet.*) changes this on purpose; then take the new hashes from the failure message. A debug and a release
+/// build give the same bytes: the sheet depends only on the folder.
 const FIXTURE_JSON_SHA256: &str = "fd67a05d88126bde0ec750bffca1b5275c7b47443f8bf79714aa08c40e37bc97";
 const FIXTURE_PAGE_SHA256: &str = "2fb493c14437aa3ac435bc1f3e93f0292a8e9fd6cd449b7fab86e6ec28124016";
 
@@ -255,7 +256,13 @@ fn the_sheet_of_a_fixed_match_is_as_it_was() {
     let _ = std::fs::remove_dir_all(&dir);
     let (config, _) = settings("fixed-settings");
     run_ok(&["match", "--a", "test/standin:ok", "--b", "house:still", "--deal", "test", "--id", "golden", "--seed", "7", "--out", dir.to_str().unwrap()], &config);
-    let edit = |file: &str, f: &dyn Fn(&mut Value)| {
+    // The test deal's limits are seconds (a 3 s stall). A build too slow for them (a debug build without the dev
+    // profile's optimised dependencies, or a very loaded machine) cuts a turn, and the match is another one: say so
+    // here rather than as a changed hash.
+    for p in json(&dir.join("result.json"))["sides"]["A"]["phases"].as_array().unwrap() {
+        assert_eq!(p["ended"], "turn-ended", "the stand-in's {} turn was cut ({}): the build or the machine was too slow for the test deal, so this is not the fixed match", p["phase"], p["ended"]);
+    }
+    let edit =|file: &str, f: &dyn Fn(&mut Value)| {
         let path = dir.join(file);
         let mut v = json(&path);
         f(&mut v);
