@@ -276,6 +276,68 @@ test('proxy: a body of the wrong shape gets a 400 with nothing in the ledger, an
     px.stop(); fake.stop();
 });
 
+// ---- limits on what a request can make the proxy write or hold --------------------------------------------------------
+
+const lineLengths = (file) => fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => l.length);
+
+test('proxy: a long string in a request is cut to 200 characters in the ledger and the log, and both files stay small', async () => {
+    const fake = await startFake('p-long', { steps: [{ text: 'a' }], byCall: true });
+    const px = await startProxy('p-long', fake, { model: 'claude-haiku-5-5' });
+    const big = 'M'.repeat(2e6);
+    // a model name, a tool name, an effort and a thinking type, 2 MB each; the proxy forwards none of the first two
+    let r = await call(px.sock, msg({ model: big }));
+    assert.strictEqual(r.status, 400);
+    assert.ok(r.body.length < 1000, `the refusal echoes ${r.body.length} bytes`);
+    r = await call(px.sock, msg({ tools: [tool(big)] }));
+    assert.strictEqual(r.status, 400);
+    assert.ok(r.body.length < 1000, `the refusal echoes ${r.body.length} bytes`);
+    r = await call(px.sock, msg({ output_config: { effort: big }, thinking: { type: big } }));
+    assert.strictEqual(r.status, 200);
+    assert.strictEqual(fake.log().length, 1, 'only the last request was forwarded');
+    const led = path.join(px.dir, 'ledger.jsonl'), plog = path.join(px.dir, 'proxy.log');
+    assert.ok(fs.statSync(led).size < 5000, `the ledger is ${fs.statSync(led).size} bytes`);
+    assert.ok(fs.statSync(plog).size < 8000, `the log is ${fs.statSync(plog).size} bytes`);
+    assert.ok(Math.max(...lineLengths(led), ...lineLengths(plog)) < 1500, 'no line is long');
+    const off = px.ledger().find((x) => x.type === 'off-model');
+    assert.match(off.model, /^M{200}…\[\+1999800 chars\]$/);
+    const blocked = px.ledger().find((x) => x.type === 'blocked').why;
+    assert.ok(blocked.length < 260 && /…\[\+\d+ chars\]$/.test(blocked), blocked.slice(0, 300));
+    px.stop(); fake.stop();
+});
+
+test('proxy: more connections or pending requests than the caps are refused, not served, and the proxy keeps serving', async () => {
+    const net = require('net');
+    const fake = await startFake('p-caps', { steps: Array.from({ length: 4 }, () => ({ text: 'a', delayMs: 1500 })), byCall: true });
+    const px = await startProxy('p-caps', fake, { args: ['--max-connections', '4', '--max-pending', '2'] });
+    // pending: two requests wait for the upstream; a third is a 400 at once, and only two reach the upstream
+    const t0 = Date.now();
+    const rs = await Promise.all([0, 1, 2].map((i) => new Promise((resolve) => setTimeout(() => call(px.sock, msg()).then((r) => resolve(Object.assign(r, { ms: Date.now() - t0 }))), i * 100))));
+    const refused = rs.filter((r) => r.status === 400);
+    assert.deepStrictEqual(rs.map((r) => r.status).sort(), [200, 200, 400]);
+    assert.ok(refused[0].ms < 1000, `refused after ${refused[0].ms} ms`);
+    assert.match(refused[0].body, /too many requests at once/);
+    assert.strictEqual(fake.log().filter((x) => x.main).length, 2);
+    assert.ok(!px.ledger().some((x) => x.type === 'infra' || x.type === 'upstream-error'), 'a refusal is the model\'s own, not a void');
+    px.stop();
+    // connections: six idle sockets on a fresh proxy; it takes four and drops the rest
+    const px2 = await startProxy('p-caps2', fake, { args: ['--max-connections', '4', '--max-pending', '2'] });
+    const socks = [];
+    let closed = 0;
+    for (let i = 0; i < 6; i++) {
+        const c = net.connect(px2.sock);
+        c.on('error', () => {}); c.on('close', () => { closed++; });
+        socks.push(c);
+        await new Promise((r) => setTimeout(r, 50));
+    }
+    await new Promise((r) => setTimeout(r, 300));
+    assert.strictEqual(closed, 2, `${closed} of 6 sockets were dropped`);
+    for (const c of socks) c.destroy();
+    await new Promise((r) => setTimeout(r, 300));
+    assert.strictEqual(px2.child.exitCode, null, 'the proxy is still up');
+    assert.strictEqual((await call(px2.sock, msg())).status, 200);
+    px2.stop(); fake.stop();
+});
+
 test('after the tests: the test login is in no file the proxies or the fake wrote', () => {
     assert.deepStrictEqual(tokenHits(TMP), []);
 });
