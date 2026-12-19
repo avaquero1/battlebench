@@ -230,7 +230,11 @@ fn in_progress(name: &str, played: u32) -> PathBuf {
 /// The page of a finished match, as it was before pages of matches in progress existed, for the stand-in against the
 /// house bot `still` (seed 7, a fixed start and end time and one clock for each side). A change to the page itself
 /// (viewer/*) changes this on purpose; then take the new hash from the failure message.
+///
+/// The page holds the script `still` played, which is `lib.js` followed by `lib-strong.js` where that file is present:
+/// a copy of the code without it (the public one) has its own hash.
 const FINISHED_PAGE_SHA256: &str = "8436e7cf777e8bba67e4107bff8a6420eccd5b672cd378a6168ae2b8b5b8c6d4";
+const FINISHED_PAGE_SHA256_WITHOUT_LIB_STRONG: &str = "30795f6a95e399a72fbf8a96166ec43d68fcda32545aeffb8564845db851df05";
 
 #[test]
 fn the_page_of_a_finished_match_is_as_it_was() {
@@ -260,7 +264,8 @@ fn the_page_of_a_finished_match_is_as_it_was() {
     let (page, d) = battlebench::viewer::match_page(&dir).unwrap();
     assert!(d.get("live").is_none() && !page.contains("latest record"), "a finished match's page is not a live page");
     let sha: String = Sha256::digest(page.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
-    assert_eq!(sha, FINISHED_PAGE_SHA256, "the page of a finished match changed");
+    let want = if battlebench::house::source("still").unwrap().contains("function dodge(") { FINISHED_PAGE_SHA256 } else { FINISHED_PAGE_SHA256_WITHOUT_LIB_STRONG };
+    assert_eq!(sha, want, "the page of a finished match changed");
 }
 
 fn append_log(dir: &Path, line: &str) {
