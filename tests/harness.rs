@@ -304,7 +304,12 @@ fn a_ratings_file_from_before_the_field_still_rates_its_cell() {
 fn every_lane_names_its_harness_and_a_native_one_matches_its_pinned_cli() {
     let mut n = 0;
     for kind in ["api-key", "plan", "test"] {
-        for e in std::fs::read_dir(repo().join("lanes").join(kind)).unwrap().flatten() {
+        // the plan lanes are private: a public copy has no lanes/plan (as in tests/lane.rs and minimax_lane.rs)
+        let Ok(dir) = std::fs::read_dir(repo().join("lanes").join(kind)) else {
+            assert!(kind == "plan", "lanes/{kind} is missing");
+            continue;
+        };
+        for e in dir.flatten() {
             let f = e.path().join("lane.json");
             if !f.is_file() {
                 continue;
@@ -320,7 +325,9 @@ fn every_lane_names_its_harness_and_a_native_one_matches_its_pinned_cli() {
             n += 1;
         }
     }
-    assert!(n >= 8, "{n} lanes");
+    // 4 api-key + 3 test lanes in a public copy; the 4 plan lanes make 11 in the private repo
+    let private = repo().join("lanes/plan").is_dir();
+    assert!(n >= if private { 11 } else { 7 }, "{n} lanes");
 }
 
 #[test]
