@@ -18,3 +18,9 @@ sha2 = "0.10"
 
 [profile.release]
 debug = false
+
+# The dependencies (wasmtime, cranelift) optimised in a debug build too. Without it a practice battle takes ~20 s
+# instead of ~1.5 s, the test deal's 3 s stall rule cuts the stand-in's turn, and a plain `cargo test` plays other
+# matches than release/check.sh (the fixed sheet's hashes differed). Our own crate stays a debug build.
+[profile.dev.package."*"]
+opt-level = 3
