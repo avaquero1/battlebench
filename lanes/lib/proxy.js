@@ -367,8 +367,12 @@ function main() {
                 ledger({ type: 'infra', what: `a request for ${j.model}, which has no price row (design 7.1)` });
                 return refuse(res, 400, 'invalid_request_error', `no price row for ${clip(j.model)}`);
             }
-            let gone = false;
-            res.on('close', () => { gone = true; });
+            let gone = false, heldTimer = null;
+            res.on('close', () => {
+                gone = true;
+                // a request held for the money reservations ends with the box's hang-up, not at the next look
+                if (heldTimer) { clearTimeout(heldTimer); heldTimer = null; logLine(Object.assign({}, base, { status: 499, why: 'the client left while the request was held' })); }
+            });
             // The money check. Spent is the ledger's counted dollars plus its estimates. Requests sent together: while the
             // ones in flight reserve enough to reach the limit, a request is held here (no answer yet) and looked at again
             // every HOLD_POLL_MS, until they end; then it goes on, or the limit refuses it.
@@ -391,7 +395,8 @@ function main() {
                     const held = reservedBy(id);
                     if (usd + held >= limitUsd) {
                         if (!heldSince) logLine(Object.assign({}, base, { status: 'held', why: `$${usd.toFixed(4)} spent and $${held.toFixed(4)} reserved by requests in flight, of $${limitUsd}` }));
-                        return setTimeout(() => admit(heldSince || Date.now()), HOLD_POLL_MS);
+                        heldTimer = setTimeout(() => { heldTimer = null; admit(heldSince || Date.now()); }, HOLD_POLL_MS);
+                        return heldTimer;
                     }
                     if (heldSince) logLine(Object.assign({}, base, { status: 'unheld', ms: Date.now() - heldSince }));
                     if (failedAt !== null) { ledger({ type: 'retry', s: Math.round((t0 - failedAt) / 100) / 10 }); failedAt = null; }
@@ -429,7 +434,10 @@ function main() {
                         ledger({ type: 'request', model, effort: effort || 'none', tokens: {}, partial: true, usage: 'missing', estimate: prices.estimate({ lastPrompt, bodyBytes: raw.length }) });
                     } });
                 }
+                let answered = false, left = false;
                 const ureq = up.mod.request({ socketPath: up.socketPath, host: up.host, port: up.port, method: 'POST', path: up.base + req.url, headers: h }, (ures) => {
+                    answered = true;
+                    if (left) return ures.destroy();
                     const st = ures.statusCode;
                     const rh = Object.assign({}, ures.headers);
                     delete rh.connection; delete rh['transfer-encoding'];
@@ -515,7 +523,20 @@ function main() {
                     res.on('close', () => { if (!res.writableFinished) { ures.destroy(); finish(true); } });
                     if (flights.has(id)) flights.get(id).cut = () => finish(true);
                 });
+                // The box hangs up before the provider has answered: the request to the provider is stopped (so the proxy holds
+                // nothing for a client that is gone), and what may have been charged is a `request` line with the prompt as
+                // estimated, the same as a shutdown writes. After the headers the handler in the reply's callback takes over.
+                res.on('close', () => {
+                    if (answered || res.writableFinished) return;
+                    left = true;
+                    guarded(id, p, null, () => {
+                        if (flights.has(id)) flights.get(id).cut(); else done = true;
+                        logLine(Object.assign({}, base, { status: 499, why: 'the client left before the provider answered' }));
+                    });
+                    ureq.destroy();
+                });
                 ureq.on('error', (e) => {
+                    if (left) return; // our own destroy
                     // a ledger or log that can't be written must not leave the client waiting, or stop the proxy
                     try {
                         if (!done) { done = true; flights.delete(id); }

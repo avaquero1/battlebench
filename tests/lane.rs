@@ -13,7 +13,7 @@ fn the_lane_proxy_tests_pass() {
     // 16 proxy tests and the one-model test of each lane (the two plan lanes are private: skipped in a public copy)
     let passed: u32 = out.lines().find_map(|l| l.strip_prefix("ℹ pass ")).and_then(|n| n.trim().parse().ok()).unwrap_or(0);
     let private = root.join("lanes/plan/claude/lane.js").is_file();
-    assert!(passed == if private { 22 } else { 20 } && out.contains("fail 0"), "{out}");
+    assert!(passed == if private { 23 } else { 21 } && out.contains("fail 0"), "{out}");
 }
 
 #[test]

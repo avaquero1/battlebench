@@ -457,6 +457,48 @@ test('proxy: an upstream stream that is cut while the ledger can\'t be written s
     px.stop(); fake.stop();
 });
 
+/** A short folder with a unix socket for an upstream the test plays itself (the fake is not slow or silent enough). */
+const silentUpstream = async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bb-up-'));
+    const sock = path.join(dir, 'u.sock');
+    const st = { open: 0, max: 0, total: 0, sock };
+    const server = require('http').createServer((req, res) => {
+        st.open++; st.total++; st.max = Math.max(st.max, st.open);
+        req.resume();
+        res.on('close', () => { st.open--; }); // it never answers
+    });
+    await new Promise((r) => server.listen(sock, r));
+    st.stop = () => { server.close(); server.closeAllConnections(); fs.rmSync(dir, { recursive: true, force: true }); };
+    return st;
+};
+const leaveAfter = (sock, pathName, body, ms) => new Promise((resolve) => {
+    const data = Buffer.from(JSON.stringify(body));
+    const rq = require('http').request({ socketPath: sock, method: 'POST', path: pathName, headers: { 'content-type': 'application/json', 'content-length': data.length, 'x-api-key': 'x', 'anthropic-version': '2023-06-01' } });
+    rq.on('error', () => {});
+    rq.end(data);
+    setTimeout(() => { rq.destroy(); resolve(); }, ms);
+});
+test('proxy: a request the box hung up on before the provider answered is stopped upstream, and its prompt is charged', async () => {
+    const up = await silentUpstream();
+    const px = await startProxy('p-gone', { sock: up.sock }, { args: ['--max-pending', '2'] });
+    test.after(() => { px.stop(); up.stop(); }); // also when an assertion below fails: the silent upstream would hold the run open
+    // 12 count requests that each leave after 60 ms: with the cap at 2, they were all open upstream at once (the
+    // proxy let go of a request when the box left, not when its work ended)
+    for (let i = 0; i < 12; i++) await leaveAfter(px.sock, '/v1/messages/count_tokens', { model: 'claude-haiku-5-5', messages: [{ role: 'user', content: 'hi' }] }, 60);
+    // and 3 that reserve money and reach the provider
+    for (let i = 0; i < 3; i++) await leaveAfter(px.sock, '/v1/messages', msg(), 60);
+    await nap(300);
+    assert.strictEqual(up.total, 15, 'none was refused: each one ended before the next came');
+    assert.strictEqual(up.open, 0, `${up.open} requests are still open at the provider (at most ${up.max} at once)`);
+    assert.ok(up.max <= 2, `${up.max} were open at once, over the cap of 2`);
+    // the three that reached the provider are charged as a stream the proxy cut itself: the prompt as estimated
+    const l = px.ledger();
+    assert.deepStrictEqual(l.map((x) => x.type), ['request', 'request', 'request'], JSON.stringify(l));
+    assert.ok(l.every((x) => x.partial === true && x.usage === 'missing' && x.estimate && x.estimate.input > 0), JSON.stringify(l[0]));
+    // the box leaving is not the provider failing
+    assert.ok(!l.some((x) => x.type === 'upstream-error' || x.type === 'retry'));
+});
+
 test('after the tests: the test login is in no file the proxies or the fake wrote', () => {
     assert.deepStrictEqual(tokenHits(TMP), []);
 });
