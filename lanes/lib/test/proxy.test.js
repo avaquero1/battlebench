@@ -386,6 +386,22 @@ test('proxy: an upstream stream cut mid-way ends the client\'s reply at once and
     px.stop(); fake.stop();
 });
 
+test('neutral lanes: BB_CLAUDE_UPSTREAM sets the Messages protocol\'s upstream only, BB_CODEX_UPSTREAM the Responses protocol\'s', () => {
+    // neutral-turn.js reads its lane's folder when it is loaded, so it is loaded in a child, as laneLogin does
+    const code = `const nt = require(${JSON.stringify(path.join(LANES, 'lib', 'neutral-turn.js'))});
+        const E = { BB_CLAUDE_UPSTREAM: 'unix:/claude', BB_CODEX_UPSTREAM: 'unix:/openai' };
+        const cfg = { upstream: 'https://from-settings' }, ln = { upstream: 'https://from-lane' };
+        console.log(JSON.stringify([nt.upstreamFor('anthropic', E, cfg, ln), nt.upstreamFor(undefined, E, cfg, ln), nt.upstreamFor('responses', E, cfg, ln),
+            nt.upstreamFor('responses', { BB_CLAUDE_UPSTREAM: 'unix:/claude' }, cfg, ln), nt.upstreamFor('anthropic', { BB_CODEX_UPSTREAM: 'unix:/openai' }, {}, ln)]));`;
+    const dir = path.join(LANES, 'api-key', 'neutral-openai');
+    const env = { PATH: process.env.PATH, BB_LANE_DIR: dir, BB_LANE: 'api-key/neutral-openai', BB_MODEL: 'gpt-6.3-astra', BB_LEDGER: '/dev/null', BB_LOG: '/dev/null', BB_STATE: os.tmpdir() };
+    const r = spawnSync(process.execPath, ['-e', code], { encoding: 'utf8', env });
+    assert.strictEqual(r.status, 0, r.stderr);
+    // the Messages protocol takes the Claude variable (also when the lane names none), the Responses protocol the OpenAI one,
+    // and a variable of the other protocol is ignored: the settings, then the lane's file, decide
+    assert.deepStrictEqual(JSON.parse(r.stdout), ['unix:/claude', 'unix:/claude', 'unix:/openai', 'https://from-settings', 'https://from-lane']);
+});
+
 test('after the tests: the test login is in no file the proxies or the fake wrote', () => {
     assert.deepStrictEqual(tokenHits(TMP), []);
 });
