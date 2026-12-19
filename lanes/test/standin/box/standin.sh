@@ -64,7 +64,7 @@ case "$BB_DO" in
   big) # a tank.js over the sandbox's 256 KiB: the host copies no more than the limit (review #6)
     { head -c 300000 /dev/zero | tr '\0' '/'; printf '\n'; cat example/tank.js; } > tank.js ;;
   bad) printf 'function tick(view) {\n  return { drive: 1 \n' > tank.js; arena check | head -1 ;;
-  # over the side's disk cap (the test deal's 64 MiB, home/ + work/): 3 files of 30 MiB, in work/ and home/, at once
+  # over the side's disk cap (the disk tests' 64 MiB, home/ + work/): 3 files of 30 MiB, in work/ and home/, at once
   disk-fill|disk-burst)
     [ "$BB_PHASE" = build ] && cp example/tank.js tank.js
     for f in /work/fill-1 /work/fill-2 /home/model/fill-3; do head -c 30M /dev/zero > "$f"; done

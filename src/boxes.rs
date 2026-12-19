@@ -9,14 +9,14 @@
 //!   --ro-at SRC DEST  what a lane adds read-only (the Claude lane: its CLI, the proxy's socket folder, its bridge)
 //! It does not see /home, the match folder, the other side, the engine, the house bots or any secret.
 //!
-//! Its caps (`box.json`'s `caps`, which the runner writes from the settings' `box` and the deal's `disk_bytes`) sit far
+//! Its caps (`box.json`'s `caps`, which the runner writes from the settings' `box` block) sit far
 //! above any real use; they keep one side from filling the host's disk or memory:
 //!   memory     a systemd user scope around the whole box with `MemoryMax` and no swap (its processes, and every tmpfs
 //!              page they write), when the runner found systemd; else none (said in match.json). Past it the kernel
 //!              kills the box's biggest process (a model's runaway program, as on any machine) and the box goes on
 //!   /tmp       a tmpfs of `tmp_bytes`; /dev/shm and /run small tmpfs; `/` and `/dev` read-only (they are tmpfs too)
-//!   files      no file bigger than `file_bytes` (RLIMIT_FSIZE, the deal's disk cap). The runner checks home/ + work/
-//!              against the cap while a turn runs (src/runner.rs, `over_disk`).
+//!   files      no file bigger than `file_bytes` (RLIMIT_FSIZE, the side's disk cap `box.disk_bytes`). The runner
+//!              checks home/ + work/ against the cap while a turn runs (src/runner.rs, `over_disk`).
 //!
 //! The settings: `BB_CONFIG` (a JSON file), else `battlebench.local.json` at the root (git-ignored), else
 //! `config.example.json` (the defaults, all relative to the root). Every path (the price file, the match folder, the
@@ -121,7 +121,7 @@ pub const TMP_BYTES: u64 = 2 << 30;
 pub const SHM_BYTES: u64 = 256 << 20;
 /// /run's size: the box's own files there are none (its sockets are bind mounts).
 pub const RUN_BYTES: u64 = 16 << 20;
-/// A side's disk cap (home/ + work/) and its largest file when the deal doesn't say (`disk_bytes`).
+/// A side's disk cap (home/ + work/) and its largest file when the settings don't say (`box.disk_bytes`).
 pub const DISK_BYTES: u64 = 2 << 30;
 
 /// The box's caps (the module's note).

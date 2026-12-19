@@ -98,9 +98,6 @@ pub struct Deal {
     pub meter_every_s: f64,
     /// The longest a match may be held by the host's caps (seconds; default a week). Past it the match is void.
     pub hold_max_s: f64,
-    /// A side's disk cap: the bytes its home/ and work/ may hold together, and its largest file (default 2 GiB). Past
-    /// it is the side's own failure, never a void.
-    pub disk_bytes: u64,
     pub raw: Value,
 }
 
@@ -128,7 +125,6 @@ impl Deal {
             max_pauses: f("/max_pauses")? as u32,
             meter_every_s: f("/meter_every_s")?,
             hold_max_s: v["hold_max_s"].as_f64().unwrap_or(7.0 * 86_400.0),
-            disk_bytes: v["disk_bytes"].as_u64().unwrap_or(boxes::DISK_BYTES),
             raw: v,
         })
     }
@@ -673,7 +669,7 @@ impl Runner {
             let bc = boxes::BoxCaps {
                 memory_max: (box_caps["how"] == "systemd").then(|| box_caps["memory_max"].as_str().unwrap_or_default().to_string()),
                 tmp_bytes: box_caps["tmp_bytes"].as_u64().unwrap_or(boxes::TMP_BYTES),
-                file_bytes: self.deal.disk_bytes,
+                file_bytes: self.disk_bytes(),
             };
             ModelBox { side: d.clone(), system: wb.clone().unwrap_or_default(), etc: etc.clone(), arena_bin: arena_bin.clone(), caps: bc }.save().map_err(|e| e.to_string())?;
             self.write_budget(i, &json!({"phase": "not started", "time_limit_s": 0, "time_used_s": 0, "money_used_usd": 0, "money_limit_usd": 0}));
@@ -723,14 +719,21 @@ impl Runner {
     }
 
     /// The model's box's caps (src/boxes.rs): its memory in a systemd user scope when the user manager answers, else
-    /// none (said in match.json); /tmp's size; the file cap is the deal's `disk_bytes`. Settings: `box.caps` ("systemd"
-    /// or "none"), `box.memory_max` (default 6G), `box.tmp_bytes` (default 2 GiB).
+    /// none (said in match.json); /tmp's size; the side's disk cap, which is also its largest file. Settings: `box.caps`
+    /// ("systemd" or "none"), `box.memory_max` (default 6G), `box.tmp_bytes` (default 2 GiB), `box.disk_bytes` (default
+    /// 2 GiB). They are the host's settings, not the deal's: the deal's hash (the season's experiment key) stays as it was.
     fn box_caps(&self) -> Value {
         let mem = self.cfg.v.pointer("/box/memory_max").and_then(Value::as_str).unwrap_or("6G").to_string();
         let tmp = self.cfg.v.pointer("/box/tmp_bytes").and_then(Value::as_u64).unwrap_or(boxes::TMP_BYTES);
         let want = self.cfg.v.pointer("/box/caps").and_then(Value::as_str).unwrap_or("systemd");
         let ok = want == "systemd" && systemd_scopes();
-        json!({"how": if ok { "systemd" } else { "none" }, "asked": want, "memory_max": mem, "tmp_bytes": tmp, "shm_bytes": boxes::SHM_BYTES, "file_bytes": self.deal.disk_bytes, "disk_bytes": self.deal.disk_bytes})
+        json!({"how": if ok { "systemd" } else { "none" }, "asked": want, "memory_max": mem, "tmp_bytes": tmp, "shm_bytes": boxes::SHM_BYTES, "file_bytes": self.disk_bytes(), "disk_bytes": self.disk_bytes()})
+    }
+
+    /// A side's disk cap: the bytes its home/ and work/ may hold together, and its largest file (settings
+    /// `box.disk_bytes`, default 2 GiB). Past it is the side's own failure, never a void.
+    fn disk_bytes(&self) -> u64 {
+        self.cfg.v.pointer("/box/disk_bytes").and_then(Value::as_u64).unwrap_or(boxes::DISK_BYTES)
     }
 
     fn start_arena(&mut self, i: usize, caps: &Value) -> Result<Value, String> {
@@ -910,7 +913,7 @@ impl Runner {
     }
 
     /// What the side's home/ and work/ hold on disk together (allocated blocks: a sparse file counts what it holds),
-    /// when it is over the deal's disk cap: in words, else None. A walk that meets DISK_WALK_MAX entries is over too
+    /// when it is over the side's disk cap: in words, else None. A walk that meets DISK_WALK_MAX entries is over too
     /// (what is past them can't be counted). The walk follows no link out of the side's folder.
     fn over_disk(&self, slot: usize) -> Option<String> {
         use std::os::unix::fs::MetadataExt;
@@ -921,7 +924,7 @@ impl Runner {
                 bytes = bytes.saturating_add(m.blocks().saturating_mul(512));
             });
         }
-        let cap = self.deal.disk_bytes;
+        let cap = self.disk_bytes();
         if n >= DISK_WALK_MAX {
             Some(format!("home/ and work/ hold {DISK_WALK_MAX} files and folders or more, past what the disk cap can count"))
         } else if bytes > cap {

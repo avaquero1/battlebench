@@ -343,3 +343,15 @@ fn record_md_counts_the_lines_of_a_battles_summary_and_names_the_round_summarys_
     let round = record.lines().find(|l| l.starts_with("| `rounds/k/summary.md` |")).expect("the round's summary.md row");
     assert!(round.contains("`Match:` line"), "{round}");
 }
+
+#[test]
+fn the_bb1_deal_keeps_its_hash_so_new_matches_join_the_played_experiment() {
+    // The season groups matches by experiment: the deal's name, the pack's id and a hash of the deal (season.rs,
+    // `experiment_key`). A field added to deals/bb1.json changes the hash, and every later match would be a new
+    // experiment apart from the ones already played. The box's caps are the host's settings (`box`), not the deal's.
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let deal: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(root.join("deals/bb1.json")).unwrap()).unwrap();
+    // 881cc0df: the hash every bb1 match with three battles a round recorded
+    assert_eq!(battlebench::season::deal_hash(&deal).as_deref(), Some("881cc0df"), "deals/bb1.json changed its hash");
+    assert!(deal.get("disk_bytes").is_none(), "the disk cap is a setting (box.disk_bytes), not a deal field");
+}
