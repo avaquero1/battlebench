@@ -333,6 +333,55 @@ fn the_environment_says_what_the_match_ran_on() {
 }
 
 #[test]
+fn a_box_can_run_a_command_only_when_it_is_inside_the_box() {
+    use battlebench::pack::box_can_run;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-pack-box-can-run");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("usr/bin")).unwrap();
+    std::fs::create_dir_all(dir.join("usr/local/bin")).unwrap();
+    std::fs::create_dir_all(dir.join("usr/lib/node")).unwrap();
+    std::fs::create_dir_all(dir.join("manager/bin")).unwrap();
+    let file = |p: &str, mode: u32| {
+        std::fs::write(dir.join(p), "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(dir.join(p), std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    assert!(!box_can_run(Some(&dir), "node"), "an image with no node");
+    // a file that can't be run is not a command
+    file("usr/bin/node", 0o644);
+    assert!(!box_can_run(Some(&dir), "node"), "no x bit");
+    file("usr/bin/node", 0o755);
+    assert!(box_can_run(Some(&dir), "node") && !box_can_run(Some(&dir), "tsc"));
+    std::fs::remove_file(dir.join("usr/bin/node")).unwrap();
+    file("usr/local/bin/node", 0o755);
+    assert!(box_can_run(Some(&dir), "node"), "usr/local/bin counts");
+    // a link inside the image counts, absolute (read in the box's root) or relative
+    std::fs::remove_file(dir.join("usr/local/bin/node")).unwrap();
+    file("usr/lib/node/node", 0o755);
+    symlink("/usr/lib/node/node", dir.join("usr/bin/node")).unwrap();
+    assert!(box_can_run(Some(&dir), "node"), "an absolute link to the image's own /usr");
+    std::fs::remove_file(dir.join("usr/bin/node")).unwrap();
+    symlink("../lib/node/node", dir.join("usr/bin/node")).unwrap();
+    assert!(box_can_run(Some(&dir), "node"), "a relative link");
+    // a link out of /usr is a node the box can't see (a version manager's shim in the user's home folder): the host
+    // has the file, the box does not
+    file("manager/bin/node", 0o755);
+    std::fs::remove_file(dir.join("usr/bin/node")).unwrap();
+    symlink("/manager/bin/node", dir.join("usr/bin/node")).unwrap();
+    assert!(!box_can_run(Some(&dir), "node"), "a link out of /usr");
+    std::fs::remove_file(dir.join("usr/bin/node")).unwrap();
+    symlink("../../manager/bin/node", dir.join("usr/bin/node")).unwrap();
+    assert!(!box_can_run(Some(&dir), "node"), "a relative link out of usr");
+    std::fs::remove_file(dir.join("usr/bin/node")).unwrap();
+    symlink("node-gone", dir.join("usr/bin/node")).unwrap();
+    assert!(!box_can_run(Some(&dir), "node"), "a link to nothing");
+    std::fs::remove_file(dir.join("usr/bin/node")).unwrap();
+    symlink("node", dir.join("usr/bin/node")).unwrap();
+    assert!(!box_can_run(Some(&dir), "node"), "a link to itself ends");
+    assert!(box_can_run(None, "sh"), "no image: the host's /usr");
+}
+
+#[test]
 fn record_md_counts_the_lines_of_a_battles_summary_and_names_the_round_summarys_match_line() {
     let record = pack("RECORD.md");
     let row = record.lines().find(|l| l.starts_with("| `summary.md` |")).expect("a battle's summary.md row");

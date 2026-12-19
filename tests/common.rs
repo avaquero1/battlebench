@@ -23,3 +23,15 @@ pub fn have_bots(test: &str, bots: &[&str]) -> bool {
 pub fn top_bot() -> &'static str {
     battlebench::house::HOUSE.last().unwrap()
 }
+
+/// True when a model's box has a node to run the lane's bridge and harness: the box is the host's `/usr` (the tests give it
+/// no workbench image), so a machine whose node lives outside `/usr` (a version manager in the home folder) has none.
+/// A test that plays a model lane says so and is skipped: a box without node is the operator's setup, and the same match
+/// would be refused by the runner (`box_can_run`).
+pub fn box_has_node(test: &str) -> bool {
+    let ok = battlebench::pack::box_can_run(None, "node");
+    if !ok {
+        eprintln!("{test}: skipped, the box (the host's /usr) has no node; install node into /usr or build the workbench image (workbench/build.sh)");
+    }
+    ok
+}

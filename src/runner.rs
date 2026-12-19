@@ -309,6 +309,18 @@ pub fn round_sentence(round: &Value, slot: usize) -> String {
     format!("{head} {}", each.join(" "))
 }
 
+/// The refusal for a box with no node (`Runner::new`): what is missing, where the box looks, and how to give it one.
+fn no_node_in_box(side: &str, lane: &str, image: Option<&Path>) -> String {
+    let (system, fix) = match image {
+        Some(w) => (format!("the workbench image {}", w.display()), "build the image again (workbench/build.sh)".to_string()),
+        None => (
+            "the host's /usr (no workbench image is set)".to_string(),
+            "install node into /usr (a system package; a copy under your home folder is not in the box), or build the workbench image (workbench/build.sh) and set \"workbench\" in the settings".to_string(),
+        ),
+    };
+    format!("side {side}'s box has no node: lane {lane} starts its bridge and harness with node inside the box, and the box's system is {system}, which has no executable usr/bin/node or usr/local/bin/node. This is the operator's setup, not the model's play: no model was asked and nothing was rated. To fix it, {fix}.")
+}
+
 /// The lane of a side: `lanes/<name>/lane.json`.
 #[derive(Clone)]
 struct Lane {
@@ -343,6 +355,10 @@ impl Lane {
     /// The harness this lane declares (`load` checked it is there).
     fn harness(&self) -> Harness {
         Harness::from_json(&self.v["harness"]).expect("a lane with a harness")
+    }
+    /// A test lane (stand-in) plays with bash alone in its box; every other lane starts node there.
+    fn is_test(&self) -> bool {
+        self.v["kind"] == "test"
     }
     fn secret_env(&self) -> Vec<String> {
         self.v["secret_env"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default()
@@ -562,6 +578,16 @@ impl Runner {
         let deal = Deal::load(&opts.deal)?;
         let prices_file = cfg.path("/prices").ok_or("the settings name no price file (prices)")?;
         let prices = Prices::load(&prices_file)?;
+        // The box runs the lane's bridge (and bbn) with node. A box without it is the operator's setup, never the side's
+        // play: the match is refused here, before a folder is made, a model is asked or a side could be labelled.
+        for (slot, spec) in opts.sides.iter().enumerate() {
+            if let SideSpec::Lane { lane, .. } = spec {
+                // a lane that doesn't load is refused below, with its own reason
+                if Lane::load(&root, lane).is_ok_and(|l| !l.is_test()) && !crate::pack::box_can_run(boxes::workbench(&cfg).as_deref(), "node") {
+                    return Err(no_node_in_box(SIDE_NAMES[slot], lane, boxes::workbench(&cfg).as_deref()));
+                }
+            }
+        }
         let id = opts.id.clone().unwrap_or_else(|| format!("bb1-{}-{:08x}", iso_now().replace([':', '-'], "").trim_end_matches('Z'), random_u64() as u32));
         if !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
             return Err(format!("match id {id:?}: letters, digits, - and _ only"));

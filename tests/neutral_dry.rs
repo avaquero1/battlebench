@@ -14,6 +14,7 @@
 //! battles, self-play, edits). The folders stay in `target/test-neutral-dry/<name>/match` for the dry-run notes.
 //! Without node or bwrap (and, for the second, the Claude Code CLI; for the third, the Codex CLI) the tests say so and pass
 //! without running.
+mod common;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -311,7 +312,7 @@ struct Opts {
 }
 
 fn play_with(name: &str, a: &Side, b: &Side, o: &Opts) -> Option<Dry> {
-    if !have("node") || !have("bwrap") {
+    if !have("node") || !have("bwrap") || !common::box_has_node(module_path!()) {
         eprintln!("no node or bwrap: skipped");
         return None;
     }

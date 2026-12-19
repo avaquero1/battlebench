@@ -3,7 +3,7 @@
 //! It also cuts `pack/TOOLS.md`'s list of house bots to the bots in this copy of the code, and its `tsc` line to a box
 //! that has `tsc`, and says what a match's box and arena ran on.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
@@ -146,6 +146,47 @@ pub fn tools_md_for(text: &str, tsc: bool) -> String {
 pub fn box_has(image: Option<&Path>, cmd: &str) -> bool {
     let usr = image.map_or_else(|| Path::new("/usr").to_path_buf(), |w| w.join("usr"));
     ["bin", "local/bin"].iter().any(|d| std::fs::symlink_metadata(usr.join(d).join(cmd)).is_ok())
+}
+
+/// Whether a model's box can run the command: `box_has`, but the file must be there inside the box. A link is followed
+/// the way the box sees it (an absolute target is under the image's root, or the host's `/`), and it must end at an
+/// executable file under `usr/`. So `/usr/bin/node` linked into a user's home folder (a version manager's shim) is not
+/// a node for the box: the box binds `/usr` and nothing of `/home`.
+pub fn box_can_run(image: Option<&Path>, cmd: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let root = image.map_or_else(|| PathBuf::from("/"), Path::to_path_buf);
+    let usr = root.join("usr");
+    let norm = |p: &Path| {
+        let mut out = PathBuf::new();
+        for c in p.components() {
+            match c {
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                std::path::Component::CurDir => {}
+                c => out.push(c.as_os_str()),
+            }
+        }
+        out
+    };
+    ["bin", "local/bin"].iter().any(|d| {
+        let mut p = usr.join(d).join(cmd);
+        for _ in 0..16 {
+            let Ok(m) = std::fs::symlink_metadata(&p) else { return false };
+            if !m.file_type().is_symlink() {
+                return m.is_file() && m.permissions().mode() & 0o111 != 0;
+            }
+            let Ok(t) = std::fs::read_link(&p) else { return false };
+            p = norm(&match t.strip_prefix("/") {
+                Ok(rel) => root.join(rel),
+                Err(_) => p.parent().unwrap_or(&root).join(&t),
+            });
+            if !p.starts_with(&usr) {
+                return false;
+            }
+        }
+        false
+    })
 }
 
 /// What a match's boxes and arenas ran on, for `match.json`, `result.json` and the match page: the system of the model's
