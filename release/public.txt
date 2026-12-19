@@ -48,7 +48,9 @@ tuning.md
 
 # The viewer, the tests, the tools, the model's system image recipe
 viewer/
-tests/
+# The tests, all but the three that only test private lanes (codex_lane, minimax_lane, neutral_minimax_lane)
+tests/{archive,arena,arena_start,box_caps,breaks,canary,claude_lane,common,diagnostics,export,fuzz,gauntlet,harness,hook,host_files,house,ladder,lane,licences,maps,match,mirror,neutral_dry,neutral_lane,pack,replay,report_stats,sandbox,sandbox_probe,scope_names,sheet,stop,viewer}.rs
+tests/{scripted-hook.js,standin.sh}
 tools/
 workbench/build.sh
 workbench/SHA256SUMS

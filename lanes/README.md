@@ -140,11 +140,7 @@ A request line the proxy marks `"compaction": true` is Codex's own compaction (`
   same proxy speaking the Responses API (`lib/proxy.js --protocol responses`, `lib/responses.js`). The box has no network
   and gets a placeholder bearer; `lib/codex-turn.js` runs the turn. How Codex's harness differs from Claude Code's:
   `api-key/codex/README.md`.
-- **`plan/`** (private): a subscription. The token proxy's login scheme (`plan/claude/auth.js`), the token's making
-  (`claude setup-token`) and the plan's usage window live here. `plan/codex` runs OpenAI's models through Codex CLI on a ChatGPT plan, with a sign-in made once for the benchmark in a
-  folder of its own and read only by its proxy (`plan/codex/README.md`). `plan/minimax` runs MiniMax's models through Claude
-  Code against MiniMax's Anthropic-compatible API on a plan's key, with its own hook (`plan/minimax/hook/`). Its hook (`plan/hook/`, set as the runner's `hook`)
-  keeps the night window, the nightly cap and a quiet machine.
+- **`plan/`** (private, not in this copy): lanes that run on a subscription plan.
 - **`test/`**: `standin`, a scripted stand-in for the runner's tests, `standin-b`, the same stand-in with a second
   harness field (it declares version 2 and runs 2.0.1, for the tests of the harness in the reports), and `metered`, the same stand-in as a lane the
   hook's meter watches (`"metered": true`). They play only on a test deal.

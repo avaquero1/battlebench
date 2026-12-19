@@ -4,7 +4,7 @@ OpenAI's models play through Codex CLI (`codex exec`), pinned to 0.178.0 (sha256
 Claude's models play through Claude Code. The box has no network and never holds a login. `lib/codex-turn.js` writes
 `/home/model/.codex/config.toml` before each turn: a custom provider `bb` whose `base_url` is the bridge to the lane's
 proxy and whose bearer is a placeholder. The proxy (`lib/proxy.js --protocol responses`) drops that bearer, puts the real
-login on the request (a key here; a ChatGPT sign-in in `plan/codex`), forwards `POST /responses` under the upstream's own
+login (the user's API key) on the request, forwards `POST /responses` under the upstream's own
 path, refuses any model but the side's (`off-model`), any provider-side tool, any tool off `lane.json`'s list, and counts
 each response's tokens into the ledger. Resume is `codex exec resume <thread id>`, the id kept in the lane's state.
 

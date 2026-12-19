@@ -30,7 +30,8 @@ setting() { # a path setting: null -> empty; ~/ -> home; relative -> under the r
 }
 NODE_SRC="$(setting '.workbench_sources.node_tarball')"
 TS_SRC="$(setting '.workbench_sources.typescript')"
-CLI="$(setting '.lanes["plan/claude"].cli')"
+CLI="$(setting '.lanes["api-key/claude"].cli')"
+[ -n "$CLI" ] || CLI="$(setting '.lanes["plan/claude"].cli')"
 
 # Node: the pinned tarball, from the settings' copy or nodejs.org (the project's own server), checked by sha256.
 if [ -z "$NODE_SRC" ]; then

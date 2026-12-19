@@ -78,8 +78,8 @@ impl Drop for Fake {
     }
 }
 
-/// The pinned Codex CLI to test with (BB_CODEX_CLI, or the settings' lanes["api-key/codex"].cli or lanes["plan/codex"].cli,
-/// one binary for both lanes), or None (the test is skipped and says why).
+/// The pinned Codex CLI to test with (BB_CODEX_CLI, or the settings' lanes["api-key/codex"].cli), or None
+/// (the test is skipped and says why).
 fn codex_cli() -> Option<PathBuf> {
     let from_settings = || -> Option<PathBuf> {
         let v: Value = serde_json::from_str(&std::fs::read_to_string(repo().join("battlebench.local.json")).ok()?).ok()?;
@@ -326,7 +326,7 @@ fn play_with(name: &str, a: &Side, b: &Side, o: &Opts) -> Option<Dry> {
     };
     let codex = if a.lane == "api-key/codex" || b.lane == "api-key/codex" {
         let Some(c) = codex_cli() else {
-            eprintln!("no Codex CLI (BB_CODEX_CLI, or lanes[\"api-key/codex\"].cli or lanes[\"plan/codex\"].cli in battlebench.local.json): skipped");
+            eprintln!("no Codex CLI (BB_CODEX_CLI or lanes[\"api-key/codex\"].cli in battlebench.local.json): skipped");
             return None;
         };
         Some(c)

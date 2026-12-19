@@ -1,10 +1,10 @@
 //! The Claude lanes end to end: the real Claude Code CLI in the model's box, through the lane's proxy, against a FAKE
 //! Anthropic upstream (lanes/lib/test/fake-anthropic.js, on a unix socket). No model is called, no network is used, and
 //! the login is a random test secret in a test folder. One match each (a build, round 1, a break, round 2, against
-//! `house:still`): plan/claude with its token from a file, plan/claude with it from the environment, and api-key/claude
-//! (whose build is cut at its time limit, so the lane's SIGINT to claude in the box runs too; its match folder is deep
-//! in the file system, so the proxy's socket goes in a short temp folder). One more api-key match has no socket path
-//! that fits, and its lane fails at once with the reason.
+//! `house:still`): api-key/claude, and two plan/claude cases (a private lane, not in this copy: they skip here).
+//! The api-key/claude build is cut at its time limit, so the lane's SIGINT to claude in the box runs too; its match
+//! folder is deep in the file system, so the proxy's socket goes in a short temp folder. One more api-key match has no
+//! socket path that fits, and its lane fails at once with the reason.
 //!
 //! Each asserts: every request reached the upstream with the test login (authOk) and the lane's own scheme, at the
 //! effort asked, with exactly the lane's tools, and with no attribution reminder from the CLI (the side's settings turn
@@ -13,8 +13,9 @@
 //! secret (or its base64) is in no file of the test folder (the match folder, its records and logs, the fake's log)
 //! and not in the runner's output.
 //!
-//! The CLI comes from BB_CLAUDE_CLI, else the local settings' lanes["plan/claude"].cli. Without a CLI, node or bwrap
-//! the tests say so and pass without running (the lane's pinned sha256 is checked by the lane itself).
+//! The CLI comes from BB_CLAUDE_CLI, else the settings' lanes["api-key/claude"].cli (a private lane's own setting is the
+//! last fallback). Without a CLI, node or bwrap the tests say so and pass without running (the lane's pinned sha256 is
+//! checked by the lane itself).
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -42,7 +43,7 @@ fn expand(s: &str) -> PathBuf {
 fn cli() -> Option<PathBuf> {
     let from_settings = || -> Option<PathBuf> {
         let v: Value = serde_json::from_str(&std::fs::read_to_string(repo().join("battlebench.local.json")).ok()?).ok()?;
-        v.pointer("/lanes/plan~1claude/cli").and_then(Value::as_str).map(expand)
+        ["/lanes/api-key~1claude/cli", "/lanes/plan~1claude/cli"].iter().find_map(|k| v.pointer(k).and_then(Value::as_str)).map(expand)
     };
     let p = std::env::var_os("BB_CLAUDE_CLI").map(PathBuf::from).or_else(from_settings)?;
     p.is_file().then_some(p)
@@ -144,7 +145,7 @@ const DEEP: &str = "a-match-folder-deep-in-the-file-system-so-its-lane-socket-pa
 /// per main request in order (byCall).
 fn play(name: &str, login: Login, steps: Value, case: Case) -> Option<(Run, String)> {
     let Some(cli) = cli() else {
-        eprintln!("no Claude Code CLI (BB_CLAUDE_CLI or lanes[\"plan/claude\"].cli in battlebench.local.json): skipped");
+        eprintln!("no Claude Code CLI (BB_CLAUDE_CLI or lanes[\"api-key/claude\"].cli in battlebench.local.json): skipped");
         return None;
     };
     if !have("node") || !have("bwrap") {
@@ -153,7 +154,7 @@ fn play(name: &str, login: Login, steps: Value, case: Case) -> Option<(Run, Stri
     }
     let lane = if matches!(login, Login::ApiKey) { "api-key/claude" } else { "plan/claude" };
     if !repo().join("lanes").join(lane).is_dir() || (case.plan_hook.is_some() && !repo().join("lanes/plan/hook").is_dir()) {
-        eprintln!("lanes/{lane} (or the plan hook) is not in this copy (plan lanes are private): skipped");
+        eprintln!("lanes/{lane} is not in this copy (a private lane): skipped");
         return None;
     }
     let dir = repo().join("target/test-claude-lane").join(name);

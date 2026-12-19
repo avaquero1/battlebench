@@ -19,13 +19,13 @@
 //                                                          as response.incomplete with that reason
 //   a tool, patch, js or text step may add "encrypted": "..." (a reasoning item with that encrypted content comes first)
 //   any step may add "delayMs", "usage": {...}, "reasoning": N (reasoning tokens), "model": "…" (the model the response
-//   reports), "window": true (a plan's usage window: the first time, the fake meter's window empties and the answer is
-//   the 429 the ChatGPT backend gives, `usage_limit_reached`; while the meter has nothing left it stays so, and the
+//   reports), "window": true (a usage window, as a private lane's: the first time, the fake meter's window empties and the
+//   answer is a 429 with the error type `usage_limit_reached`; while the meter has nothing left it stays so, and the
 //   step isn't used up; once the test refills the meter (meterFile "left"), the step is answered).
 // Codex's compaction request (its last input is Codex's compaction prompt) is answered with script.summary, never a step,
 // and logged with compaction: true; script.compactionUsage is its usage.
 // script.byCall (with perModel): the step is the number of main requests so far (one count per model).
-// GET <script.meterPath || /backend-api/wham/usage> answers the plan's meter from meterFile ("left": percent left of the
+// GET <script.meterPath> (a default path is in the code) answers the usage meter from meterFile ("left": percent left of the
 // 5-hour window, 100 when unset; "weekLeft").
 // "tokensPerChar": K (script level): each request's input tokens are its body's length times K (no cache), so the context grows with the conversation.
 // With "logBodies": true in the script, each request's log line also has its `body` (the whole request, to read what a harness sends).
