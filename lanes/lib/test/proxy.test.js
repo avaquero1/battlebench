@@ -341,7 +341,7 @@ test('proxy: more connections or pending requests than the caps are refused, not
 test('proxy: an output cap that is not a positive whole number is a 400, and reserves nothing', async () => {
     const fake = await startFake('p-cap8', { steps: [{ text: 'ok' }], byCall: true });
     const px = await startProxy('p-cap8', fake, { usd: 0.003 });
-    for (const cap of [-1e12, -1, 1.5, 'lots', [8000], { n: 1 }, true, 1e300]) {
+    for (const cap of [-1e12, -1, 0, false, '', 1.5, 'lots', [8000], { n: 1 }, true, 1e300]) {
         const r = await call(px.sock, msg({ max_tokens: cap }));
         assert.strictEqual(r.status, 400, `${JSON.stringify(cap)}`);
         assert.match(r.body, /max_tokens/);
@@ -400,6 +400,14 @@ test('neutral lanes: BB_CLAUDE_UPSTREAM sets the Messages protocol\'s upstream o
     // the Messages protocol takes the Claude variable (also when the lane names none), the Responses protocol the OpenAI one,
     // and a variable of the other protocol is ignored: the settings, then the lane's file, decide
     assert.deepStrictEqual(JSON.parse(r.stdout), ['unix:/claude', 'unix:/claude', 'unix:/openai', 'https://from-settings', 'https://from-lane']);
+});
+
+test('proxy: the zero, false and empty output caps are refused like a negative one, in both protocols', () => {
+    for (const [name, field] of [['anthropic', 'max_tokens'], ['responses', 'max_output_tokens']]) {
+        const why = (v) => proxy.badCap(proxy.PROTOCOLS[name].describe({ [field]: v }).maxTokens);
+        for (const bad of [0, false, '', -1, 1.5, 'lots', [8000], true]) assert.ok(why(bad), `${name}: ${JSON.stringify(bad)} is refused`);
+        for (const ok of [undefined, null, 1, 8000]) assert.strictEqual(why(ok), null, `${name}: ${JSON.stringify(ok)} is allowed`);
+    }
 });
 
 test('after the tests: the test login is in no file the proxies or the fake wrote', () => {
