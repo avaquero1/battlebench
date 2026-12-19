@@ -479,6 +479,18 @@ mod tests {
         assert!(walk_tree(&b, "work/sub/linked", 100, &mut |_| ()).unwrap_err().contains("symbolic link"), "a linked start is refused");
     }
 
+    /// Whether this user is held to a folder's mode: root lists a folder of mode 0300 and opens one of mode 0000, so a test of
+    /// a folder the walk can't read has nothing to show when it runs as root (a stranger's container).
+    fn modes_hold(b: &Path) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        let d = b.join("modes-probe");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let held = std::fs::read_dir(&d).is_err();
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+        held
+    }
+
     #[test]
     fn the_tree_walk_says_what_it_could_not_read() {
         use std::os::unix::fs::PermissionsExt;
@@ -490,6 +502,10 @@ mod tests {
         let mut seen = 0;
         assert_eq!(walk_tree(&b, "work", 100, &mut |_| seen += 1).unwrap(), 0, "a complete walk reads everything");
         assert_eq!(seen, 4);
+        if !modes_hold(&b) {
+            eprintln!("the_tree_walk_says_what_it_could_not_read: the rest is skipped, this user can list a folder of mode 0300 (it is root)");
+            return;
+        }
         // mode 0300: the owner can write into it and can't list it (a side can do this to its own folder)
         std::fs::set_permissions(b.join("work/hide"), std::fs::Permissions::from_mode(0o300)).unwrap();
         let mut seen = 0;

@@ -326,12 +326,27 @@ pub fn replay_match(dir: &Path) -> Result<Vec<Group>, String> {
         let house = m["sides"][name]["kind"] == "house";
         // a path's actual sha256, read once
         let mut read: Vec<(&str, Result<String, String>)> = vec![];
+        // the runner writes one entry per round played and side: each names a round that was played, once
+        let mut named: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
         for e in res["sides"][name]["scripts"].as_array().into_iter().flatten() {
             let (Some(p), Some(sha)) = (e["script"].as_str(), e["sha256"].as_str()) else {
                 facts.push((format!("side {name}: a script in result.json with no path or sha256: {e}"), false));
                 continue;
             };
-            let round = e["round"].as_u64();
+            // a number that does not fit a round number is no round (it must not wrap to one)
+            let round = e["round"].as_u64().and_then(|k| u32::try_from(k).ok());
+            match round {
+                Some(k) if (1..=entries.len() as u32).contains(&k) => {
+                    if !named.insert(k) {
+                        facts.push((format!("side {name}: result.json names round {k} twice ({p})"), false));
+                        continue;
+                    }
+                }
+                _ => {
+                    facts.push((format!("side {name}: {p} names round {}, which is not a round that was played", e["round"]), false));
+                    continue;
+                }
+            }
             if p.starts_with("house:") {
                 // a house bot has no file to read: its entry is tied to the script that played the round (the copy in
                 // the round's battle folders, which the battle's own check ties to the hash its record names)
@@ -339,10 +354,15 @@ pub fn replay_match(dir: &Path) -> Result<Vec<Group>, String> {
                     facts.push((format!("side {name}: {p} in result.json, but match.json says the side is not a house bot"), false));
                     continue;
                 }
-                let have = round.and_then(|k| script_of.get(&(x, k as u32))).and_then(|s| s.as_deref());
+                // the bot match.json names for the side
+                if let Some(bot) = m["sides"][name]["bot"].as_str().filter(|bot| p != format!("house:{bot}")) {
+                    facts.push((format!("side {name}: {p} in result.json, but match.json says the side is house:{bot}"), false));
+                    continue;
+                }
+                let have = round.and_then(|k| script_of.get(&(x, k))).and_then(|s| s.as_deref());
                 match have {
                     Some(have) => same(&mut facts, format!("side {name}: {p} in round {}: the sha256 result.json gives it", round.unwrap_or(0)), &json!(have), &json!(sha)),
-                    None => facts.push((format!("side {name}: {p} names round {round:?}, which is not a round that was played"), false)),
+                    None => facts.push((format!("side {name}: {p} names round {}, which has no script to compare", round.unwrap_or(0)), false)),
                 }
                 continue;
             }

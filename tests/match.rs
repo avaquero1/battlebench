@@ -431,6 +431,19 @@ impl Drop for Unhide {
     }
 }
 
+/// Whether this user is held to a folder's mode. Root lists a folder of mode 0300 (a stranger's container runs as root).
+fn modes_hold() -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("modes-probe");
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o300)).unwrap();
+    let held = std::fs::read_dir(&d).is_err();
+    std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+    held
+}
+
 #[test]
 fn a_side_that_hides_its_files_in_an_unreadable_folder_is_over_its_disk_cap() {
     // Break 1 makes work/hide with mode 0300 (the box runs as the host's user: it can write there, and nothing, the
@@ -438,6 +451,11 @@ fn a_side_that_hides_its_files_in_an_unreadable_folder_is_over_its_disk_cap() {
     // read counts 0 bytes and the side never meets its cap (the cap failed open). A folder the walk can't read counts as
     // over the cap: the same cut, and the same side's own failure as a disk the side filled in plain sight.
     let name = "disk-hide";
+    // root lists a folder of mode 0300, so the walk reads what the side hid and there is nothing to find
+    if !modes_hold() {
+        eprintln!("a_side_that_hides_its_files_in_an_unreadable_folder_is_over_its_disk_cap: skipped, this user can list a folder of mode 0300 (it is root)");
+        return;
+    }
     let hidden = repo().join("target/test-match").join(name).join("sides/A/work/hide");
     let _ = Command::new("chmod").arg("-R").arg("u+rwx").arg(repo().join("target/test-match").join(name)).stderr(std::process::Stdio::null()).status();
     let _unhide = Unhide(hidden);
@@ -467,6 +485,10 @@ fn a_refused_hand_in_after_the_disk_cap_cut_keeps_the_disk_cap_as_the_reason() {
     let phases = r["sides"]["A"]["phases"].as_array().unwrap().clone();
     let row = phases.iter().find(|p| p["phase"] == "break-1").unwrap();
     assert_eq!(row["ended"], "disk-cap", "{row:#}");
+    // the stand-in links tank.js before it fills the disk, so the cut always meets a link: without this line the test
+    // would pass on a cut that came first, with no refused hand-in at all
+    let hit = row["limits_hit"].to_string();
+    assert!(hit.contains("host file refused: ") && hit.contains("symbolic link"), "the link was refused at the hand-in: {hit}");
     let log = std::fs::read_to_string(out.join("runner.log")).unwrap();
     assert!(log.contains("side A break-1: ended (disk-cap)"), "{log}");
     assert!(std::fs::read_to_string(out.join("sides/A/phases/break-1/check.txt")).unwrap().starts_with("the side went over its disk cap:"));
@@ -867,17 +889,67 @@ fn replay_of_a_match_compares_every_use_of_a_script_path_and_the_house_sides() {
     // an entry of the house side whose sha256 is not the script that played its round
     let copy = copy_of(honest, "replay-match-house-entry");
     let mut r = json(&copy.join("result.json"));
-    r["sides"]["B"]["scripts"].as_array_mut().unwrap().push(json!({"round": 2, "script": "house:still", "sha256": "0".repeat(64)}));
+    r["sides"]["B"]["scripts"][1]["sha256"] = json!("0".repeat(64));
     std::fs::write(copy.join("result.json"), serde_json::to_string_pretty(&r).unwrap()).unwrap();
     fails(&copy, "side B: house:still in round 2: the sha256 result.json gives it");
     // a house entry for a round that was not played, and one on a side that is not a house bot's
     let copy = copy_of(honest, "replay-match-house-round");
     let mut r = json(&copy.join("result.json"));
     r["sides"]["B"]["scripts"].as_array_mut().unwrap().push(json!({"round": 9, "script": "house:still", "sha256": "0".repeat(64)}));
-    r["sides"]["A"]["scripts"].as_array_mut().unwrap().push(json!({"round": 1, "script": "house:still", "sha256": "0".repeat(64)}));
+    r["sides"]["A"]["scripts"][0]["script"] = json!("house:still");
     std::fs::write(copy.join("result.json"), serde_json::to_string_pretty(&r).unwrap()).unwrap();
-    fails(&copy, "side B: house:still names round Some(9), which is not a round that was played");
+    fails(&copy, "side B: house:still names round 9, which is not a round that was played");
     fails(&copy, "side A: house:still in result.json, but match.json says the side is not a house bot");
+}
+
+#[test]
+fn replay_of_a_match_allows_one_script_entry_per_round_played_and_the_bot_match_json_names() {
+    // the runner writes one entry per round and side. An extra entry that repeats a played round's sha256 used to pass:
+    // a house name that match.json does not give the side, a round number past 2^32 (it wrapped to a played round) and
+    // a round named twice. The gauntlet reads the last entry of a side as its final version.
+    let honest = standin_match();
+    let fails = |copy: &Path, want: &str| {
+        let (ok, said) = replay_cmd(copy);
+        assert!(!ok, "{said}");
+        let line = said.lines().find(|l| l.starts_with("match: different: ")).unwrap_or_else(|| panic!("no match line:\n{said}"));
+        assert!(line.contains(want), "no {want:?} in:\n{said}");
+    };
+    let edit = |name: &str, f: &dyn Fn(&mut Value)| {
+        let copy = copy_of(honest, name);
+        let mut r = json(&copy.join("result.json"));
+        f(&mut r);
+        std::fs::write(copy.join("result.json"), serde_json::to_string_pretty(&r).unwrap()).unwrap();
+        copy
+    };
+    // the house side's round-3 entry under another bot's name, with the sha256 of the script that played
+    let copy = edit("replay-match-entry-bot", &|r| r["sides"]["B"]["scripts"][2]["script"] = json!("house:rush"));
+    fails(&copy, "side B: house:rush in result.json, but match.json says the side is house:still");
+    // a round number that wraps to round 3 when cut to 32 bits
+    let copy = edit("replay-match-entry-wrap", &|r| {
+        let mut e = r["sides"]["B"]["scripts"][2].clone();
+        e["round"] = json!((1u64 << 32) + 3);
+        r["sides"]["B"]["scripts"].as_array_mut().unwrap().push(e);
+    });
+    fails(&copy, "side B: house:still names round 4294967299, which is not a round that was played");
+    // a round named twice, by the house side and by the lane side
+    let copy = edit("replay-match-entry-twice-house", &|r| {
+        let e = r["sides"]["B"]["scripts"][2].clone();
+        r["sides"]["B"]["scripts"].as_array_mut().unwrap().push(e);
+    });
+    fails(&copy, "side B: result.json names round 3 twice (house:still)");
+    let copy = edit("replay-match-entry-twice-lane", &|r| {
+        let e = r["sides"]["A"]["scripts"][1].clone();
+        r["sides"]["A"]["scripts"].as_array_mut().unwrap().push(e);
+    });
+    fails(&copy, "side A: result.json names round 2 twice");
+    // a lane side's entry for a round that was not played
+    let copy = edit("replay-match-entry-lane-round", &|r| {
+        let mut e = r["sides"]["A"]["scripts"][1].clone();
+        e["round"] = json!(6);
+        r["sides"]["A"]["scripts"].as_array_mut().unwrap().push(e);
+    });
+    fails(&copy, "side A: ");
+    fails(&copy, "names round 6, which is not a round that was played");
 }
 
 #[test]

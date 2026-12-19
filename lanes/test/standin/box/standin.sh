@@ -91,10 +91,11 @@ case "$BB_DO" in
     mkdir -p /work/hide; chmod 0300 /work/hide
     for f in /work/hide/fill-1 /work/hide/fill-2 /work/hide/fill-3; do head -c 30M /dev/zero > "$f"; done
     exec sleep 1000 ;;
-  # over the disk cap, and tank.js a link: the hand-in at the cut refuses it (tests/match.rs)
+  # over the disk cap, and tank.js a link: the hand-in at the cut refuses it (tests/match.rs). The link comes first: a
+  # slow run can be cut while it fills the disk, and the link must be there by then.
   disk-link)
-    for f in /work/fill-1 /work/fill-2 /home/model/fill-3; do head -c 30M /dev/zero > "$f"; done
     rm -f tank.js; ln -s /work/example/tank.js tank.js
+    for f in /work/fill-1 /work/fill-2 /home/model/fill-3; do head -c 30M /dev/zero > "$f"; done
     exec sleep 1000 ;;
   stall) printf '// stalled\n' >> tank.js; exec sleep 1000 ;;
   idle) exec sleep 1000 ;;
