@@ -430,6 +430,33 @@ test('proxy: a string cut to 200 characters never splits a surrogate pair, and a
     px.stop(); fake.stop();
 });
 
+const nap = (ms) => new Promise((r) => setTimeout(r, ms));
+
+test('proxy: an upstream stream that is cut while the ledger can\'t be written still ends the client\'s reply', async () => {
+    const fake = await startFake('p-r2', { steps: [{ delayMs: 600, cutStream: true }], byCall: true });
+    const px = await startProxy('p-r2', fake);
+    const led = path.join(px.dir, 'ledger.jsonl');
+    const t0 = Date.now();
+    const ended = new Promise((resolve) => {
+        const data = Buffer.from(JSON.stringify(msg()));
+        const rq = require('http').request({ socketPath: px.sock, method: 'POST', path: '/v1/messages', headers: { 'content-type': 'application/json', 'content-length': data.length } }, (res) => {
+            res.on('data', () => {}); res.on('error', () => {});
+            res.on('close', () => resolve('closed'));
+        });
+        rq.on('error', () => resolve('closed'));
+        setTimeout(() => { rq.destroy(); resolve('still waiting'); }, 3500);
+        rq.end(data);
+    });
+    await nap(300); // forwarded, not answered yet
+    fs.rmSync(led); fs.mkdirSync(led); // every write to the ledger now fails
+    assert.strictEqual(await ended, 'closed', 'the client was left waiting');
+    assert.ok(Date.now() - t0 < 3000, `the reply ended after ${Date.now() - t0} ms`);
+    assert.strictEqual(px.child.exitCode, null, 'the proxy is still up');
+    const log = fs.readFileSync(path.join(px.dir, 'proxy.log'), 'utf8');
+    assert.match(log, /could not handle the request/, 'the failed write is in the log');
+    px.stop(); fake.stop();
+});
+
 test('after the tests: the test login is in no file the proxies or the fake wrote', () => {
     assert.deepStrictEqual(tokenHits(TMP), []);
 });

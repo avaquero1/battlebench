@@ -497,14 +497,18 @@ function main() {
                     ures.on('end', () => { finish(false); res.end(); }); // the ledger line first, then the reply
                     // The upstream's stream is cut (its connection lost, or closed before the reply was whole): the line of what
                     // came, an upstream error (the provider failing, not the model), and the client's reply ended at once.
+                    // The reply is ended even when a line can't be written (the ledger's disk is full): the client must not wait.
                     const cutUp = (why) => guarded(id, p, null, () => {
                         if (done) return;
-                        finish(true);
-                        if (!count && st === 200) {
-                            failedAt = failedAt === null ? t0 : failedAt;
-                            ledger({ type: 'upstream-error', status: st, code: 'stream_cut', what: why });
+                        try {
+                            finish(true);
+                            if (!count && st === 200) {
+                                failedAt = failedAt === null ? t0 : failedAt;
+                                ledger({ type: 'upstream-error', status: st, code: 'stream_cut', what: why });
+                            }
+                        } finally {
+                            if (!res.writableEnded) res.destroy();
                         }
-                        if (!res.writableEnded) res.destroy();
                     });
                     ures.on('error', (e) => cutUp(`the upstream stream failed (${e.code || e.message})`));
                     ures.on('close', () => { if (!ures.complete) cutUp('the upstream stream ended before its reply was whole'); });
@@ -512,11 +516,15 @@ function main() {
                     if (flights.has(id)) flights.get(id).cut = () => finish(true);
                 });
                 ureq.on('error', (e) => {
-                    if (!done) { done = true; flights.delete(id); }
-                    if (!count) { failedAt = failedAt === null ? t0 : failedAt; ledger({ type: 'upstream-error', status: 0, what: e.code || 'connect' }); }
-                    logLine(Object.assign(base, { status: 502, why: `upstream: ${e.code || e.message}` }));
-                    if (!res.headersSent) refuse(res, 502, 'api_error', `upstream unreachable (${e.code || 'error'})`);
-                    else res.destroy();
+                    // a ledger or log that can't be written must not leave the client waiting, or stop the proxy
+                    try {
+                        if (!done) { done = true; flights.delete(id); }
+                        if (!count) { failedAt = failedAt === null ? t0 : failedAt; ledger({ type: 'upstream-error', status: 0, what: e.code || 'connect' }); }
+                        logLine(Object.assign(base, { status: 502, why: `upstream: ${e.code || e.message}` }));
+                    } catch (err) { /* the reply below is the same */ } finally {
+                        if (!res.headersSent) refuse(res, 502, 'api_error', `upstream unreachable (${e.code || 'error'})`);
+                        else res.destroy();
+                    }
                 });
                 ureq.end(raw);
             };
