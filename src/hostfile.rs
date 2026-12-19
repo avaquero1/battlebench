@@ -293,24 +293,49 @@ pub fn copy_tree_into(from: &Path, base: &Path, rel: impl AsRef<Path>) -> Result
 /// following a link), at most `max` entries. Each folder is opened by name inside the folder opened before it
 /// (`/proc/self/fd/<parent>/<name>`, with `O_NOFOLLOW`), so a folder the side swaps for a link while the walk runs is
 /// not entered: the walk never leaves `base/rel`, even while the box runs.
-pub fn walk_tree(base: &Path, rel: impl AsRef<Path>, max: u32, each: &mut dyn FnMut(&Metadata)) -> Result<(), String> {
+/// Gives how many things the walk could not read: a folder it could not open or list, an entry it could not stat (a
+/// side can make a folder of mode 0300, which can be written to and not listed). Those entries are missing from what
+/// `each` saw, so a count of 0 is what says the walk was complete. An entry that went away or was swapped for a file or
+/// a link while the walk ran is not one of them: it holds nothing the walk would have entered.
+pub fn walk_tree(base: &Path, rel: impl AsRef<Path>, max: u32, each: &mut dyn FnMut(&Metadata)) -> Result<u32, String> {
     use std::os::unix::io::AsRawFd;
     fn open_dir(p: &Path) -> io::Result<File> {
         OpenOptions::new().read(true).custom_flags(O_NOFOLLOW | O_DIRECTORY | O_NONBLOCK).open(p)
     }
-    fn walk(d: &File, n: &mut u32, max: u32, each: &mut dyn FnMut(&Metadata)) {
+    /// ENOENT ENOTDIR ELOOP: what a racing side leaves behind, not a folder that can't be read.
+    fn gone(e: &io::Error) -> bool {
+        e.raw_os_error().is_some_and(|n| [2, 20, 40].contains(&n))
+    }
+    fn walk(d: &File, n: &mut u32, unread: &mut u32, max: u32, each: &mut dyn FnMut(&Metadata)) {
         let at = PathBuf::from(format!("/proc/self/fd/{}", d.as_raw_fd()));
-        let Ok(rd) = std::fs::read_dir(&at) else { return };
-        for e in rd.flatten() {
+        let rd = match std::fs::read_dir(&at) {
+            Ok(rd) => rd,
+            Err(_) => {
+                *unread += 1;
+                return;
+            }
+        };
+        for e in rd {
+            let Ok(e) = e else {
+                *unread += 1;
+                continue;
+            };
             *n += 1;
             if *n > max {
                 return;
             }
-            let Ok(m) = e.metadata() else { continue };
+            let m = match e.metadata() {
+                Ok(m) => m,
+                Err(e) => {
+                    *unread += u32::from(!gone(&e));
+                    continue;
+                }
+            };
             each(&m);
             if m.is_dir() {
-                if let Ok(sub) = open_dir(&at.join(e.file_name())) {
-                    walk(&sub, n, max, each);
+                match open_dir(&at.join(e.file_name())) {
+                    Ok(sub) => walk(&sub, n, unread, max, each),
+                    Err(e) => *unread += u32::from(!gone(&e)),
                 }
             }
         }
@@ -319,9 +344,9 @@ pub fn walk_tree(base: &Path, rel: impl AsRef<Path>, max: u32, each: &mut dyn Fn
     let p = host_dir(base, rel)?;
     let d = open_dir(&p).map_err(|e| io_err(rel, &e))?;
     opened_here(&d, base, rel)?;
-    let mut n = 0;
-    walk(&d, &mut n, max, each);
-    Ok(())
+    let (mut n, mut unread) = (0, 0);
+    walk(&d, &mut n, &mut unread, max, each);
+    Ok(unread)
 }
 
 /// Removes every regular file of `min_bytes` or more on disk (allocated blocks) in the tree `base/rel`, looking at no more
@@ -452,6 +477,31 @@ mod tests {
         walk_tree(&b, "work", 2, &mut |_| n += 1).unwrap();
         assert_eq!(n, 2, "at most max entries");
         assert!(walk_tree(&b, "work/sub/linked", 100, &mut |_| ()).unwrap_err().contains("symbolic link"), "a linked start is refused");
+    }
+
+    #[test]
+    fn the_tree_walk_says_what_it_could_not_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let b = tmp("walk-unread");
+        std::fs::create_dir_all(b.join("work/hide")).unwrap();
+        std::fs::create_dir_all(b.join("work/open")).unwrap();
+        std::fs::write(b.join("work/open/a"), "12345").unwrap();
+        std::fs::write(b.join("work/hide/big"), "1234567").unwrap();
+        let mut seen = 0;
+        assert_eq!(walk_tree(&b, "work", 100, &mut |_| seen += 1).unwrap(), 0, "a complete walk reads everything");
+        assert_eq!(seen, 4);
+        // mode 0300: the owner can write into it and can't list it (a side can do this to its own folder)
+        std::fs::set_permissions(b.join("work/hide"), std::fs::Permissions::from_mode(0o300)).unwrap();
+        let mut seen = 0;
+        let unread = walk_tree(&b, "work", 100, &mut |_| seen += 1);
+        std::fs::set_permissions(b.join("work/hide"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(unread.unwrap(), 1, "the folder it could not list is counted");
+        assert_eq!(seen, 3, "and what it holds is not seen: hide, open, open/a");
+        // the start itself unreadable: the walk can't begin, which is an error
+        std::fs::set_permissions(b.join("work"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        let r = walk_tree(&b, "work", 100, &mut |_| ());
+        std::fs::set_permissions(b.join("work"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(r.is_err(), "a start that can't be opened is an error");
     }
 
     #[test]

@@ -371,6 +371,12 @@ impl Cut {
     }
 }
 
+/// A turn's lane has exited: its clock stops, at the SIGINT of a pause or a hold and else now.
+fn stop_clock(t: &mut Turn, cut: Option<&Cut>) {
+    let pause_at = cut.filter(|c| c.stops_clock()).map(|c| c.at);
+    t.used_s += t.launched.take().map(|l| pause_at.map_or(l.elapsed(), |p| p.saturating_duration_since(l)).as_secs_f64()).unwrap_or(0.0);
+}
+
 /// The match held by a cap of the host's (design 5.6, rule 3: our limit, not the model's). Every turn of the phase
 /// waits with its clock stopped; the hook's `hold` answer says when the match goes on.
 struct Hold {
@@ -914,19 +920,27 @@ impl Runner {
 
     /// What the side's home/ and work/ hold on disk together (allocated blocks: a sparse file counts what it holds),
     /// when it is over the side's disk cap: in words, else None. A walk that meets DISK_WALK_MAX entries is over too
-    /// (what is past them can't be counted). The walk follows no link out of the side's folder.
+    /// (what is past them can't be counted), and so is one that couldn't read a folder (a side can make a folder it
+    /// writes to and nothing lists, mode 0300): what is in it can't be counted either, so the cap fails closed. The
+    /// walk follows no link out of the side's folder.
     fn over_disk(&self, slot: usize) -> Option<String> {
         use std::os::unix::fs::MetadataExt;
-        let (mut bytes, mut n) = (0u64, 0u32);
+        let (mut bytes, mut n, mut unread) = (0u64, 0u32, 0u32);
         for sub in ["home", "work"] {
-            let _ = hostfile::walk_tree(&self.sides[slot].dir, sub, DISK_WALK_MAX, &mut |m| {
+            match hostfile::walk_tree(&self.sides[slot].dir, sub, DISK_WALK_MAX, &mut |m| {
                 n += 1;
                 bytes = bytes.saturating_add(m.blocks().saturating_mul(512));
-            });
+            }) {
+                Ok(k) => unread += k,
+                // a folder that isn't there holds nothing; one that is there and can't be opened can't be counted
+                Err(_) => unread += u32::from(std::fs::symlink_metadata(self.sides[slot].dir.join(sub)).is_ok()),
+            }
         }
         let cap = self.disk_bytes();
         if n >= DISK_WALK_MAX {
             Some(format!("home/ and work/ hold {DISK_WALK_MAX} files and folders or more, past what the disk cap can count"))
+        } else if unread > 0 {
+            Some(format!("{unread} folder{} in home/ and work/ can't be read, so what {} hold can't be counted against the side's disk cap of {cap} bytes", if unread == 1 { "" } else { "s" }, if unread == 1 { "it" } else { "they" }))
         } else if bytes > cap {
             Some(format!("home/ and work/ hold {bytes} bytes, over the side's disk cap of {cap} bytes"))
         } else {
@@ -1003,6 +1017,12 @@ impl Runner {
         })
     }
 
+    /// The turn's money and requests from its phase's whole ledger, as it is now.
+    fn sum_turn(&self, t: &mut Turn) {
+        let tp = self.sides[t.slot].lane.as_ref().and_then(|l| l.test_price().cloned());
+        t.sum = sum_ledger(&std::fs::read_to_string(self.ledger_of(t)).unwrap_or_default(), &self.prices, tp.as_ref());
+    }
+
     /// One look at a running turn. Returns true when the turn is finished.
     fn poll(&mut self, t: &mut Turn) -> Result<bool, String> {
         if t.done {
@@ -1026,8 +1046,7 @@ impl Runner {
             let code = st.code().unwrap_or(128);
             let cut = t.cut.take();
             // a pause stops the clock when the runner pauses, not when the lane has finished stopping
-            let pause_at = cut.as_ref().filter(|c| c.stops_clock()).map(|c| c.at);
-            t.used_s += t.launched.take().map(|l| pause_at.map_or(l.elapsed(), |p| p.saturating_duration_since(l)).as_secs_f64()).unwrap_or(0.0);
+            stop_clock(t, cut.as_ref());
             t.child = None;
             let infra = t.sum.infra.len() > t.infra_seen;
             self.log(&format!("side {} {}: lane exited {code}{}", SIDE_NAMES[t.slot], t.phase, cut.as_ref().map(|c| format!(" after the cut ({})", c.why)).unwrap_or_default()));
@@ -1218,8 +1237,7 @@ impl Runner {
             t.pause_follow = false;
             self.log(&format!("side {} {}: resumed after a pause ({why}, {:.1} s)", SIDE_NAMES[t.slot], t.phase, since.elapsed().as_secs_f64()));
             // a plan limit its lane wrote while it was being stopped was this pause's or hold's, not a new one
-            let tp = self.sides[t.slot].lane.as_ref().and_then(|l| l.test_price().cloned());
-            t.sum = sum_ledger(&std::fs::read_to_string(self.ledger_of(t)).unwrap_or_default(), &self.prices, tp.as_ref());
+            self.sum_turn(t);
             t.plan_limit_seen = t.sum.plan_limits;
             // a turn held before its first launch starts with its own message
             if t.launches > 0 {
@@ -1234,8 +1252,10 @@ impl Runner {
     /// A turn's lane has ended: the load check, and the retry when it fails (design 4.7).
     fn finish(&mut self, t: &mut Turn) -> Result<bool, String> {
         let refused_file = t.limits_hit.iter().find_map(|l| l.strip_prefix(HOST_FILE_REFUSED).map(String::from));
-        if refused_file.is_some() && t.ended.as_deref() != Some("void") {
-            // the side's own failure, like a build with no tank.js: the match is unrated and the other side completed
+        if refused_file.is_some() && !matches!(t.ended.as_deref(), Some("void" | HOME_REFUSED | DISK_CAP)) {
+            // the side's own failure, like a build with no tank.js: the match is unrated and the other side completed.
+            // A turn that ended for the disk cap or a refused write into home/ keeps that reason: the refused hand-in is
+            // the cut's own copy of a tank.js the side left as a link, and the first reason is the one that counts.
             t.ended = Some("bad-file".into());
         }
         let res = match &t.handed_in {
@@ -1247,10 +1267,7 @@ impl Runner {
             None => (false, refused_file.as_deref().map_or("there is no tank.js".to_string(), |r| format!("tank.js was not taken: {r}"))),
         };
         self.log(&format!("side {} {}{}: ended ({}); load check {}", SIDE_NAMES[t.slot], t.phase, if t.kind == Kind::Retry { " retry" } else { "" }, t.ended.as_deref().unwrap_or("?"), if res.0 { "ok" } else { "FAILED" }));
-        let _ = std::fs::write(t.dir.join("check.txt"), &res.1);
-        let row = self.phase_row(t, &res);
-        self.sides[t.slot].phases.push(row.clone());
-        let _ = std::fs::write(t.dir.join("phase.json"), serde_json::to_string_pretty(&row).unwrap() + "\n");
+        let row = self.write_row(t, &res);
         self.hook("event", &json!({"event": "phase-end", "match": self.id, "side": SIDE_NAMES[t.slot], "row": row}));
         match t.kind {
             Kind::Main => t.check = Some(res.clone()),
@@ -1283,6 +1300,15 @@ impl Runner {
         }
         t.done = true;
         Ok(true)
+    }
+
+    /// Writes the turn's check.txt and phase.json and adds its row to the side's phases (what result.json sums).
+    fn write_row(&mut self, t: &Turn, res: &(bool, String)) -> Value {
+        let _ = std::fs::write(t.dir.join("check.txt"), &res.1);
+        let row = self.phase_row(t, res);
+        self.sides[t.slot].phases.push(row.clone());
+        let _ = std::fs::write(t.dir.join("phase.json"), serde_json::to_string_pretty(&row).unwrap() + "\n");
+        row
     }
 
     fn phase_row(&self, t: &Turn, check: &(bool, String)) -> Value {
@@ -1330,10 +1356,27 @@ impl Runner {
         }
     }
 
-    /// Runs the turns of one phase for every model side, at the same time, until all are done.
+    /// Runs the turns of one phase for every model side, at the same time, until all are done. However the phase ends
+    /// early, a stop or an error of the runner's own (a launch that fails while the other side's lane runs, a write that
+    /// fails), no lane is left running: the lanes are cut and reaped before the error goes up.
     fn run_turns(&mut self, mut turns: Vec<Turn>) -> Result<Vec<Turn>, String> {
+        match self.drive_turns(&mut turns) {
+            Ok(()) => Ok(turns),
+            Err(e) => {
+                if stop_asked().is_none_or(|sig| e != stop_error(sig)) {
+                    self.log(&format!("the runner failed: {e}: cutting every running lane"));
+                    self.reap_turns(&mut turns, "error");
+                } else {
+                    self.reap_turns(&mut turns, "stop");
+                }
+                Err(e)
+            }
+        }
+    }
+
+    fn drive_turns(&mut self, turns: &mut [Turn]) -> Result<(), String> {
         // a cap of the host's that is already due holds the phase before any lane starts
-        self.meter(&mut turns, true)?;
+        self.meter(turns, true)?;
         for t in turns.iter_mut() {
             if stop_asked().is_none() && t.paused.is_none() {
                 self.launch(t)?;
@@ -1342,7 +1385,7 @@ impl Runner {
         self.meter_at = Instant::now();
         loop {
             if let Some(sig) = stop_asked() {
-                self.stop_turns(&mut turns, sig);
+                self.note_stop(turns, sig);
                 return Err(stop_error(sig));
             }
             let mut all = true;
@@ -1352,27 +1395,25 @@ impl Runner {
                 }
             }
             if all {
-                break;
+                return Ok(());
             }
             if let Some((why, reset)) = self.lane_hold.take() {
                 if self.held.is_none() {
-                    self.hold(&mut turns, &why);
+                    self.hold(turns, &why);
                     if let Some(h) = &mut self.held {
                         h.until = Some(reset.unwrap_or(h.since_unix + LANE_HOLD_RETRY_S));
                     }
                 }
             }
-            self.meter(&mut turns, false)?;
-            self.pauses_together(&mut turns)?;
+            self.meter(turns, false)?;
+            self.pauses_together(turns)?;
             std::thread::sleep(Duration::from_millis(200));
         }
-        Ok(turns)
     }
 
-    /// The match was stopped (a signal to the runner): every running lane is cut as a void cuts it (SIGINT, its process
-    /// group killed after `grace_s`), and the runner waits until each has exited. Then the group is killed once more, for
-    /// a process the lane left behind when it exited. The turns are not finished: a stopped match is void.
-    fn stop_turns(&mut self, turns: &mut [Turn], sig: &str) {
+    /// The match was stopped (a signal to the runner): where it stopped and what each side's lane was doing, for
+    /// result.json's `stopped`. The lanes are cut by `reap_turns`.
+    fn note_stop(&mut self, turns: &[Turn], sig: &str) {
         self.log(&format!("{sig} to the runner: the match stops; cutting every running lane"));
         let phase = turns.first().map_or(format!("break-{}", self.phase_no), |t| t.phase.clone());
         let mut lanes = self.lanes_idle();
@@ -1385,6 +1426,12 @@ impl Runner {
             };
         }
         self.stopped_in = Some((phase, lanes));
+    }
+
+    /// The phase ends early (`why`: stop or error): every running lane is cut as a void cuts it (SIGINT, its process
+    /// group killed after `grace_s`), and the runner waits until each has exited. Then the group is killed once more, for
+    /// a process the lane left behind when it exited. The turns are not finished: the match is void.
+    fn reap_turns(&mut self, turns: &mut [Turn], why: &str) {
         let at = Instant::now();
         let mut groups = vec![];
         for t in turns.iter_mut() {
@@ -1392,7 +1439,7 @@ impl Runner {
             groups.push(pid);
             if t.cut.is_none() {
                 Self::signal(pid, "INT", false);
-                self.log(&format!("side {} {}: cut (stop): SIGINT to the lane", SIDE_NAMES[t.slot], t.phase));
+                self.log(&format!("side {} {}: cut ({why}): SIGINT to the lane", SIDE_NAMES[t.slot], t.phase));
             }
         }
         let mut killed = false;
@@ -1404,8 +1451,10 @@ impl Runner {
                     Ok(None) => running = true,
                     st => {
                         let code = st.ok().flatten().map(|s| s.code().unwrap_or(128)).unwrap_or(128);
+                        let cut = t.cut.take();
+                        stop_clock(t, cut.as_ref());
                         t.child = None;
-                        self.log(&format!("side {} {}: lane exited {code} after the cut (stop)", SIDE_NAMES[t.slot], t.phase));
+                        self.log(&format!("side {} {}: lane exited {code} after the cut ({why})", SIDE_NAMES[t.slot], t.phase));
                     }
                 }
             }
@@ -1432,6 +1481,28 @@ impl Runner {
         }
         for &pid in &groups {
             Self::signal(pid, "KILL", true);
+        }
+        self.close_turns(turns, if why == "stop" { "stopped" } else { "runner-error" });
+    }
+
+    /// The turns the phase ended on, cut short: each gets its row, `ended` as given, with the money its ledger holds now
+    /// and the time its lane ran, so the match's cost and time, and the season's API credit, count it. A turn that
+    /// finished has its row already, and one whose lane never started spent nothing.
+    fn close_turns(&mut self, turns: &mut [Turn], ended: &str) {
+        for t in turns.iter_mut().filter(|t| !t.done && t.launches > 0) {
+            // a lane that would not exit (reap_turns said so): its clock runs to now
+            stop_clock(t, None);
+            if let Some((since, _, why)) = t.paused.take() {
+                t.paused_s += since.elapsed().as_secs_f64();
+                if why == "hold" {
+                    t.held_s += since.elapsed().as_secs_f64();
+                }
+            }
+            self.sum_turn(t);
+            t.ended = Some(ended.into());
+            let res = (false, format!("the turn was cut short ({ended}) before its lane ended it"));
+            self.log(&format!("side {} {}{}: ended ({ended}) after {:.1} s and ${:.4}", SIDE_NAMES[t.slot], t.phase, if t.kind == Kind::Retry { " retry" } else { "" }, t.used_s, t.sum.spent()));
+            self.write_row(t, &res);
         }
     }
 
@@ -2305,7 +2376,7 @@ const FREE_MIN_BYTES: u64 = 16 << 20;
 /// The signal that asked the runner to stop the match (SIGINT, SIGTERM or SIGHUP), 0 while none came. A lane runs in a
 /// process group of its own, so the runner's signal never reaches it: without this a stopped runner left its lanes
 /// running, able to spend the plan (12-18, cycles.md Stabilize 2 item 7a). The handler only sets the number; the runner
-/// sees it within one poll and stops the match (`stop_turns`).
+/// sees it within one poll and stops the match (`reap_turns`).
 static STOP: AtomicI32 = AtomicI32::new(0);
 const STOP_SIGNALS: [(i32, &str); 3] = [(2, "SIGINT"), (15, "SIGTERM"), (1, "SIGHUP")];
 

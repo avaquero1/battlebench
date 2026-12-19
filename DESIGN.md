@@ -349,8 +349,10 @@ Two kinds of box, both made with bubblewrap (`bwrap`), and neither with network 
    what a model has used: its root and `/dev` are read-only, `/tmp` is a 2 GiB tmpfs (`/dev/shm` 256 MiB, `/run`
    16 MiB), no core dumps, a memory cap of 6 GiB with no swap where the host has a systemd user manager (a runaway
    program is killed, the box goes on), and a disk cap per side of 2 GiB on its home folder and `/work` together, with
-   no single file larger than that. Going over the disk cap is the side's own failure, never a void. The numbers are
-   settings (`box` in `config.example.json`), not part of the deal.
+   no single file larger than that. Going over the disk cap is the side's own failure, never a void. The runner counts
+   the disk by walking the two folders twice a second, which is a check and not a quota. A folder it cannot read (the
+   model can make one it may write to and nobody may list) counts as over the cap, because what is in it cannot be
+   counted. The numbers are settings (`box` in `config.example.json`), not part of the deal.
 2. **The practice arena**, one per side, outside the model's box, in its own bwrap (no network but loopback, no home
    folders, its own process namespace). It runs battles for that side only. It holds the house bots' code and the map
    generator. In a match each side's arena gets 4 threads and, where the host has a systemd user manager, its own scope

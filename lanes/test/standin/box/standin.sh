@@ -85,6 +85,17 @@ case "$BB_DO" in
     [ "$BB_PHASE" = build ] && cp example/tank.js tank.js
     for f in /work/fill-1 /work/fill-2 /home/model/fill-3; do head -c 30M /dev/zero > "$f"; done
     [ "$BB_DO" = disk-fill ] && exec sleep 1000 ;;
+  # the same 90 MiB in a folder the side made unreadable (mode 0300: it can write there, nothing can list it), so the
+  # host's walk of work/ can't count it (tests/match.rs)
+  disk-hide)
+    mkdir -p /work/hide; chmod 0300 /work/hide
+    for f in /work/hide/fill-1 /work/hide/fill-2 /work/hide/fill-3; do head -c 30M /dev/zero > "$f"; done
+    exec sleep 1000 ;;
+  # over the disk cap, and tank.js a link: the hand-in at the cut refuses it (tests/match.rs)
+  disk-link)
+    for f in /work/fill-1 /work/fill-2 /home/model/fill-3; do head -c 30M /dev/zero > "$f"; done
+    rm -f tank.js; ln -s /work/example/tank.js tank.js
+    exec sleep 1000 ;;
   stall) printf '// stalled\n' >> tank.js; exec sleep 1000 ;;
   idle) exec sleep 1000 ;;
   work) cp example/tank.js tank.js; while :; do budget | head -2 | tail -1; sleep 0.3; done ;;

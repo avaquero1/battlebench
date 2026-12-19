@@ -1,0 +1,3 @@
+# disk-link: break 1 goes over the disk cap and leaves tank.js a link, which the hand-in at the cut refuses: the disk cap stays the reason it
+# ended (tests/match.rs)
+break-1 main disk-link
