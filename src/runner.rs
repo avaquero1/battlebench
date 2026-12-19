@@ -494,13 +494,18 @@ pub struct Runner {
     /// has them in result.json (review #2).
     rounds: Vec<Value>,
     score: [u32; 2],
+    /// Where the match was when it was stopped (a signal to the runner): the phase and what each side's lane was doing
+    /// (result.json `stopped`).
+    stopped_in: Option<(String, [&'static str; 2])>,
 }
 
 impl Runner {
     fn log(&mut self, msg: &str) {
         let _ = writeln!(self.log, "{} {msg}", iso_now());
         if std::env::var_os("BB_QUIET").is_none() {
-            eprintln!("{msg}");
+            // not eprintln!, which panics when stderr is gone (a chat that started the runner was restarted): the runner
+            // must go on cutting its lanes
+            let _ = writeln!(std::io::stderr(), "{msg}");
         }
     }
 
@@ -604,7 +609,7 @@ impl Runner {
             });
         }
         let pack_tank = std::fs::read(root.join("pack/tank.js")).map_err(|e| e.to_string())?;
-        Ok(Runner { root, cfg, exe, out, id, deal, prices, prices_file, sides, log, hook, secrets, pack_tank, pauses: 0, meter_at: Instant::now(), held: None, holds: vec![], lane_hold: None, phase_no: 0, rounds: vec![], score: [0, 0] })
+        Ok(Runner { root, cfg, exe, out, id, deal, prices, prices_file, sides, log, hook, secrets, pack_tank, pauses: 0, meter_at: Instant::now(), held: None, holds: vec![], lane_hold: None, phase_no: 0, rounds: vec![], score: [0, 0], stopped_in: None })
     }
 
     fn rel(&self, p: &Path) -> String {
@@ -1287,6 +1292,17 @@ impl Runner {
     /// a process the lane left behind when it exited. The turns are not finished: a stopped match is void.
     fn stop_turns(&mut self, turns: &mut [Turn], sig: &str) {
         self.log(&format!("{sig} to the runner: the match stops; cutting every running lane"));
+        let phase = turns.first().map_or(format!("break-{}", self.phase_no), |t| t.phase.clone());
+        let mut lanes = self.lanes_idle();
+        for t in turns.iter() {
+            lanes[t.slot] = match () {
+                _ if t.child.is_some() => "cut",
+                _ if t.done || t.ended.is_some() => "finished",
+                _ if t.paused.is_some() => "paused",
+                _ => "not started",
+            };
+        }
+        self.stopped_in = Some((phase, lanes));
         let at = Instant::now();
         let mut groups = vec![];
         for t in turns.iter_mut() {
@@ -1335,6 +1351,18 @@ impl Runner {
         for &pid in &groups {
             Self::signal(pid, "KILL", true);
         }
+    }
+
+    /// What each side's lane is doing between phases (no turn runs): `house bot` for a house side, else `not running`.
+    fn lanes_idle(&self) -> [&'static str; 2] {
+        [0, 1].map(|i| if self.sides[i].lane.is_none() { "house bot" } else { "not running" })
+    }
+
+    /// A stop seen between phases (in the battles): no lane runs, so there is nothing to cut. The match stops `phase`.
+    fn stop_between(&mut self, sig: &str, phase: String, words: &str) -> String {
+        self.log(&format!("{sig} to the runner: the match stops {words}"));
+        self.stopped_in = Some((phase, self.lanes_idle()));
+        stop_error(sig)
     }
 
     /// The hook's meter, for plan lanes (a host's usage meter and nightly cap). `hold` (or `cap`, its old name) holds
@@ -1482,8 +1510,7 @@ impl Runner {
     /// `work/rounds/k/summary.md` and `summary.json` (the round from its side). Returns the round's neutral summary.
     fn play_round(&mut self, k: u32, map_seed: u64, seed: u64, score: [u32; 2]) -> Result<(Value, [usize; 2]), String> {
         if let Some(sig) = stop_asked() {
-            self.log(&format!("{sig} to the runner: the match stops before round {k}"));
-            return Err(stop_error(sig));
+            return Err(self.stop_between(sig, format!("round-{k}"), &format!("before round {k}")));
         }
         // side A is west in rounds 1, 3, 5 (design 3.4)
         let west = if k % 2 == 1 { 0 } else { 1 };
@@ -1632,7 +1659,9 @@ impl Runner {
                 v["canary"] = json!(crate::record::CANARY);
                 if let Some(sig) = stopped {
                     // the folder says it was stopped, by whom it can't know: the signal and the time
-                    v["stopped"] = json!({"signal": sig, "at": iso_now()});
+                    // and where the match was: the phase, and each side's lane then (cut, finished, paused, …)
+                    let (phase, lanes) = self.stopped_in.clone().unwrap_or_default();
+                    v["stopped"] = json!({"signal": sig, "at": iso_now(), "phase": phase, "sides": {"A": lanes[0], "B": lanes[1]}});
                 }
                 std::fs::write(self.out.join("result.json"), serde_json::to_string_pretty(&v).unwrap() + "\n").map_err(|e| e.to_string())?;
                 if stopped.is_some() {
@@ -1729,6 +1758,10 @@ impl Runner {
             self.rounds.push(round_entry(k, order, &summary));
             if k == self.deal.rounds {
                 break;
+            }
+            // a stop in the battles of round k: the round is played and kept; the break doesn't start
+            if let Some(sig) = stop_asked() {
+                return Err(self.stop_between(sig, format!("round-{k}"), &format!("after round {k}, before break {k}")));
             }
             // the break after round k
             let next_west = if (k + 1) % 2 == 1 { 0 } else { 1 };
@@ -2173,7 +2206,9 @@ extern "C" {
 }
 
 extern "C" fn on_stop_signal(sig: i32) {
-    STOP.store(sig, Ordering::SeqCst);
+    // the first signal names the stop: a second one (a SIGTERM after a SIGHUP) doesn't change the record, nor skip the
+    // cleanup, which is already under way
+    let _ = STOP.compare_exchange(0, sig, Ordering::SeqCst, Ordering::SeqCst);
 }
 
 /// Sends SIGINT, SIGTERM and SIGHUP to `on_stop_signal` (a child's exec puts them back to the default).
@@ -2190,6 +2225,14 @@ fn catch_stop_signals() {
 fn stop_asked() -> Option<&'static str> {
     let n = STOP.load(Ordering::SeqCst);
     STOP_SIGNALS.iter().find(|s| s.0 == n).map(|s| s.1)
+}
+
+/// The exit code of a stopped match (`battlebench match`): 128 + the signal's number, as a shell gives a job a signal
+/// ended (130 SIGINT, 143 SIGTERM, 129 SIGHUP), but after every lane was cut and has exited. Not 0 (a match that ran to
+/// its end, a void one too), nor 1 (a refused or failed run). None when `err` is not a stop.
+pub fn stopped_exit_code(err: &str) -> Option<u8> {
+    let n = STOP.load(Ordering::SeqCst);
+    (n != 0 && err.starts_with("stopped: ")).then_some(128 + n as u8)
 }
 
 /// The runner's error for a stopped match (result.json `error`, and `stopped` beside it).

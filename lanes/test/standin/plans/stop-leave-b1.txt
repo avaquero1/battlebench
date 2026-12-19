@@ -1,0 +1,2 @@
+# Exits on the runner's SIGINT in break 1 and leaves a process in its group (tests/stop.rs, a stop in a break).
+break-1 main leave

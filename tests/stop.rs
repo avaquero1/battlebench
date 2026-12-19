@@ -1,9 +1,14 @@
 //! A stopped match leaves no lane running (cycles.md, Stabilize 2 item 7a). A lane runs in a process group of its own, so
 //! a signal to the runner never reached it: on 12-18 a `kill -INT` to a match's runner left side B's lane (lane.js, its
 //! proxy and bbn) running, re-parented to systemd, still able to spend the plan. Now SIGINT, SIGTERM or SIGHUP to the
-//! runner cuts every lane as a void does, waits until each has exited, and the folder says the match was stopped.
+//! runner cuts every lane as a void does, waits until each has exited, ends both arenas, and the folder says the match
+//! was stopped: result.json's `stopped` (the signal, the time, the phase, each side's lane), the stat sheet and the
+//! replay page. The runner exits 128 + the signal.
 //! The stand-ins: side A exits on the cut but leaves a process in its group, side B ignores SIGINT (the group's SIGKILL
-//! after `grace_s` ends it). No model is called.
+//! after `grace_s` ends it) and runs a box in the background. No model is called.
+//! BB_STOP_EXE runs these tests against another build of the runner (BB_ROOT is this checkout), to show which check an
+//! older runner fails.
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -13,6 +18,10 @@ use serde_json::Value;
 
 fn repo() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn exe() -> PathBuf {
+    std::env::var_os("BB_STOP_EXE").map_or(PathBuf::from(env!("CARGO_BIN_EXE_battlebench")), PathBuf::from)
 }
 
 /// One match at a time.
@@ -33,53 +42,135 @@ fn in_group(g: u32) -> Vec<u32> {
     v
 }
 
-/// The lanes' pids (their process groups) from runner.log's "lane started (launch n, pid N" lines.
-fn lane_groups(log: &str) -> Vec<u32> {
+/// Every process of the match, wherever it runs: one whose command line or environment names the match folder (a
+/// lane, its proxy, a box: BB_SIDE and the bwrap's binds name it), or whose cgroup is one of the arenas' scopes. Each
+/// with its command line, for the failure message.
+fn of_the_match(out: &Path, scopes: &[String]) -> Vec<String> {
+    let me = std::process::id();
+    // with its slash: stop-term is a prefix of stop-term-break
+    let out = format!("{}/", out.display());
+    let mut v = vec![];
+    for e in std::fs::read_dir("/proc").unwrap().flatten() {
+        let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() else { continue };
+        if pid == me {
+            continue;
+        }
+        let read = |f: &str| std::fs::read(e.path().join(f)).map(|b| String::from_utf8_lossy(&b).replace('\0', " ")).unwrap_or_default();
+        let (cmd, env, cg) = (read("cmdline"), read("environ"), read("cgroup"));
+        // a zombie has no command line; one of ours is reaped when the test ends
+        if cmd.is_empty() {
+            continue;
+        }
+        if cmd.contains(&out) || env.contains(&out) || scopes.iter().any(|s| cg.contains(s.as_str())) {
+            v.push(format!("{pid}: {cmd}"));
+        }
+    }
+    v
+}
+
+/// The lanes' pids (their process groups) from runner.log's "PHASE: lane started (launch n, pid N" lines of `phase`.
+fn lane_groups(log: &str, phase: &str) -> Vec<u32> {
     log.lines()
+        .filter(|l| l.contains(&format!(" {phase}: lane started (launch ")))
         .filter_map(|l| l.split_once("lane started (launch ")?.1.split_once(", pid ")?.1.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok())
         .collect()
 }
 
-/// Kills whatever a failed test left in the lanes' groups (the stand-ins would sleep for 1000 s).
-struct Sweep(Vec<u32>);
+/// The arenas' systemd scopes, from runner.log's "arena up (… "cgroup":"bb-arena-….scope"" lines.
+fn arena_scopes(log: &str) -> Vec<String> {
+    log.lines().filter_map(|l| Some(l.split_once("\"cgroup\":\"")?.1.split('"').next()?.to_string())).filter(|s| s.starts_with("bb-arena-")).collect()
+}
+
+/// Kills whatever a failed test left in the lanes' groups and the arenas' scopes (the stand-ins would sleep for 1000 s).
+struct Sweep(Vec<u32>, Vec<String>);
 impl Drop for Sweep {
     fn drop(&mut self) {
         for g in &self.0 {
             let _ = Command::new("kill").args(["-KILL", "--", &format!("-{g}")]).stderr(Stdio::null()).status();
         }
+        for s in &self.1 {
+            let _ = Command::new("systemctl").args(["--user", "kill", "--signal=KILL", s]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        }
     }
 }
 
-fn stop_with(sig: &str, name: &str) {
+/// Settings of the test's own: the example's, with views beside the match folder and no view_links (a page written
+/// here never links into a web server's folder).
+fn settings(out: &Path) -> PathBuf {
+    let mut c: Value = serde_json::from_str(&std::fs::read_to_string(repo().join("config.example.json")).unwrap()).unwrap();
+    let dir = out.with_extension("settings");
+    std::fs::create_dir_all(&dir).unwrap();
+    c["views"] = Value::String(dir.join("views").to_string_lossy().into());
+    c["view_links"] = Value::Null;
+    let f = dir.join("settings.json");
+    std::fs::write(&f, serde_json::to_string_pretty(&c).unwrap()).unwrap();
+    f
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum When {
+    Build,
+    Break,
+}
+
+/// How the signal comes. `Runner`: `kill -SIG <runner>`. `HangUp`: the 12-18 16:16 case, a chat that started the
+/// runner was restarted: the runner is a job of its own (a process group, with its arenas), the reader of its stdout
+/// and stderr is gone, and the signal goes to the whole job.
+#[derive(Clone, Copy, PartialEq)]
+enum How {
+    Runner,
+    HangUp,
+}
+
+fn stop_with(sig: &str, code: i32, when: When, how: How, name: &str) {
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let out = repo().join("target/test-match").join(name);
     let _ = std::fs::remove_dir_all(&out);
-    let mut runner = Command::new(env!("CARGO_BIN_EXE_battlebench"))
-        .args(["match", "--a", "test/standin:stop-leave", "--b", "test/standin:stop-deaf", "--deal", "test", "--out"])
-        .arg(&out)
-        .env("BB_QUIET", "1")
-        .env("BB_CONFIG", repo().join("config.example.json"))
-        .env_remove("BB_HOOK")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let _ = std::fs::remove_dir_all(out.with_extension("settings"));
+    let config = settings(&out);
+    let (a, b, phase) = match when {
+        When::Build => ("test/standin:stop-leave", "test/standin:stop-deaf", "build"),
+        When::Break => ("test/standin:stop-leave-b1", "test/standin:stop-deaf-b1", "break-1"),
+    };
+    let mut c = Command::new(exe());
+    c.args(["match", "--a", a, "--b", b, "--deal", "test", "--out"]).arg(&out).env("BB_CONFIG", &config).env("BB_ROOT", repo()).env_remove("BB_HOOK");
+    c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if how == How::HangUp {
+        // a job of its own, which says what it does on stderr (not quiet): writes fail once the reader is gone
+        c.process_group(0).env_remove("BB_QUIET");
+    } else {
+        c.env("BB_QUIET", "1");
+    }
+    let mut runner = c.spawn().unwrap();
     let log = || std::fs::read_to_string(out.join("runner.log")).unwrap_or_default();
-    // both lanes started and busy in the build
+    // both lanes started and busy in the phase
     let t0 = Instant::now();
-    while lane_groups(&log()).len() < 2 {
+    while lane_groups(&log(), phase).len() < 2 {
         assert!(runner.try_wait().unwrap().is_none(), "the runner exited before both lanes started:\n{}", log());
         assert!(t0.elapsed() < Duration::from_secs(180), "the lanes didn't start:\n{}", log());
         std::thread::sleep(Duration::from_millis(100));
     }
-    let groups = lane_groups(&log());
-    let _sweep = Sweep(groups.clone());
+    let groups = lane_groups(&log(), phase);
+    let scopes = arena_scopes(&log());
+    let _sweep = Sweep(groups.clone(), scopes.clone());
+    assert_eq!(scopes.len(), 2, "both arenas run in a systemd scope (config.example.json's arena.caps):\n{}", log());
     std::thread::sleep(Duration::from_millis(1500));
     for &g in &groups {
         assert!(in_group(g).len() >= 2, "lane {g} runs with the process it leaves behind:\n{}", log());
     }
+    // the check after the stop sees them now: side B's box and both arenas
+    let now = of_the_match(&out, &scopes);
+    assert!(now.iter().any(|p| p.contains("bwrap") && p.contains("sleep 1000")), "side B's box runs: {now:#?}");
+    assert!(now.iter().filter(|p| p.contains("arena") && p.contains("--socket")).count() >= 2, "both arenas run: {now:#?}");
+    let mut said = String::new();
+    if how == How::HangUp {
+        // the chat is gone: nobody reads the runner's output any more
+        drop(runner.stdout.take());
+        drop(runner.stderr.take());
+    }
     let sent = Instant::now();
-    assert!(Command::new("kill").args([&format!("-{sig}"), &runner.id().to_string()]).status().unwrap().success());
+    let target = if how == How::HangUp { format!("-{}", runner.id()) } else { runner.id().to_string() };
+    assert!(Command::new("kill").args([&format!("-{sig}"), "--", &target]).status().unwrap().success());
     // the deal's grace_s is 2 s: the deaf lane is killed then; the runner must not end before it has
     let st = loop {
         if let Some(st) = runner.try_wait().unwrap() {
@@ -93,31 +184,85 @@ fn stop_with(sig: &str, name: &str) {
     for &g in &groups {
         assert_eq!(in_group(g), Vec::<u32>::new(), "lane {g} left processes running after the stop:\n{log}");
     }
-    let o = runner.wait_with_output().unwrap();
-    let said = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
-    assert!(!st.success(), "a stopped match is not a success: {said}");
-    assert!(said.contains(&format!("stopped: {sig} to the runner")), "{said}");
+    // nothing of the match is left: no lane, proxy or box, and no process in either arena's scope. A box ends with its
+    // bwrap (--die-with-parent), a moment after the group's SIGKILL: give it a second.
+    let mut left = of_the_match(&out, &scopes);
+    for _ in 0..10 {
+        if left.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        left = of_the_match(&out, &scopes);
+    }
+    assert_eq!(left, Vec::<String>::new(), "processes of the match left after the stop:\n{log}");
+    for s in &scopes {
+        let o = Command::new("systemctl").args(["--user", "is-active", s]).output().unwrap();
+        let state = String::from_utf8_lossy(&o.stdout).trim().to_string();
+        assert!(state == "inactive" || state == "failed", "the arena scope {s} is {state} after the stop:\n{log}");
+    }
+    if how == How::Runner {
+        let o = runner.wait_with_output().unwrap();
+        said = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        assert!(said.contains(&format!("stopped: {sig} to the runner")), "{said}");
+    }
+    // its own exit code: 128 + the signal, not 0 (a match that ran to its end, a void one too) nor 1 (a failed run)
+    assert_eq!((st.code(), st.signal()), (Some(code), None), "a stopped match exits {code} after {sig}: {said}\n{log}");
     assert!(log.contains(&format!("{sig} to the runner: the match stops")), "{log}");
-    assert!(log.contains("side A build: lane exited 0 after the cut (stop)"), "{log}");
+    assert!(log.contains(&format!("side A {phase}: lane exited 0 after the cut (stop)")), "{log}");
     assert!(log.contains("killed the lanes' process groups after 2 s"), "{log}");
-    assert!(log.contains("side B build: lane exited 128 after the cut (stop)"), "{log}");
-    // the folder says it was stopped: result.json (void, not counted) and summary.md
+    assert!(log.contains(&format!("side B {phase}: lane exited 128 after the cut (stop)")), "{log}");
+    // the folder says it was stopped: result.json (void, not counted, where it was) and summary.md
     let r: Value = serde_json::from_str(&std::fs::read_to_string(out.join("result.json")).unwrap()).unwrap();
     assert_eq!(r["label"], "void", "{r:#}");
     assert_eq!(r["stopped"]["signal"], sig, "{r:#}");
+    assert!(r["stopped"]["at"].as_str().is_some_and(|t| t.ends_with('Z')), "{r:#}");
+    assert_eq!(r["stopped"]["phase"], phase, "{r:#}");
+    assert_eq!(r["stopped"]["sides"], serde_json::json!({"A": "cut", "B": "cut"}), "{r:#}");
     assert!(r["error"].as_str().unwrap().starts_with(&format!("stopped: {sig}")), "{r:#}");
     assert_eq!(r["canary"], battlebench::record::CANARY);
+    let played = if when == When::Break { 1 } else { 0 };
+    assert_eq!(r["rounds"].as_array().map_or(0, Vec::len), played, "the rounds played before the stop stay on the record: {r:#}");
     let md = std::fs::read_to_string(out.join("summary.md")).unwrap();
     assert!(md.contains(&format!("{sig} to the runner. Every lane was cut and has exited")), "{md}");
-    assert!(Path::new(&out.join("sheet.html")).exists(), "the sheet of a stopped match is made as a failed one's is");
+    // the pages say it plainly: the runner's sheet, and the replay page `view` writes with the test's own settings
+    let words = |what: &str, page: &str| {
+        let at = r["stopped"]["at"].as_str().unwrap();
+        let place = if when == When::Break { "in break 1." } else { "in the build." };
+        for w in [">Stopped<".to_string(), format!("Stopped at {at} by {sig} to the runner, {place}"), "its lane was running and was cut".into()] {
+            assert!(page.contains(&w), "the {what} doesn't say {w:?}");
+        }
+    };
+    words("sheet", &std::fs::read_to_string(out.join("sheet.html")).expect("the sheet of a stopped match is made as a failed one's is"));
+    let sheet: Value = serde_json::from_str(&std::fs::read_to_string(out.join("sheet.json")).unwrap()).unwrap();
+    assert_eq!(sheet["stopped"], r["stopped"], "sheet.json");
+    let views = out.with_extension("settings").join("views");
+    let v = Command::new(exe()).arg("view").arg(&out).env("BB_CONFIG", &config).env("BB_ROOT", repo()).output().unwrap();
+    assert!(v.status.success(), "view: {}", String::from_utf8_lossy(&v.stderr));
+    let id = r["id"].as_str().unwrap();
+    let page = std::fs::read_to_string(views.join(format!("{id}.html"))).unwrap();
+    words("replay page", &page);
+    assert!(page.contains(&format!("<b>Stopped.</b> at {} by {sig}", r["stopped"]["at"].as_str().unwrap())), "the replay page without scripts says it too");
 }
 
 #[test]
 fn sigint_to_the_runner_cuts_every_lane_and_waits_for_it() {
-    stop_with("SIGINT", "stop-int");
+    stop_with("SIGINT", 130, When::Build, How::Runner, "stop-int");
 }
 
 #[test]
 fn sigterm_to_the_runner_cuts_every_lane_and_waits_for_it() {
-    stop_with("SIGTERM", "stop-term");
+    stop_with("SIGTERM", 143, When::Build, How::Runner, "stop-term");
+}
+
+/// A stop in a break, not only the build: round 1 stays on the record.
+#[test]
+fn sigterm_in_a_break_cuts_every_lane_and_keeps_the_round_played() {
+    stop_with("SIGTERM", 143, When::Break, How::Runner, "stop-term-break");
+}
+
+/// 12-18 16:16: a runner started from a chat died when the chat was restarted. The hang-up goes to the runner's whole
+/// job and nobody reads its output any more; it still cuts every lane, waits, and writes the folder.
+#[test]
+fn a_hang_up_of_the_runners_job_cuts_every_lane_and_waits_for_it() {
+    stop_with("SIGHUP", 129, When::Build, How::HangUp, "stop-hup");
 }

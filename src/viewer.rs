@@ -97,6 +97,36 @@ pub fn base64(b: &[u8]) -> String {
     s
 }
 
+/// What the pages say of a stopped match (result.json `stopped`, written when a signal to the runner stopped it), in
+/// plain words: the time, the signal, the phase and each side's lane then. None for a match that was not stopped.
+/// `names` are the sides' names, A first.
+pub fn stopped_words(stopped: &Value, names: [&str; 2]) -> Option<String> {
+    let sig = stopped["signal"].as_str()?;
+    let phase = stopped["phase"].as_str().unwrap_or("");
+    let phase = match phase.split_once('-') {
+        _ if phase == "build" => "the build".to_string(),
+        Some(("break", k)) => format!("break {k}"),
+        Some(("round", k)) => format!("round {k} (in its battles, or just after them)"),
+        _ if phase.is_empty() => "an unknown phase".to_string(),
+        _ => phase.to_string(),
+    };
+    let mut s = format!("Stopped at {} by {sig} to the runner, in {phase}.", stopped["at"].as_str().unwrap_or("an unknown time"));
+    for (i, slot) in ["A", "B"].iter().enumerate() {
+        let lane = match stopped["sides"][slot].as_str() {
+            Some("cut") => "its lane was running and was cut",
+            Some("finished") => "its lane had finished the phase",
+            Some("paused") => "its lane was paused",
+            Some("not started") => "its lane had not started",
+            Some("not running") => "no lane of it was running",
+            Some("house bot") => "a house bot, no lane",
+            _ => continue,
+        };
+        s += &format!(" {}: {lane}.", names[i]);
+    }
+    s += " Every lane was cut and has exited; the match is void and not counted.";
+    Some(s)
+}
+
 pub fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
@@ -482,6 +512,10 @@ pub fn match_data(dir: &Path) -> Result<Value, String> {
         "sides": sides,
         "rounds": rounds,
     });
+    // only a stopped match has it, so the page of any other match is as it was
+    if let Some(st) = res.get("stopped").filter(|v| v.is_object()) {
+        d["stopped"] = st.clone();
+    }
     if let Some(mut live) = live {
         live["played"] = json!(played);
         live["of"] = d["of"].clone();
@@ -650,6 +684,9 @@ fn plain_summary(d: &Value, sheet: Option<&str>) -> String {
         name(1),
         html_escape(d["label"].as_str().unwrap_or(""))
     );
+    if let Some(w) = stopped_words(&d["stopped"], [0, 1].map(|i| d["sides"][i]["name"].as_str().unwrap_or(""))) {
+        s.push_str(&format!("<p><b>Stopped.</b> {}</p>", html_escape(w.trim_start_matches("Stopped "))));
+    }
     // the harness of each model side (neutral-harness design 7.2)
     let hs: Vec<String> = (0..2).filter(|&i| !d["sides"][i]["harness"].is_null()).map(|i| format!("{} {}", name(i), html_escape(d["sides"][i]["how"].as_str().unwrap_or("")))).collect();
     if !hs.is_empty() {
@@ -720,6 +757,16 @@ pub fn match_page_with(dir: &Path, sheet: Option<&str>) -> Result<(String, Value
         .replace("{{DATA}}", &data)
         .replace("{{JS}}", JS);
     // A match in progress gets one more script, after the page's own; a finished match's page has none of it.
+    // a stopped match says so above the replay, in the page's own card style (no change to viewer/*: other pages keep
+    // their bytes)
+    let page = match stopped_words(&d["stopped"], [0, 1].map(|i| d["sides"][i]["name"].as_str().unwrap_or(""))) {
+        Some(w) => page.replacen(
+            "<div class=\"main\" id=\"main\">",
+            &format!("<style>#stopped{{margin:0 28px 20px;padding:14px 18px}}@media (max-width:820px){{#stopped{{margin:0 16px 14px}}}}</style><div class=\"card\" id=\"stopped\" role=\"status\"><div class=\"cap\">Stopped</div><p class=\"note\" style=\"margin-top:6px\">{}</p></div>\n  <div class=\"main\" id=\"main\">", html_escape(&w)),
+            1,
+        ),
+        None => page,
+    };
     let page = match (d.get("live"), page.rfind("</body>")) {
         (Some(_), Some(at)) => format!("{}<script>{LIVE_JS}</script>\n{}", &page[..at], &page[at..]),
         _ => page,

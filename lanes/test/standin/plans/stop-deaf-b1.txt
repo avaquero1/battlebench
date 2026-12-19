@@ -1,0 +1,2 @@
+# Ignores the runner's SIGINT in break 1: only the group's SIGKILL ends it (tests/stop.rs, a stop in a break).
+break-1 main deaf
