@@ -1,6 +1,6 @@
 //! Dollars at list price from a lane's ledger (design 4.5, 5.3). The price file is dated (`prices/<date>.json`); the
 //! match records which one priced it, so an old match can be priced again with a later file. The same rules as the
-//! Claude lane's proxy (`lanes/claude/prices.js`): a long-prompt tier applies to the whole request, and a token kind a
+//! lanes' proxy (`lanes/lib/prices.js`): a long-prompt tier applies to the whole request, and a token kind a
 //! row has no price for is charged at the row's input price.
 
 use serde_json::{Map, Value};

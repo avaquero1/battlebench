@@ -1,7 +1,8 @@
-//! The gauntlet (design 5.7): the frozen yardstick. A script plays all six house bots on every gauntlet map, from both
-//! sides (20 maps: 240 battles). Its score is the share of battles won, draws counting half. No money, a minute or two
-//! of machine time; results are kept by the script's SHA-256, the map set's and the engine, guest and house bots'
-//! hashes (`versions`), so a script is played once for one yardstick.
+//! The gauntlet (design 5.7): the frozen yardstick. A script plays every house bot in this copy of the code on every
+//! gauntlet map, from both sides (six bots on 20 maps: 240 battles; the public copy has three). Its score is the share
+//! of battles won, draws counting half. No money, a minute or two of machine time; results are kept by the script's
+//! SHA-256, the map set's and the engine, guest and house bots' hashes (`versions`), so a script is played once for one
+//! yardstick.
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -162,8 +163,9 @@ pub fn configured() -> Option<std::path::PathBuf> {
 }
 
 const USAGE: &str = "battlebench gauntlet SCRIPT.js|BOT... [--set FILE] [--threads 3] [--json]
-    Plays each script against the six house bots on every map of the gauntlet set FILE (default: the settings'
-    \"gauntlet\"), from both sides, and prints its score: the share of battles won, draws counting half (design 5.7).";
+    Plays each script against the house bots of this copy of the code (six; the public copy has three) on every map
+    of the gauntlet set FILE (default: the settings' \"gauntlet\"), from both sides, and prints its
+    score: the share of battles won, draws counting half (design 5.7).";
 
 pub fn main(args: &[String]) -> Result<(), String> {
     let (mut scripts, mut set, mut threads, mut as_json) = (vec![], None, 3usize, false);
