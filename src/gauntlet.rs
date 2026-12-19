@@ -54,12 +54,10 @@ impl Score {
             }] += 1;
         }
         let battles = games.len() as u32;
-        let w = games.iter().filter(|g| g.winner == 1).count() as f64;
-        let d = games.iter().filter(|g| g.winner == 0).count() as f64;
         Score {
+            share: share_of(&per_bot, battles),
             per_bot,
             battles,
-            share: if battles == 0 { 0.0 } else { (w + d / 2.0) / battles as f64 },
             errors: games.iter().map(|g| g.errors[0]).sum(),
             ops_max_mean: games.iter().map(|g| g.ops[0]).max().unwrap_or(0),
         }
@@ -75,6 +73,8 @@ impl Score {
         })
     }
 
+    /// The kept line's `share` is rounded to 4 decimals for a reader, so it is not read back: the share is made again
+    /// from the counts, the same way `from_games` makes it, and a kept score is the score that was played.
     pub fn from_json(v: &Value) -> Option<Score> {
         let per_bot = v["per_bot"]
             .as_object()?
@@ -84,13 +84,25 @@ impl Score {
                 Some((k.clone(), [*a.first()?, *a.get(1)?, *a.get(2)?]))
             })
             .collect::<Option<_>>()?;
+        let battles = v["battles"].as_u64()? as u32;
         Some(Score {
+            share: share_of(&per_bot, battles),
             per_bot,
-            battles: v["battles"].as_u64()? as u32,
-            share: v["share"].as_f64()?,
+            battles,
             errors: v["errors"].as_u64().unwrap_or(0) as u32,
             ops_max_mean: v["ops_max_mean"].as_u64().unwrap_or(0),
         })
+    }
+}
+
+/// (wins + draws / 2) / battles, from the counts: the one formula for a score made now and one read from the kept results.
+fn share_of(per_bot: &BTreeMap<String, [u32; 3]>, battles: u32) -> f64 {
+    let w: f64 = per_bot.values().map(|c| c[0] as f64).sum();
+    let d: f64 = per_bot.values().map(|c| c[1] as f64).sum();
+    if battles == 0 {
+        0.0
+    } else {
+        (w + d / 2.0) / battles as f64
     }
 }
 

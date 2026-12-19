@@ -111,3 +111,39 @@ fn a_kept_result_is_used_only_for_the_same_engine_guest_and_house_bots() {
         assert_eq!(c.played, 1, "a line with {other:?} changed was used");
     }
 }
+
+#[test]
+fn a_kept_score_reads_back_exactly_as_it_was_made() {
+    // The kept line holds the share to 4 decimals for readers; reading it back used the rounded number, so a score from
+    // the kept results was not the score that was played, and the ratings made from the two could differ by 0.0001.
+    // A share of 1/6 (40 of 240 battles) is not a multiple of 1/8, which the test above happens to use.
+    use std::collections::BTreeMap;
+    use sha2::{Digest, Sha256};
+    let dir = base("gauntlet-exact");
+    let set = set_file(&dir, &[8000]);
+    let script = repo().join("pack/example/tank.js");
+    let (_, set_sha) = gauntlet::read_set(&set).unwrap();
+    for (name, w, d, l) in [("a sixth", 1u32, 0u32, 5u32), ("a third and a half", 2, 1, 3), ("a seventh", 1, 0, 6), ("five sixths", 5, 0, 1), ("draws", 0, 3, 4)] {
+        let battles = w + d + l;
+        let fresh = gauntlet::Score {
+            per_bot: BTreeMap::from([("still".to_string(), [w, d, l])]),
+            battles,
+            share: (w as f64 + d as f64 / 2.0) / battles as f64,
+            errors: 2,
+            ops_max_mean: 9000,
+        };
+        let kept = gauntlet::Score::from_json(&fresh.json()).unwrap();
+        assert_eq!(kept, fresh, "{name}: the kept score is not the played one ({} against {})", kept.share, fresh.share);
+        assert_eq!(kept.json().to_string(), fresh.json().to_string(), "{name}");
+
+        // and through the file the cache keeps: one line made as `Cache::score` makes it, read by a new cache
+        let sha: String = Sha256::digest(std::fs::read(&script).unwrap()).iter().map(|b| format!("{b:02x}")).collect();
+        let line = serde_json::json!({"script_sha256": sha, "set_sha256": set_sha, "versions": battlebench::versions::json(), "score": fresh.json()});
+        let file = dir.join(format!("kept-{w}-{d}-{l}.jsonl"));
+        std::fs::write(&file, line.to_string() + "\n").unwrap();
+        let mut warm = Cache::open(&file, &set).unwrap();
+        let got = warm.score(&script, 1).unwrap();
+        assert_eq!(warm.played, 0, "{name}: the kept line was not used");
+        assert_eq!(got, fresh, "{name}");
+    }
+}
