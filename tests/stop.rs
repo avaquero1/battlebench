@@ -266,3 +266,48 @@ fn sigterm_in_a_break_cuts_every_lane_and_keeps_the_round_played() {
 fn a_hang_up_of_the_runners_job_cuts_every_lane_and_waits_for_it() {
     stop_with("SIGHUP", 129, When::Build, How::HangUp, "stop-hup");
 }
+
+/// The runner fails while one lane runs (the other side's launcher is not there: its turn can't start). Every exit from a
+/// phase stops and reaps both lanes, an error as well as a stop: the one that was running is cut, and nothing of the match
+/// is left running or spending. Its turn's row says what happened.
+#[test]
+fn a_runner_error_in_a_phase_cuts_the_lane_that_is_running() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let out = repo().join("target/test-match").join("error-cut");
+    let _ = std::fs::remove_dir_all(&out);
+    let _ = std::fs::remove_dir_all(out.with_extension("settings"));
+    let config = settings(&out);
+    let mut c = Command::new(exe());
+    c.args(["match", "--a", "test/standin:stop-leave", "--b", "test/standin-broken:ok", "--deal", "test", "--out"]).arg(&out);
+    c.env("BB_CONFIG", &config).env("BB_ROOT", repo()).env_remove("BB_HOOK").env("BB_QUIET", "1");
+    c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let o = c.output().unwrap();
+    let said = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    let log = std::fs::read_to_string(out.join("runner.log")).unwrap_or_default();
+    let groups = lane_groups(&log, "build");
+    let scopes = arena_scopes(&log);
+    let _sweep = Sweep(groups.clone(), scopes.clone());
+    assert_eq!(groups.len(), 1, "side A's lane started and side B's did not:\n{log}");
+    assert_eq!((o.status.code(), o.status.signal()), (Some(1), None), "a failed run exits 1: {said}\n{log}");
+    assert!(log.contains("the runner failed: lane ") && log.contains("no-such-launcher.sh"), "{log}");
+    // the lane's group (its busy shell and the sleep it left) is gone, and so is everything else of the match
+    let mut left = in_group(groups[0]);
+    for _ in 0..10 {
+        if left.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        left = in_group(groups[0]);
+    }
+    assert_eq!(left, Vec::<u32>::new(), "side A's lane still runs after the runner failed:\n{log}");
+    let mut left = of_the_match(&out, &scopes);
+    for _ in 0..10 {
+        if left.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        left = of_the_match(&out, &scopes);
+    }
+    assert_eq!(left, Vec::<String>::new(), "processes of the match left after the runner failed:\n{log}");
+    assert!(log.contains("side A build: cut (error): SIGINT to the lane") && log.contains("side A build: lane exited"), "{log}");
+}

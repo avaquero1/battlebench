@@ -1340,10 +1340,27 @@ impl Runner {
         }
     }
 
-    /// Runs the turns of one phase for every model side, at the same time, until all are done.
+    /// Runs the turns of one phase for every model side, at the same time, until all are done. However the phase ends
+    /// early, a stop or an error of the runner's own (a launch that fails while the other side's lane runs, a write that
+    /// fails), no lane is left running: the lanes are cut and reaped before the error goes up.
     fn run_turns(&mut self, mut turns: Vec<Turn>) -> Result<Vec<Turn>, String> {
+        match self.drive_turns(&mut turns) {
+            Ok(()) => Ok(turns),
+            Err(e) => {
+                if stop_asked().is_none_or(|sig| e != stop_error(sig)) {
+                    self.log(&format!("the runner failed: {e}: cutting every running lane"));
+                    self.reap_turns(&mut turns, "error");
+                } else {
+                    self.reap_turns(&mut turns, "stop");
+                }
+                Err(e)
+            }
+        }
+    }
+
+    fn drive_turns(&mut self, turns: &mut [Turn]) -> Result<(), String> {
         // a cap of the host's that is already due holds the phase before any lane starts
-        self.meter(&mut turns, true)?;
+        self.meter(turns, true)?;
         for t in turns.iter_mut() {
             if stop_asked().is_none() && t.paused.is_none() {
                 self.launch(t)?;
@@ -1352,7 +1369,7 @@ impl Runner {
         self.meter_at = Instant::now();
         loop {
             if let Some(sig) = stop_asked() {
-                self.stop_turns(&mut turns, sig);
+                self.note_stop(turns, sig);
                 return Err(stop_error(sig));
             }
             let mut all = true;
@@ -1362,27 +1379,25 @@ impl Runner {
                 }
             }
             if all {
-                break;
+                return Ok(());
             }
             if let Some((why, reset)) = self.lane_hold.take() {
                 if self.held.is_none() {
-                    self.hold(&mut turns, &why);
+                    self.hold(turns, &why);
                     if let Some(h) = &mut self.held {
                         h.until = Some(reset.unwrap_or(h.since_unix + LANE_HOLD_RETRY_S));
                     }
                 }
             }
-            self.meter(&mut turns, false)?;
-            self.pauses_together(&mut turns)?;
+            self.meter(turns, false)?;
+            self.pauses_together(turns)?;
             std::thread::sleep(Duration::from_millis(200));
         }
-        Ok(turns)
     }
 
-    /// The match was stopped (a signal to the runner): every running lane is cut as a void cuts it (SIGINT, its process
-    /// group killed after `grace_s`), and the runner waits until each has exited. Then the group is killed once more, for
-    /// a process the lane left behind when it exited. The turns are not finished: a stopped match is void.
-    fn stop_turns(&mut self, turns: &mut [Turn], sig: &str) {
+    /// The match was stopped (a signal to the runner): where it stopped and what each side's lane was doing, for
+    /// result.json's `stopped`. The lanes are cut by `reap_turns`.
+    fn note_stop(&mut self, turns: &[Turn], sig: &str) {
         self.log(&format!("{sig} to the runner: the match stops; cutting every running lane"));
         let phase = turns.first().map_or(format!("break-{}", self.phase_no), |t| t.phase.clone());
         let mut lanes = self.lanes_idle();
@@ -1395,6 +1410,12 @@ impl Runner {
             };
         }
         self.stopped_in = Some((phase, lanes));
+    }
+
+    /// The phase ends early (`why`: stop or error): every running lane is cut as a void cuts it (SIGINT, its process
+    /// group killed after `grace_s`), and the runner waits until each has exited. Then the group is killed once more, for
+    /// a process the lane left behind when it exited. The turns are not finished: the match is void.
+    fn reap_turns(&mut self, turns: &mut [Turn], why: &str) {
         let at = Instant::now();
         let mut groups = vec![];
         for t in turns.iter_mut() {
@@ -1402,7 +1423,7 @@ impl Runner {
             groups.push(pid);
             if t.cut.is_none() {
                 Self::signal(pid, "INT", false);
-                self.log(&format!("side {} {}: cut (stop): SIGINT to the lane", SIDE_NAMES[t.slot], t.phase));
+                self.log(&format!("side {} {}: cut ({why}): SIGINT to the lane", SIDE_NAMES[t.slot], t.phase));
             }
         }
         let mut killed = false;
@@ -1415,7 +1436,7 @@ impl Runner {
                     st => {
                         let code = st.ok().flatten().map(|s| s.code().unwrap_or(128)).unwrap_or(128);
                         t.child = None;
-                        self.log(&format!("side {} {}: lane exited {code} after the cut (stop)", SIDE_NAMES[t.slot], t.phase));
+                        self.log(&format!("side {} {}: lane exited {code} after the cut ({why})", SIDE_NAMES[t.slot], t.phase));
                     }
                 }
             }
@@ -2315,7 +2336,7 @@ const FREE_MIN_BYTES: u64 = 16 << 20;
 /// The signal that asked the runner to stop the match (SIGINT, SIGTERM or SIGHUP), 0 while none came. A lane runs in a
 /// process group of its own, so the runner's signal never reaches it: without this a stopped runner left its lanes
 /// running, able to spend the plan (12-18, cycles.md Stabilize 2 item 7a). The handler only sets the number; the runner
-/// sees it within one poll and stops the match (`stop_turns`).
+/// sees it within one poll and stops the match (`reap_turns`).
 static STOP: AtomicI32 = AtomicI32::new(0);
 const STOP_SIGNALS: [(i32, &str); 3] = [(2, "SIGINT"), (15, "SIGTERM"), (1, "SIGHUP")];
 
