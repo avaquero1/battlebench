@@ -252,6 +252,8 @@ pub fn replay_match(dir: &Path) -> Result<Vec<Group>, String> {
     }
     let mut score = [0u32; 2];
     let mut whole = true;
+    // the sha256 of the script that played each side's round (side index, round), from the round's first battle
+    let mut script_of: std::collections::BTreeMap<(usize, u32), Option<String>> = std::collections::BTreeMap::new();
     for (i, entry) in entries.iter().enumerate() {
         let k = i as u32 + 1;
         // side A is west in rounds 1, 3, 5 (design 3.4)
@@ -292,6 +294,9 @@ pub fn replay_match(dir: &Path) -> Result<Vec<Group>, String> {
             same(&mut facts, format!("{at}: battles"), &num("battles"), &json!(en));
             same(&mut facts, format!("{at}: the score before round {k}"), &s["score"], &json!({"west": before[0], "east": before[1]}));
             for (slot, &x) in order.iter().enumerate() {
+                if b == 1 {
+                    script_of.insert((x, k), p.scripts[slot].clone());
+                }
                 let want = res["sides"][SIDE_NAMES[x]]["scripts"].as_array().into_iter().flatten().find(|e| e["round"] == k).map_or(Value::Null, |e| e["sha256"].clone());
                 same(&mut facts, format!("{at}: scripts/{}.js is side {}'s round-{k} script in result.json (sha256)", SIDES[slot], SIDE_NAMES[x]), &json!(p.scripts[slot]), &want);
             }
@@ -314,21 +319,44 @@ pub fn replay_match(dir: &Path) -> Result<Vec<Group>, String> {
         };
         same(&mut facts, "result.json winner".into(), &res["winner"], &winner);
     }
-    // the hand-ins result.json names are the scripts that played
-    for x in SIDE_NAMES {
-        let mut seen = vec![];
-        for e in res["sides"][x]["scripts"].as_array().into_iter().flatten() {
+    // the hand-ins result.json names are the scripts that played: every entry, not only the first use of a path (a
+    // kept script is named again in later rounds, and the gauntlet reads the files by these paths)
+    for (x, name) in SIDE_NAMES.iter().enumerate() {
+        let house = m["sides"][name]["kind"] == "house";
+        // a path's actual sha256, read once
+        let mut read: Vec<(&str, Result<String, String>)> = vec![];
+        for e in res["sides"][name]["scripts"].as_array().into_iter().flatten() {
             let (Some(p), Some(sha)) = (e["script"].as_str(), e["sha256"].as_str()) else {
-                facts.push((format!("side {x}: a script in result.json with no path or sha256: {e}"), false));
+                facts.push((format!("side {name}: a script in result.json with no path or sha256: {e}"), false));
                 continue;
             };
-            if p.starts_with("house:") || seen.contains(&p) {
+            let round = e["round"].as_u64();
+            if p.starts_with("house:") {
+                // a house bot has no file to read: its entry is tied to the script that played the round (the copy in
+                // the round's battle folders, which the battle's own check ties to the hash its record names)
+                if !house {
+                    facts.push((format!("side {name}: {p} in result.json, but match.json says the side is not a house bot"), false));
+                    continue;
+                }
+                let have = round.and_then(|k| script_of.get(&(x, k as u32))).and_then(|s| s.as_deref());
+                match have {
+                    Some(have) => same(&mut facts, format!("side {name}: {p} in round {}: the sha256 result.json gives it", round.unwrap_or(0)), &json!(have), &json!(sha)),
+                    None => facts.push((format!("side {name}: {p} names round {round:?}, which is not a round that was played"), false)),
+                }
                 continue;
             }
-            seen.push(p);
-            match read_host_bytes(dir, p, READ_MAX) {
-                Ok(b) => same(&mut facts, format!("{p}: the sha256 result.json gives it"), &json!(runner::sha_hex(&b)), &json!(sha)),
-                Err(e) => facts.push((format!("{p} ({})", why(&e)), false)),
+            if house {
+                facts.push((format!("side {name}: {p} in result.json, but match.json says the side is a house bot (its entries are house:...)"), false));
+                continue;
+            }
+            let again = read.iter().any(|(q, _)| *q == p);
+            if !again {
+                read.push((p, read_host_bytes(dir, p, READ_MAX).map(|b| runner::sha_hex(&b))));
+            }
+            let what = if again { format!("{p} (round {}): the sha256 result.json gives it", round.unwrap_or(0)) } else { format!("{p}: the sha256 result.json gives it") };
+            match &read.iter().find(|(q, _)| *q == p).unwrap().1 {
+                Ok(have) => same(&mut facts, what, &json!(have), &json!(sha)),
+                Err(err) => facts.push((format!("{p} ({})", why(err)), false)),
             }
         }
     }

@@ -681,7 +681,8 @@ fn replay_checks_a_whole_match_folder() {
     }
     // 3 match-wide facts; a round's battle count and result.json entry; 9 per battle (seed, map seed, round, rounds,
     // battle, battles, score before, the two scripts); result.json's score and winner
-    assert!(said.contains(&format!("match: agrees: {} checks", 3 + 5 * (2 + 3 * 9) + 2)), "{said}");
+    // and each of the ten house entries in result.json (five rounds, two sides), tied to the script that played
+    assert!(said.contains(&format!("match: agrees: {} checks", 3 + 5 * (2 + 3 * 9) + 2 + 10)), "{said}");
     assert!(!said.contains("note:"), "a match of this binary has no notes: {said}");
 }
 
@@ -769,6 +770,60 @@ fn replay_of_a_match_never_follows_a_link() {
     ] {
         assert!(said.contains(want), "no {want:?} in:\n{said}");
     }
+}
+
+/// A match of the stand-in lane against a house bot (deal test), played once: its hand-ins are files, the one side's scripts
+/// change at its breaks, and the other side is a house bot.
+fn standin_match() -> &'static PathBuf {
+    static M: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    M.get_or_init(|| play_deal("test/standin:ok", "house:still", "replay-standin-v-still", "test").0)
+}
+
+fn copy_of(from: &Path, name: &str) -> PathBuf {
+    let copy = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = std::fs::remove_dir_all(&copy);
+    assert!(Command::new("cp").arg("-a").arg(from).arg(&copy).status().unwrap().success());
+    copy
+}
+
+#[test]
+fn replay_of_a_match_compares_every_use_of_a_script_path_and_the_house_sides() {
+    // the check of the hand-ins named in result.json read each path once and skipped `house:`. A path named
+    // again in a later round (a kept script) was never compared with that round's sha256, and a house side's entries
+    // were never looked at. Each case below keeps the per-battle checks true (the entry's sha256 is the script that
+    // played), so only the hand-in check can see it.
+    let honest = standin_match();
+    let (ok, said) = replay_cmd(honest);
+    assert!(ok, "{said}");
+    let fails = |copy: &Path, want: &str| {
+        let (ok, said) = replay_cmd(copy);
+        assert!(!ok, "{said}");
+        let line = said.lines().find(|l| l.starts_with("match: different: ")).unwrap_or_else(|| panic!("no match line:\n{said}"));
+        assert!(line.contains(want), "no {want:?} in:\n{said}");
+    };
+    // a later round names an earlier round's file (other bytes) with its own sha256
+    let copy = copy_of(honest, "replay-match-repeated-path");
+    let mut r = json(&copy.join("result.json"));
+    let a = r["sides"]["A"]["scripts"].as_array().unwrap().clone();
+    let (j, m) = (0..a.len()).flat_map(|j| (j + 1..a.len()).map(move |m| (j, m))).find(|&(j, m)| a[j]["sha256"] != a[m]["sha256"]).expect("two rounds with different scripts");
+    let path = a[j]["script"].as_str().unwrap().to_string();
+    r["sides"]["A"]["scripts"][m]["script"] = json!(path);
+    std::fs::write(copy.join("result.json"), serde_json::to_string_pretty(&r).unwrap()).unwrap();
+    fails(&copy, &format!("{path} (round {}): the sha256 result.json gives it", m + 1));
+    // an entry of the house side whose sha256 is not the script that played its round
+    let copy = copy_of(honest, "replay-match-house-entry");
+    let mut r = json(&copy.join("result.json"));
+    r["sides"]["B"]["scripts"].as_array_mut().unwrap().push(json!({"round": 2, "script": "house:still", "sha256": "0".repeat(64)}));
+    std::fs::write(copy.join("result.json"), serde_json::to_string_pretty(&r).unwrap()).unwrap();
+    fails(&copy, "side B: house:still in round 2: the sha256 result.json gives it");
+    // a house entry for a round that was not played, and one on a side that is not a house bot's
+    let copy = copy_of(honest, "replay-match-house-round");
+    let mut r = json(&copy.join("result.json"));
+    r["sides"]["B"]["scripts"].as_array_mut().unwrap().push(json!({"round": 9, "script": "house:still", "sha256": "0".repeat(64)}));
+    r["sides"]["A"]["scripts"].as_array_mut().unwrap().push(json!({"round": 1, "script": "house:still", "sha256": "0".repeat(64)}));
+    std::fs::write(copy.join("result.json"), serde_json::to_string_pretty(&r).unwrap()).unwrap();
+    fails(&copy, "side B: house:still names round Some(9), which is not a round that was played");
+    fails(&copy, "side A: house:still in result.json, but match.json says the side is not a house bot");
 }
 
 #[test]
