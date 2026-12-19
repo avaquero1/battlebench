@@ -58,6 +58,13 @@ case "$what" in
     [ -n "$out" ] && printf '%s\n' "$out" >> "$BB_LEDGER"
     [ "$c" = 0 ] || exit "$c"
     what=ok ;;
+  # a match the runner is asked to stop (tests/stop.rs). Both stay busy (no stall) and leave a process of their own in
+  # the lane's group, as a proxy is: `leave` exits on the runner's SIGINT without it, `deaf` ignores SIGINT, so only the
+  # group's SIGKILL ends it. (A background job of a script ignores SIGINT.)
+  leave|deaf)
+    req; sleep 1000 &
+    if [ "$what" = deaf ]; then trap '' INT; else trap 'exit 0' INT; fi
+    while :; do echo "standin lane: busy"; sleep 0.3; done ;;
 esac
 req
 if [ "$what" = money ]; then ( while :; do req; sleep 0.2; done ) & fi

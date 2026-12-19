@@ -33,6 +33,7 @@ use std::io::Write as _;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::boxes::{self, Config, ModelBox};
@@ -1247,12 +1248,16 @@ impl Runner {
         // a cap of the host's that is already due holds the phase before any lane starts
         self.meter(&mut turns, true)?;
         for t in turns.iter_mut() {
-            if t.paused.is_none() {
+            if stop_asked().is_none() && t.paused.is_none() {
                 self.launch(t)?;
             }
         }
         self.meter_at = Instant::now();
         loop {
+            if let Some(sig) = stop_asked() {
+                self.stop_turns(&mut turns, sig);
+                return Err(stop_error(sig));
+            }
             let mut all = true;
             for t in turns.iter_mut() {
                 if !self.poll(t)? {
@@ -1275,6 +1280,61 @@ impl Runner {
             std::thread::sleep(Duration::from_millis(200));
         }
         Ok(turns)
+    }
+
+    /// The match was stopped (a signal to the runner): every running lane is cut as a void cuts it (SIGINT, its process
+    /// group killed after `grace_s`), and the runner waits until each has exited. Then the group is killed once more, for
+    /// a process the lane left behind when it exited. The turns are not finished: a stopped match is void.
+    fn stop_turns(&mut self, turns: &mut [Turn], sig: &str) {
+        self.log(&format!("{sig} to the runner: the match stops; cutting every running lane"));
+        let at = Instant::now();
+        let mut groups = vec![];
+        for t in turns.iter_mut() {
+            let Some(pid) = t.child.as_ref().map(Child::id) else { continue };
+            groups.push(pid);
+            if t.cut.is_none() {
+                Self::signal(pid, "INT", false);
+                self.log(&format!("side {} {}: cut (stop): SIGINT to the lane", SIDE_NAMES[t.slot], t.phase));
+            }
+        }
+        let mut killed = false;
+        loop {
+            let mut running = false;
+            for t in turns.iter_mut() {
+                let Some(c) = t.child.as_mut() else { continue };
+                match c.try_wait() {
+                    Ok(None) => running = true,
+                    st => {
+                        let code = st.ok().flatten().map(|s| s.code().unwrap_or(128)).unwrap_or(128);
+                        t.child = None;
+                        self.log(&format!("side {} {}: lane exited {code} after the cut (stop)", SIDE_NAMES[t.slot], t.phase));
+                    }
+                }
+            }
+            if !running {
+                break;
+            }
+            let waited = at.elapsed().as_secs_f64();
+            if !killed && waited >= self.deal.grace_s {
+                killed = true;
+                for &pid in &groups {
+                    Self::signal(pid, "KILL", true);
+                }
+                self.log(&format!("killed the lanes' process groups after {} s", self.deal.grace_s));
+            } else if killed && waited >= self.deal.grace_s + 30.0 {
+                // a process that SIGKILL doesn't end (stuck in the kernel): say so rather than wait forever
+                for t in turns.iter() {
+                    if let Some(c) = &t.child {
+                        self.log(&format!("side {} {}: the lane (pid {}) has not exited 30 s after SIGKILL", SIDE_NAMES[t.slot], t.phase, c.id()));
+                    }
+                }
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        for &pid in &groups {
+            Self::signal(pid, "KILL", true);
+        }
     }
 
     /// The hook's meter, for plan lanes (a host's usage meter and nightly cap). `hold` (or `cap`, its old name) holds
@@ -1421,6 +1481,10 @@ impl Runner {
     /// and summary.md (`rounds/k/`), and each model side's copy: `work/rounds/k/b/` (its view of battle b) and
     /// `work/rounds/k/summary.md` and `summary.json` (the round from its side). Returns the round's neutral summary.
     fn play_round(&mut self, k: u32, map_seed: u64, seed: u64, score: [u32; 2]) -> Result<(Value, [usize; 2]), String> {
+        if let Some(sig) = stop_asked() {
+            self.log(&format!("{sig} to the runner: the match stops before round {k}"));
+            return Err(stop_error(sig));
+        }
         // side A is west in rounds 1, 3, 5 (design 3.4)
         let west = if k % 2 == 1 { 0 } else { 1 };
         let order = [west, 1 - west];
@@ -1521,8 +1585,15 @@ impl Runner {
         if maps.len() < self.deal.rounds as usize {
             return Err(format!("{} maps for {} rounds", maps.len(), self.deal.rounds));
         }
+        // a stop (SIGINT, SIGTERM, SIGHUP) from here on cuts every lane and waits for it, as a void does
+        catch_stop_signals();
         // the hook may hold the start (a quiet machine, a plan's night window)
         loop {
+            if let Some(sig) = stop_asked() {
+                let e = format!("stopped: {sig} to the runner before the match started");
+                self.log(&e);
+                return Err(e);
+            }
             let sides: Vec<Value> = self.sides.iter().map(|s| {
                 let mut j = s.spec_json(false);
                 j["metered"] = json!(s.lane.as_ref().is_some_and(Lane::plan));
@@ -1537,7 +1608,10 @@ impl Runner {
                         return Err(format!("not now: {why} (--wait waits)"));
                     }
                     self.log(&format!("waiting: {why}"));
-                    std::thread::sleep(Duration::from_secs_f64(a["retry_s"].as_f64().unwrap_or(60.0)));
+                    let until = Instant::now() + Duration::from_secs_f64(a["retry_s"].as_f64().unwrap_or(60.0));
+                    while Instant::now() < until && stop_asked().is_none() {
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
                 }
                 _ => break,
             }
@@ -1548,11 +1622,22 @@ impl Runner {
         let result = match r {
             Ok(v) => v,
             Err(e) => {
-                self.log(&format!("the runner failed: {e}"));
+                let stopped = stop_asked().filter(|sig| e == stop_error(sig));
+                self.log(&match stopped {
+                    Some(_) => format!("match {}: void — {e}", self.id),
+                    None => format!("the runner failed: {e}"),
+                });
                 // the rounds played before the error and their score stay on the record (review #2)
                 let mut v = self.result(&self.rounds, self.score, Some(&e));
                 v["canary"] = json!(crate::record::CANARY);
+                if let Some(sig) = stopped {
+                    // the folder says it was stopped, by whom it can't know: the signal and the time
+                    v["stopped"] = json!({"signal": sig, "at": iso_now()});
+                }
                 std::fs::write(self.out.join("result.json"), serde_json::to_string_pretty(&v).unwrap() + "\n").map_err(|e| e.to_string())?;
+                if stopped.is_some() {
+                    std::fs::write(self.out.join("summary.md"), summary_md(&v)).map_err(|e| e.to_string())?;
+                }
                 self.write_sheet();
                 return Err(e);
             }
@@ -2076,6 +2161,42 @@ const HOST_FILE_REFUSED: &str = "host file refused: ";
 /// A turn's `ended` when its lane's write into the side's home/ was refused (a `host-refused` ledger line).
 const HOME_REFUSED: &str = "home-refused";
 
+/// The signal that asked the runner to stop the match (SIGINT, SIGTERM or SIGHUP), 0 while none came. A lane runs in a
+/// process group of its own, so the runner's signal never reaches it: without this a stopped runner left its lanes
+/// running, able to spend the plan (12-18, cycles.md Stabilize 2 item 7a). The handler only sets the number; the runner
+/// sees it within one poll and stops the match (`stop_turns`).
+static STOP: AtomicI32 = AtomicI32::new(0);
+const STOP_SIGNALS: [(i32, &str); 3] = [(2, "SIGINT"), (15, "SIGTERM"), (1, "SIGHUP")];
+
+extern "C" {
+    fn signal(signum: i32, handler: usize) -> usize;
+}
+
+extern "C" fn on_stop_signal(sig: i32) {
+    STOP.store(sig, Ordering::SeqCst);
+}
+
+/// Sends SIGINT, SIGTERM and SIGHUP to `on_stop_signal` (a child's exec puts them back to the default).
+fn catch_stop_signals() {
+    for (n, _) in STOP_SIGNALS {
+        // SAFETY: the handler only stores into an atomic, which is async-signal-safe
+        unsafe {
+            signal(n, on_stop_signal as extern "C" fn(i32) as usize);
+        }
+    }
+}
+
+/// The name of the signal that asked for a stop, once one came.
+fn stop_asked() -> Option<&'static str> {
+    let n = STOP.load(Ordering::SeqCst);
+    STOP_SIGNALS.iter().find(|s| s.0 == n).map(|s| s.1)
+}
+
+/// The runner's error for a stopped match (result.json `error`, and `stopped` beside it).
+fn stop_error(sig: &str) -> String {
+    format!("stopped: {sig} to the runner; every lane was cut and has exited")
+}
+
 /// A length of time in words: seconds, minutes or hours.
 fn span(s: f64) -> String {
     if s >= 3600.0 {
@@ -2126,6 +2247,9 @@ pub fn summary_md(v: &Value) -> String {
             s += &format!(" (flags: {})", flags.join("; "));
         }
         s.push('\n');
+    }
+    if let Some(sig) = v["stopped"]["signal"].as_str() {
+        s += &format!("- Stopped at {}: {sig} to the runner. Every lane was cut and has exited; the match is void\n", v["stopped"]["at"].as_str().unwrap_or(""));
     }
     let holds = v["holds"].as_array().cloned().unwrap_or_default();
     if !holds.is_empty() {
