@@ -1,5 +1,6 @@
-//! The house bots, written in JS: `js/house/lib.js` (shared helpers) followed by the bot's own
-//! file. Also the trick bots the tests play against `hunter` (`js/tricks/`). They run in the sandbox like any script.
+//! The house bots, written in JS: `js/house/lib.js` (shared helpers), `js/house/lib-strong.js` (the helpers of the
+//! stronger bots, where this copy of the code has it) and the bot's own file.
+//! Also the trick bots the tests play against `hunter` (`js/tricks/`). They run in the sandbox like any script.
 
 const LIB: &str = include_str!("../js/house/lib.js");
 
@@ -16,5 +17,5 @@ pub fn source(spec: &str) -> Option<String> {
         let kv: Vec<String> = tune.split(';').filter_map(|kv| kv.split_once('=')).map(|(k, v)| format!("{k}: {v}")).collect();
         pre = format!("globalThis.TUNE = {{{}}};\n", kv.join(", "));
     }
-    Some(format!("{pre}{LIB}\n// ---- {name} ----\n{p}"))
+    Some(format!("{pre}{LIB}{LIB_STRONG}\n// ---- {name} ----\n{p}"))
 }
