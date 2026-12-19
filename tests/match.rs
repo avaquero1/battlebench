@@ -341,6 +341,59 @@ fn a_host_failure_at_the_lanes_settings_write_still_voids() {
 }
 
 #[test]
+fn a_side_over_its_disk_cap_in_a_break_fails_alone_and_the_match_stays_rated() {
+    // Break 1 writes 90 MiB into home/ and work/, over the test deal's disk cap of 64 MiB, and idles. A model could fill
+    // the host's disk this way: the runner cuts the turn, removes the big files, and it is the side's own failure (no
+    // void, no retry), as a refused write into home/ is: rounds 2 to 5 with no script, and the match stays rated.
+    let (out, r) = play("test/standin:disk-break", "house:still", "disk-break");
+    assert_eq!(r["label"], "rated", "{r:#}");
+    assert_eq!((r["sides"]["A"]["label"].as_str(), r["sides"]["B"]["label"].as_str()), (Some("disk-cap"), Some("house")), "{r:#}");
+    assert_eq!(r["rounds"].as_array().unwrap().len(), 5, "every round is played: {r:#}");
+    let phases = r["sides"]["A"]["phases"].as_array().unwrap().clone();
+    let row = phases.iter().find(|p| p["phase"] == "break-1").unwrap();
+    assert_eq!((row["ended"].as_str(), row["voids"].as_u64(), row["launches"].as_u64()), (Some("disk-cap"), Some(0), Some(1)), "{row:#}");
+    assert!(!phases.iter().any(|p| p["phase"] == "break-1" && p["turn"] == "retry"), "no retry after the side's own failure");
+    assert!(!phases.iter().any(|p| p["phase"] == "break-2"), "no more breaks: {phases:#?}");
+    let flags = r["sides"]["A"]["flags"].to_string();
+    assert!(flags.contains("break-1: the side's own failure: home/ and work/ hold") && flags.contains("over the side's disk cap of 67108864 bytes"), "{flags}");
+    assert!(flags.contains("rounds 2 to 5 are played with no script for it, and it has no more breaks") && !flags.contains("our side failed"), "{flags}");
+    let scripts = r["sides"]["A"]["scripts"].as_array().unwrap();
+    assert!(scripts.iter().filter(|s| s["round"].as_u64() >= Some(2)).all(|s| s["script"].as_str().unwrap().ends_with("handed-in/no-script.js")), "{scripts:#?}");
+    // the disk is the host's again: the big files are gone, the rest of the side's work stays
+    for f in ["work/fill-1", "work/fill-2", "home/fill-3"] {
+        assert!(!out.join("sides/A").join(f).exists(), "{f} was removed");
+    }
+    assert!(out.join("sides/A/work/tank.js").is_file() && out.join("sides/A/work/notes").is_dir());
+    let log = std::fs::read_to_string(out.join("runner.log")).unwrap();
+    assert!(log.contains("side A break-1: cut (disk)") && log.contains("over its disk cap: removed its files of 16777216 bytes or more"), "{log}");
+    // the box's caps are in match.json
+    let m = json(&out.join("match.json"));
+    assert_eq!((m["box_caps"]["disk_bytes"].as_u64(), m["box_caps"]["file_bytes"].as_u64()), (Some(64 << 20), Some(64 << 20)), "{m:#}");
+    let (cells, played) = battlebench::season::count(&[out.clone()]).unwrap();
+    assert_eq!(played[0].label, "rated", "the season rates the match");
+    let left: Vec<String> = cells.values().flat_map(|c| c.failures.clone()).collect();
+    assert_eq!(left, ["disk-cap"], "the side is left out of the means and named");
+}
+
+#[test]
+fn a_full_disk_met_while_the_side_is_over_its_cap_is_the_sides_failure_not_a_void() {
+    // The build goes over the disk cap at once, and the lane's own write then meets a full disk: an ENOSPC that
+    // hostfile.js words as the host's error, an `infra` line and 75. Before the cap, that voided the match (a model
+    // could void a match it was losing). With the side over its cap it is the side's failure: no script, unrated.
+    let (out, r) = play("test/standin:disk-infra", "test/standin:ok", "disk-infra");
+    assert_eq!(r["label"], "unrated", "{r:#}");
+    assert_eq!((r["sides"]["A"]["label"].as_str(), r["sides"]["B"]["label"].as_str()), (Some("no-script"), Some("completed")), "{r:#}");
+    let row = r["sides"]["A"]["phases"].as_array().unwrap().iter().find(|p| p["phase"] == "build").unwrap().clone();
+    assert_eq!((row["ended"].as_str(), row["voids"].as_u64(), row["launches"].as_u64()), (Some("disk-cap"), Some(0), Some(1)), "{row:#}");
+    assert!(row["ledger"]["infra"].to_string().contains("ENOSPC"), "{row:#}");
+    let check = std::fs::read_to_string(out.join("sides/A/phases/build/check.txt")).unwrap();
+    assert!(check.starts_with("the side went over its disk cap: the side's own failure: home/ and work/ hold"), "{check}");
+    let flags = r["sides"]["A"]["flags"].to_string();
+    assert!(flags.contains("build: the side's own failure: home/ and work/ hold") && !flags.contains("void"), "{flags}");
+    assert!(!out.join("sides/A/work/fill-1").exists() && !out.join("sides/A").join("home").join("fill-3").exists(), "the big files were removed");
+}
+
+#[test]
 fn a_retry_after_failures_on_our_side_gets_the_check_message_and_is_not_voided() {
     // Review #13: the build fails on our side twice (both resumed), then hands in a script that fails the load check.
     // The retry shares the build's ledger: it must not count the two old failures again (a third void would end it).

@@ -9,6 +9,7 @@
  "retry": { "time_s": 300 },
  "stall_s": 600,
  "grace_s": 60,
+ "disk_bytes": 2147483648,
  "void_resumes": 2,
  "max_pauses": 2,
  "meter_every_s": 60,

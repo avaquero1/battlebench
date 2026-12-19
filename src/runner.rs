@@ -98,6 +98,9 @@ pub struct Deal {
     pub meter_every_s: f64,
     /// The longest a match may be held by the host's caps (seconds; default a week). Past it the match is void.
     pub hold_max_s: f64,
+    /// A side's disk cap: the bytes its home/ and work/ may hold together, and its largest file (default 2 GiB). Past
+    /// it is the side's own failure, never a void.
+    pub disk_bytes: u64,
     pub raw: Value,
 }
 
@@ -125,6 +128,7 @@ impl Deal {
             max_pauses: f("/max_pauses")? as u32,
             meter_every_s: f("/meter_every_s")?,
             hold_max_s: v["hold_max_s"].as_f64().unwrap_or(7.0 * 86_400.0),
+            disk_bytes: v["disk_bytes"].as_u64().unwrap_or(boxes::DISK_BYTES),
             raw: v,
         })
     }
@@ -425,6 +429,8 @@ struct Turn {
     infra_seen: usize,
     plan_limit_seen: usize,
     refused: Option<String>,
+    /// Why the turn was cut for the side's disk cap (`over_disk`'s words).
+    disk_over: Option<String>,
     sum: Sum,
     done: bool,
     started_unix: f64,
@@ -636,6 +642,7 @@ impl Runner {
             return Err(format!("no arena client at {} (cargo build -j 2 --release)", arena_bin.display()));
         }
         let mut caps = self.arena_caps();
+        let box_caps = self.box_caps();
         let mut info_sides = BTreeMap::new();
         let mut seen_caps = BTreeMap::new();
         for i in 0..2 {
@@ -663,7 +670,12 @@ impl Runner {
             for sub in ["rounds", "scripts", "notes"] {
                 hostfile::make_dirs(&d, format!("work/{sub}"))?;
             }
-            ModelBox { side: d.clone(), system: wb.clone().unwrap_or_default(), etc: etc.clone(), arena_bin: arena_bin.clone() }.save().map_err(|e| e.to_string())?;
+            let bc = boxes::BoxCaps {
+                memory_max: (box_caps["how"] == "systemd").then(|| box_caps["memory_max"].as_str().unwrap_or_default().to_string()),
+                tmp_bytes: box_caps["tmp_bytes"].as_u64().unwrap_or(boxes::TMP_BYTES),
+                file_bytes: self.deal.disk_bytes,
+            };
+            ModelBox { side: d.clone(), system: wb.clone().unwrap_or_default(), etc: etc.clone(), arena_bin: arena_bin.clone(), caps: bc }.save().map_err(|e| e.to_string())?;
             self.write_budget(i, &json!({"phase": "not started", "time_limit_s": 0, "time_used_s": 0, "money_used_usd": 0, "money_limit_usd": 0}));
             let seen = self.start_arena(i, &caps)?;
             seen_caps.insert(SIDE_NAMES[i], seen);
@@ -690,6 +702,7 @@ impl Runner {
                 "workbench": match &wb { Some(w) => workbench_id(w), None => "host /usr".into() },
             },
             "arena_caps": caps,
+            "box_caps": box_caps,
             "environment": crate::pack::environment(wb.as_ref().map(|w| workbench_id(w)).as_deref(), crate::pack::box_has(wb.as_deref(), "tsc"), &caps),
             "hook": self.hook.is_some(),
         });
@@ -705,9 +718,19 @@ impl Runner {
         let mem = self.cfg.v.pointer("/arena/memory_max").and_then(Value::as_str).unwrap_or("4G").to_string();
         let threads = self.cfg.v.pointer("/arena/threads").and_then(Value::as_u64).unwrap_or(4);
         let want = self.cfg.v.pointer("/arena/caps").and_then(Value::as_str).unwrap_or("systemd");
-        let ok = want == "systemd"
-            && Command::new("systemd-run").args(["--user", "--scope", "--quiet", "--collect", "--", "true"]).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+        let ok = want == "systemd" && systemd_scopes();
         json!({"how": if ok { "systemd" } else { "none" }, "asked": want, "cpu_quota_pct": cpu, "memory_max": mem, "threads": threads})
+    }
+
+    /// The model's box's caps (src/boxes.rs): its memory in a systemd user scope when the user manager answers, else
+    /// none (said in match.json); /tmp's size; the file cap is the deal's `disk_bytes`. Settings: `box.caps` ("systemd"
+    /// or "none"), `box.memory_max` (default 6G), `box.tmp_bytes` (default 2 GiB).
+    fn box_caps(&self) -> Value {
+        let mem = self.cfg.v.pointer("/box/memory_max").and_then(Value::as_str).unwrap_or("6G").to_string();
+        let tmp = self.cfg.v.pointer("/box/tmp_bytes").and_then(Value::as_u64).unwrap_or(boxes::TMP_BYTES);
+        let want = self.cfg.v.pointer("/box/caps").and_then(Value::as_str).unwrap_or("systemd");
+        let ok = want == "systemd" && systemd_scopes();
+        json!({"how": if ok { "systemd" } else { "none" }, "asked": want, "memory_max": mem, "tmp_bytes": tmp, "shm_bytes": boxes::SHM_BYTES, "file_bytes": self.deal.disk_bytes, "disk_bytes": self.deal.disk_bytes})
     }
 
     fn start_arena(&mut self, i: usize, caps: &Value) -> Result<Value, String> {
@@ -809,6 +832,7 @@ impl Runner {
             plan_limit_seen: 0,
             refused: None,
             sum: Sum::default(),
+            disk_over: None,
             done: false,
             started_unix: now_unix(),
         }
@@ -883,6 +907,44 @@ impl Runner {
             }
         });
         a
+    }
+
+    /// What the side's home/ and work/ hold on disk together (allocated blocks: a sparse file counts what it holds),
+    /// when it is over the deal's disk cap: in words, else None. A walk that meets DISK_WALK_MAX entries is over too
+    /// (what is past them can't be counted). The walk follows no link out of the side's folder.
+    fn over_disk(&self, slot: usize) -> Option<String> {
+        use std::os::unix::fs::MetadataExt;
+        let (mut bytes, mut n) = (0u64, 0u32);
+        for sub in ["home", "work"] {
+            let _ = hostfile::walk_tree(&self.sides[slot].dir, sub, DISK_WALK_MAX, &mut |m| {
+                n += 1;
+                bytes = bytes.saturating_add(m.blocks().saturating_mul(512));
+            });
+        }
+        let cap = self.deal.disk_bytes;
+        if n >= DISK_WALK_MAX {
+            Some(format!("home/ and work/ hold {DISK_WALK_MAX} files and folders or more, past what the disk cap can count"))
+        } else if bytes > cap {
+            Some(format!("home/ and work/ hold {bytes} bytes, over the side's disk cap of {cap} bytes"))
+        } else {
+            None
+        }
+    }
+
+    /// After the side went over its disk cap: removes its files of FREE_MIN_BYTES or more from home/ and work/ (never
+    /// through a link), so a disk it filled is the host's again and the match can go on. Said in runner.log.
+    fn free_disk(&mut self, slot: usize) {
+        let mut said = vec![];
+        for sub in ["home", "work"] {
+            match hostfile::remove_big_files(&self.sides[slot].dir, sub, FREE_MIN_BYTES, DISK_WALK_MAX) {
+                Ok((0, _)) => {}
+                Ok((n, b)) => said.push(format!("{n} from {sub}/ ({b} bytes)")),
+                Err(e) => said.push(format!("{sub}/: {e}")),
+            }
+        }
+        if !said.is_empty() {
+            self.log(&format!("side {}: over its disk cap: removed its files of {FREE_MIN_BYTES} bytes or more: {}", SIDE_NAMES[slot], said.join(", ")));
+        }
     }
 
     /// Copies `tank.js` as the turn's hand-in (design 4.5: first, before a cut's SIGINT).
@@ -1011,6 +1073,15 @@ impl Runner {
                 t.paused = Some((Instant::now(), if hookwait { None } else { at }, "provider usage limit".into()));
                 return Ok(false);
             }
+            // past the side's disk cap, whatever the lane says (an ENOSPC it met is the side's doing): the side's own
+            // failure, never a void. Every later launch would meet it too: the turn ends here.
+            let over = cut.as_ref().filter(|c| c.why == "disk").and(t.disk_over.clone()).or_else(|| self.over_disk(t.slot));
+            if let Some(what) = over {
+                t.ended = Some(DISK_CAP.into());
+                t.limits_hit.push(format!("the side's own failure: {what}"));
+                self.free_disk(t.slot);
+                return self.finish(t);
+            }
             if let Some(what) = t.sum.host_refused.last().cloned() {
                 // the lane couldn't write the CLI's settings or session into home/ because of what the side left there:
                 // the side's own failure (review #2), not a void. Every later launch would meet it too: the turn ends here.
@@ -1059,6 +1130,13 @@ impl Runner {
                 t.last_act = Instant::now();
             }
             t.act_checked = Instant::now();
+            if t.cut.is_none() {
+                if let Some(what) = self.over_disk(t.slot) {
+                    t.disk_over = Some(what);
+                    self.cut(t, "disk");
+                    self.free_disk(t.slot);
+                }
+            }
         }
         if let Some(c) = &mut t.cut {
             if !c.killed && c.at.elapsed().as_secs_f64() >= self.deal.grace_s {
@@ -1159,6 +1237,7 @@ impl Runner {
         }
         let res = match &t.handed_in {
             _ if t.ended.as_deref() == Some(HOME_REFUSED) => (false, format!("the lane's write into home/ was refused: {}", t.sum.host_refused.last().map_or("", String::as_str))),
+            _ if t.ended.as_deref() == Some(DISK_CAP) => (false, format!("the side went over its disk cap: {}", t.limits_hit.last().map_or("", String::as_str))),
             Some(f) if std::fs::read(f).ok().as_deref() == Some(&self.pack_tank[..]) => (false, "tank.js is still the pack's empty script".to_string()),
             Some(f) => self.load_check(f),
             None if t.too_big.is_some() => (false, format!("tank.js is {} bytes; the limit is {}", t.too_big.unwrap(), Limits::BB1.source_bytes)),
@@ -1180,7 +1259,7 @@ impl Runner {
             t.done = true;
             return Ok(true);
         }
-        let failed_hard = matches!(t.ended.as_deref(), Some("void" | HOME_REFUSED)) || refused_file.is_some();
+        let failed_hard = matches!(t.ended.as_deref(), Some("void" | HOME_REFUSED | DISK_CAP)) || refused_file.is_some();
         if t.kind == Kind::Main && !failed_hard && (t.handed_in.is_some() || t.too_big.is_some()) && t.refused.is_none() {
             // one retry: the fixed message, 5 minutes, the phase's money left
             let err = first_error(&res.1);
@@ -1552,6 +1631,17 @@ impl Runner {
                 continue;
             }
             if let Err(e) = self.deliver(k, &dir, &round, slot, i) {
+                // a write that failed while the side is over its disk cap (a disk it filled) is the side's own failure
+                if let Some(what) = self.over_disk(i) {
+                    let later = if k < self.deal.rounds { format!("; rounds {} to {} are played with no script for it, and it has no more breaks", k + 1, self.deal.rounds) } else { String::new() };
+                    self.log(&format!("side {}: round {k}'s records were not delivered ({e}): {what}{later}", SIDE_NAMES[i]));
+                    self.free_disk(i);
+                    let s = &mut self.sides[i];
+                    s.flags.push(format!("round {k}: records not delivered (the side's own failure): {what}{later}"));
+                    s.write_refused = Some(k);
+                    s.label = Some(DISK_CAP.into());
+                    continue;
+                }
                 if !hostfile::is_refusal(&e) {
                     return Err(e);
                 }
@@ -1795,13 +1885,17 @@ impl Runner {
             let turns = self.run_turns(turns)?;
             let mut void = false;
             for t in &turns {
-                if t.ended.as_deref() == Some(HOME_REFUSED) {
+                if matches!(t.ended.as_deref(), Some(HOME_REFUSED | DISK_CAP)) {
                     // the side's own failure (review #2), as a round's refused records: the match goes on and stays rated
                     self.no_script(t.slot)?;
                     self.sides[t.slot].write_refused = Some(k);
                     let later = format!("rounds {} to {} are played with no script for it, and it has no more breaks", k + 1, self.deal.rounds);
-                    self.log(&format!("side {}: break-{k}: its lane's write into home/ was refused (the side's own failure); {later}", SIDE_NAMES[t.slot]));
+                    let why = if t.ended.as_deref() == Some(DISK_CAP) { "it went over its disk cap" } else { "its lane's write into home/ was refused" };
+                    self.log(&format!("side {}: break-{k}: {why} (the side's own failure); {later}", SIDE_NAMES[t.slot]));
                     let s = &mut self.sides[t.slot];
+                    if t.ended.as_deref() == Some(DISK_CAP) {
+                        s.label = Some(DISK_CAP.into());
+                    }
                     for l in &t.limits_hit {
                         s.flags.push(format!("break-{k}: {l}; {later}"));
                     }
@@ -1910,7 +2004,7 @@ impl Runner {
         // a side that failed its build leaves the match unplayed and unrated; one whose records were refused after a round
         // failed too, but every round was played, so the match is rated
         let unplayed = |l: &str| matches!(l, "refused" | "no-script" | "stalled");
-        let failed = |l: &str| unplayed(l) || l == "records-refused";
+        let failed = |l: &str| unplayed(l) || l == "records-refused" || l == DISK_CAP;
         let label = if error.is_some() || labels.iter().any(|l| l == "void") {
             "void"
         } else if labels.iter().any(|l| unplayed(l)) {
@@ -2179,6 +2273,11 @@ pub fn wait_for_socket(sock: &Path, child: &mut Child, log: &Path, limit: Durati
 /// Whether a listener accepts connections on `sock`. A socket's path may be at most 107 bytes, and a match folder's can be
 /// longer (`.../matches/<id>/sides/A/arena/arena.sock`; the arena itself binds it as /run/arena/arena.sock in its box),
 /// so the connect goes through the folder's open descriptor: `/proc/self/fd/<n>/arena.sock`.
+/// Whether the user's systemd manager makes scopes here (the arena's and the box's caps need it).
+fn systemd_scopes() -> bool {
+    Command::new("systemd-run").args(["--user", "--scope", "--quiet", "--collect", "--", "true"]).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+}
+
 fn accepts(sock: &Path) -> bool {
     use std::os::unix::io::AsRawFd;
     let (Some(dir), Some(name)) = (sock.parent(), sock.file_name()) else { return false };
@@ -2193,6 +2292,12 @@ const LANE_HOLD_RETRY_S: f64 = 300.0;
 const HOST_FILE_REFUSED: &str = "host file refused: ";
 /// A turn's `ended` when its lane's write into the side's home/ was refused (a `host-refused` ledger line).
 const HOME_REFUSED: &str = "home-refused";
+/// A turn's `ended`, and a side's label after a break, when the side went over its disk cap (`over_disk`).
+const DISK_CAP: &str = "disk-cap";
+/// The most entries the disk walk counts in a side's home/ and work/ together.
+const DISK_WALK_MAX: u32 = 100_000;
+/// The files `free_disk` removes: this size or more (16 MiB; a side's whole work/ was at most 13 MB in real matches).
+const FREE_MIN_BYTES: u64 = 16 << 20;
 
 /// The signal that asked the runner to stop the match (SIGINT, SIGTERM or SIGHUP), 0 while none came. A lane runs in a
 /// process group of its own, so the runner's signal never reaches it: without this a stopped runner left its lanes

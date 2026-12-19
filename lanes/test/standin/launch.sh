@@ -67,6 +67,13 @@ case "$what" in
     if [ "$what" = deaf ]; then "$BB_BOX_EXE" box "$BB_SIDE" -- sleep 1000 & else sleep 1000 & fi
     if [ "$what" = deaf ]; then trap '' INT; else trap 'exit 0' INT; fi
     while :; do echo "standin lane: busy"; sleep 0.3; done ;;
+  # the box goes over its disk cap at once, and then the lane's own write meets the full disk (ENOSPC, the host's
+  # error as hostfile.js words it): with the side over its cap, the side's own failure, never a void (tests/match.rs)
+  disk-infra)
+    "$BB_BOX_EXE" box "$BB_SIDE" --ro-at "$here/box" /opt/lane --env "BB_DO=disk-burst" --env "BB_PHASE=$BB_PHASE" --env "BB_TURN=$BB_TURN" \
+      -- /bin/bash /opt/lane/standin.sh < "$BB_PROMPT"
+    led '{"type":"infra","what":"home/.claude/settings.json: ENOSPC: no space left on device, write (the host'"'"'s error)"}'
+    exit 75 ;;
 esac
 req
 if [ "$what" = money ]; then ( while :; do req; sleep 0.2; done ) & fi
