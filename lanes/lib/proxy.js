@@ -84,8 +84,17 @@ const CLIP = 200;
 const MAX_CONNECTIONS = 64, MAX_PENDING = 32;
 const OWN_ERRORS = new Set(['context_length_exceeded', 'invalid_prompt', 'invalid_request_error']);
 const isObj = (x) => !!x && typeof x === 'object' && !Array.isArray(x);
-/** A string cut to CLIP characters with a marker of how many were left out; anything else as it is. */
-const clip = (s) => (typeof s === 'string' && s.length > CLIP ? `${s.slice(0, CLIP)}…[+${s.length - CLIP} chars]` : s);
+/** A UTF-16 unit that is half of a surrogate pair with no other half: JSON writes it as \udXXX, and serde_json refuses that line. */
+const LONE_HALF = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g;
+/** A string cut to CLIP characters with a marker of how many were left out (never inside a surrogate pair), and with any
+ * lone half of a pair replaced by U+FFFD, so the line is text any reader takes; anything else as it is. */
+const clip = (s) => {
+    if (typeof s !== 'string') return s;
+    if (s.length <= CLIP) return s.replace(LONE_HALF, '\ufffd');
+    let n = CLIP;
+    if (s.charCodeAt(n - 1) >= 0xd800 && s.charCodeAt(n - 1) <= 0xdbff) n--; // the pair's first half: leave it out whole
+    return `${s.slice(0, n).replace(LONE_HALF, '\ufffd')}…[+${s.length - n} chars]`;
+};
 /** Every string in a value cut by `clip`, through lists and objects: what the proxy writes to a file. */
 const clipAll = (x) => (typeof x === 'string' ? clip(x) : Array.isArray(x) ? x.map(clipAll) : isObj(x) ? Object.fromEntries(Object.entries(x).map(([k, v]) => [k, clipAll(v)])) : x);
 /** A string, or null: what a request says about its effort and thinking is logged only when it is text. */

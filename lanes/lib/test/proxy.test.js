@@ -410,6 +410,26 @@ test('proxy: the zero, false and empty output caps are refused like a negative o
     }
 });
 
+test('proxy: a string cut to 200 characters never splits a surrogate pair, and a lone surrogate is replaced: the ledger stays readable', async () => {
+    const fake = await startFake('p-emoji', { steps: [{ text: 'a' }], byCall: true });
+    const px = await startProxy('p-emoji', fake, { model: 'claude-haiku-5-5' });
+    const pair = '\u{1F600}';
+    // the pair starts at character 199 of the "tool …" note, and of the model name
+    assert.strictEqual((await call(px.sock, msg({ tools: [tool('a'.repeat(194) + pair + 'b'.repeat(80))] }))).status, 400);
+    assert.strictEqual((await call(px.sock, msg({ model: 'm'.repeat(199) + pair + 'n'.repeat(80) }))).status, 400);
+    assert.strictEqual((await call(px.sock, msg({ tools: [tool('x\ud83dy')] }))).status, 400); // a lone high surrogate, nothing to cut
+    assert.strictEqual((await call(px.sock, msg({ tools: [tool('x\ude00y')] }))).status, 400); // a lone low one
+    const raw = fs.readFileSync(path.join(px.dir, 'ledger.jsonl'), 'utf8');
+    assert.ok(!/\\ud[89a-f][0-9a-f]{2}/i.test(raw), `an escaped surrogate is in the ledger: ${raw.slice(0, 400)}`);
+    assert.ok(!/\\ud[89a-f][0-9a-f]{2}/i.test(fs.readFileSync(path.join(px.dir, 'proxy.log'), 'utf8')), 'nor in the log');
+    const l = px.ledger();
+    assert.deepStrictEqual(l.map((x) => x.type), ['blocked', 'off-model', 'blocked', 'blocked']);
+    assert.ok(l[0].why.includes('a'.repeat(190)) && /…\[\+\d+ chars\]$/.test(l[0].why));
+    assert.match(l[1].model, /^m{199}…\[\+82 chars\]$/); // 281 characters: the pair is left out whole, not cut through
+    assert.match(l[2].why, /x�y/);
+    px.stop(); fake.stop();
+});
+
 test('after the tests: the test login is in no file the proxies or the fake wrote', () => {
     assert.deepStrictEqual(tokenHits(TMP), []);
 });
