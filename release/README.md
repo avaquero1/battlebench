@@ -53,7 +53,7 @@ with it, every record's `summary.json` (and so `replay.json`) has it as `"canary
 - **The house bots** are one line of it: `js/house/{still,wander,rush}.js` makes those three public, and
   `js/house/{still,wander,rush,strafe,sniper,hunter}.js` all six. `js/house/lib.js`, the helpers every bot uses, is
   always public. `js/house/lib-strong.js`, the helpers only `strafe`, `sniper` and `hunter` use (shell dodging, curving
-  leads, skirmishing), is always private, as is `tuning.md`: both are in `private.txt`. A bot's script is `lib.js`, then
+  leads, skirmishing), is always private, as are the tuning notes. A bot's script is `lib.js`, then
   `lib-strong.js` where it is present, then the bot's own file. `build.rs` builds the bots whose files are there, so the
   public copy builds with whichever bots it has.
 - **`export.sh DEST [REV]`** copies the listed files of REV with `git archive` into an empty folder outside the
