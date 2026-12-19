@@ -39,7 +39,10 @@ lanes/api-key/
 lanes/lib/
 lanes/test/
 
-# How the sandbox's budgets and the game's numbers were measured
+# The design (section numbers the code's "design X.Y" comments point to), and how the sandbox's budgets and the
+# game's numbers were measured
+DESIGN.md
+NEUTRAL-HARNESS.md
 sandbox.md
 tuning.md
 
