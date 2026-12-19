@@ -511,6 +511,24 @@ fn a_pause_stops_both_sides_clocks() {
 }
 
 #[test]
+fn a_tool_call_that_runs_past_the_stall_rule_is_not_a_stall() {
+    // A release check (12-19) cut a relaunched stand-in as `stall`: its practice battle (about 1.7 s, 2.6 s seen) ran
+    // past the test deal's 3 s stall rule on the loaded machine, with nothing written while it played. A model's CLI
+    // waiting on its tool is not stalled; the stand-in says it is still there while a tool call runs. Here the call is a
+    // 5 s sleep, so the turn is not cut whatever the load.
+    let deal = repo().join("target/test-match/slow-tool-deal.json");
+    std::fs::create_dir_all(deal.parent().unwrap()).unwrap();
+    let mut d = json(&repo().join("deals/test.json"));
+    d["rounds"] = 1.into();
+    std::fs::write(&deal, d.to_string()).unwrap();
+    let (_, r) = play_deal("test/standin:slow-tool", "house:still", "slow-tool", deal.to_str().unwrap());
+    let build = &r["sides"]["A"]["phases"][0];
+    assert_eq!((build["ended"].as_str(), build["launches"].as_u64()), (Some("turn-ended"), Some(1)), "{build:#}");
+    assert!(build["time_s"].as_f64().unwrap() >= 5.0, "{build:#}");
+    assert_eq!(r["label"], "rated", "{r:#}");
+}
+
+#[test]
 fn a_round_goes_to_more_battle_points() {
     use battlebench::runner::{halves, round_points, round_sentence, round_summary};
     let battle = |w: Option<&str>| serde_json::json!({"seed": 1, "result": {"winner": w, "how": if w.is_some() { "destroyed" } else { "time" }, "ticks": 900, "armour": {"west": 20, "east": 20}, "margin": 0}});

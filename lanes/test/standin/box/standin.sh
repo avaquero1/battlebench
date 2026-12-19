@@ -8,7 +8,16 @@ run() {
   local c="$1"
   c="${c//\\/\\\\}"; c="${c//\"/\\\"}"; c="${c//$'\n'/\\n}"
   printf '{"type":"tool_use","name":"Bash","input":{"command":"%s"}}\n' "$c"
-  bash -c "$1"
+  # While the command runs, a line on stderr each 0.5 s: the test deal's stall rule is 3 s, and a practice battle with
+  # no output (about 1.7 s) took longer than that on a loaded machine (a release check, 12-19). A model's CLI waiting on
+  # its tool is not stalled. The plans that stall (stall, idle) don't use run.
+  bash -c "$1" &
+  local p=$! s
+  ( while sleep 0.5; do echo "standin: still running: $1" >&2; done ) &
+  local h=$!
+  wait "$p"; s=$?
+  kill "$h" 2>/dev/null; wait "$h" 2>/dev/null
+  return "$s"
 }
 printf 'standin: %s %s: %s\n%s\n' "$BB_PHASE" "$BB_TURN" "$BB_DO" "$(printf '%s\n' "$prompt" | head -2)"
 k="${BB_PHASE#break-}"
@@ -57,6 +66,11 @@ case "$BB_DO" in
     run "cat rounds/$k/summary.md"
     run 'cp example/tank.js tank.js'
     run "arena ghost --round $k | tail -1" ;;
+  slow-tool)  # build: a tool call that runs past the test deal's stall_s with no output, as a practice battle can when
+    # the machine is loaded (tests/match.rs)
+    run 'cp example/tank.js tank.js'
+    run 'sleep 5'
+    run 'arena check | head -1' ;;
   same)    # reads the record and changes nothing
     run "head -3 rounds/$k/summary.md"
     run 'arena check | head -1' ;;

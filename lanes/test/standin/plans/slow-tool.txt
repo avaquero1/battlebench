@@ -1,0 +1,3 @@
+# A build whose tool call runs past the test deal's 3 s stall rule, as a practice battle does on a loaded machine
+# (tests/match.rs).
+build main slow-tool
