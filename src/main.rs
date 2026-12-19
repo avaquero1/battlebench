@@ -48,7 +48,7 @@ battlebench (bb1): the engine core and the script sandbox
   battlebench ladder [MATCH_DIR...] [--series FILE.jsonl] [--house FILE] [--resamples N] [--out FILE]
       The Bradley-Terry ratings alone, from matches or from house-bot battles (series --jsonl).
   battlebench gauntlet SCRIPT.js|BOT... [--set FILE] [--threads 3] [--json]
-      A script against the six house bots on every gauntlet map, both sides: its share of battles won (design 5.7).
+      A script against the house bots of this copy on every gauntlet map, both sides: its share of battles won (design 5.7).
   battlebench replay DIR                 Plays a record again and checks every file is byte-identical: the record,
                                          both sides' views and the scripts (a round folder of several battles: each
                                          battle, and the round's summary.json and summary.md). A missing or extra

@@ -181,7 +181,7 @@ async function turn(login) {
     for (let i = 0; i < 100 && !fs.existsSync(sock) && proxyExit === null; i++) await sleep(100);
     const plogLast = (ev) => { try { return fs.readFileSync(plog, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)).reverse().find((x) => x.event === ev); } catch (e) { return null; } };
     if (proxyExit === 4) return fail(`the proxy ${(plogLast('no-listen') || {}).why || 'could not listen on its socket'}`);
-    if (!fs.existsSync(sock)) return fail(proxyExit === 3 ? 'the login is missing or unsafe (the lane\'s README.md)' : 'the proxy did not start');
+    if (!fs.existsSync(sock)) return fail(proxyExit === 3 ? 'the login is missing or unsafe (lanes/README.md)' : 'the proxy did not start');
     const up = plogLast('up') || {};
 
     // The CLI's version, from inside a box like the model's.
