@@ -31,7 +31,7 @@ pub struct Ghost {
 impl Ghost {
     /// From a side's round record (replay.json): the tank named `enemy`.
     pub fn from_replay(replay: &Value) -> Result<Ghost, String> {
-        let (_, rules) = load::map(replay.get("map").ok_or("replay.json: map missing")?)?;
+        let (_, rules) = load::map_bb1(replay.get("map").ok_or("replay.json: map missing")?)?;
         let tanks: Vec<&str> = replay["tanks"].as_array().ok_or("replay.json: tanks missing")?.iter().filter_map(|v| v.as_str()).collect();
         let k = tanks.iter().position(|n| *n == "enemy").ok_or("a ghost needs a side's round record (tanks me and enemy)")?;
         let mut path = vec![];

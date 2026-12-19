@@ -403,7 +403,7 @@ impl Arena {
         };
         let rp = req.json("file:round/replay.json").map_err(|_| format!("no record of round {k} was sent (arena reads {rec}; --rounds DIR to change)"))?;
         let ghost = crate::ghost::Ghost::from_replay(&rp)?;
-        let (map, rules) = crate::load::map(&rp["map"])?;
+        let (map, rules) = crate::load::map_bb1(&rp["map"])?;
         let slot = match rp["summary"]["side"].as_str() {
             Some("east") => 1,
             Some("west") => 0,

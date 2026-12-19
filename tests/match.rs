@@ -770,3 +770,15 @@ fn replay_of_a_match_never_follows_a_link() {
         assert!(said.contains(want), "no {want:?} in:\n{said}");
     }
 }
+
+#[test]
+fn replay_of_a_match_does_not_panic_on_a_version_text_that_is_not_ascii() {
+    // match.json's versions.* is cut to 12 bytes for the note; a multi-byte letter across byte 12 panicked
+    let copy = still_copy("replay-match-version-text");
+    let mut m = json(&copy.join("match.json"));
+    m["versions"]["engine_sha256"] = json!(format!("a{}", "é".repeat(6)));
+    std::fs::write(copy.join("match.json"), serde_json::to_string_pretty(&m).unwrap()).unwrap();
+    let (ok, said) = replay_cmd(&copy);
+    assert!(ok, "{said}");
+    assert!(said.contains("note: match.json versions.engine_sha256 is aéééé"), "{said}");
+}

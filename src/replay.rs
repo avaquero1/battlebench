@@ -100,7 +100,7 @@ fn replay_battle(base: &Path, rel: &str, in_round: bool) -> Result<Played, Strin
     let seed = summary["seed"].as_u64().ok_or("summary: seed missing")?;
     let round = summary["round"].as_u64().unwrap_or(1) as u32;
     let score = [summary["score"]["west"].as_u64().unwrap_or(0) as u32, summary["score"]["east"].as_u64().unwrap_or(0) as u32];
-    let (map, rules) = load::map(&read_host_json(base, join(rel, "map.json"))?)?;
+    let (map, rules) = load::map_bb1(&read_host_json(base, join(rel, "map.json"))?)?;
     if let Some(ms) = map.seed {
         let fresh = generate(&rules, ms);
         if fresh.walls != map.walls || fresh.starts != map.starts {
@@ -225,7 +225,7 @@ pub fn replay_match(dir: &Path) -> Result<Vec<Group>, String> {
     let mut notes = vec![];
     for (k, now) in [("engine_sha256", crate::versions::engine_sha256()), ("guest_sha256", crate::sandbox::guest_sha256())] {
         match m["versions"][k].as_str() {
-            Some(v) if v != now => notes.push(format!("match.json versions.{k} is {}…, this binary's is {}… (the files decide)", &v[..v.len().min(12)], &now[..12])),
+            Some(v) if v != now => notes.push(format!("match.json versions.{k} is {}…, this binary's is {}… (the files decide)", v.chars().take(12).collect::<String>(), &now[..12])),
             Some(_) => {}
             None => notes.push(format!("match.json has no versions.{k}")),
         }
