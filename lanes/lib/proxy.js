@@ -44,7 +44,11 @@
 //     estimate). The money limit counts it; the runner reports it beside the counted cost.
 //   - At SIGTERM/SIGINT/SIGHUP, every request still in flight writes its line (partial, with its estimate) first.
 //   - A body it can't read (over MAX_BODY, not JSON, a shape the checks don't expect) gets a 400 or 413 and nothing in
-//     the ledger: the box can send any bytes to its proxy, and none of them may stop the proxy or void the turn.
+//     the ledger: the box can send any bytes to its proxy, and none of them may stop the proxy or void the turn. So does
+//     an output cap (max_tokens) that is not a positive whole number: it would reserve a negative sum of the money limit.
+//   - What the box sends can't fill the disk or the proxy's memory: every string in a log or ledger line is cut to CLIP
+//     characters (with a marker), at most --max-connections sockets are open (the rest are dropped) and at most
+//     --max-pending requests are in the proxy at once (the next gets a 400, the model's own error, never a void).
 //
 // The auth module exports `apply(headers, secret)` (sets the login headers on a request whose login headers were
 // removed), optionally `read(file)` (a login that is more than one line: it reads
@@ -74,8 +78,20 @@ const MAX_DECODED = 64 * 1024 * 1024;
 /** Errors inside a 200 stream that are the request's own, not the provider failing (OpenAI codes, Anthropic types). */
 /** How often a request held by the money reservations is looked at again (ms). */
 const HOLD_POLL_MS = 200;
+/** A string in a log or ledger line is cut to this many characters: the model controls what a request says. */
+const CLIP = 200;
+/** How many sockets the proxy keeps open, and how many requests it holds or forwards at once (--max-connections, --max-pending). */
+const MAX_CONNECTIONS = 64, MAX_PENDING = 32;
 const OWN_ERRORS = new Set(['context_length_exceeded', 'invalid_prompt', 'invalid_request_error']);
 const isObj = (x) => !!x && typeof x === 'object' && !Array.isArray(x);
+/** A string cut to CLIP characters with a marker of how many were left out; anything else as it is. */
+const clip = (s) => (typeof s === 'string' && s.length > CLIP ? `${s.slice(0, CLIP)}…[+${s.length - CLIP} chars]` : s);
+/** Every string in a value cut by `clip`, through lists and objects: what the proxy writes to a file. */
+const clipAll = (x) => (typeof x === 'string' ? clip(x) : Array.isArray(x) ? x.map(clipAll) : isObj(x) ? Object.fromEntries(Object.entries(x).map(([k, v]) => [k, clipAll(v)])) : x);
+/** A string, or null: what a request says about its effort and thinking is logged only when it is text. */
+const textOrNull = (x) => (typeof x === 'string' ? x : null);
+/** Why an output cap can't be used, or null: it must be absent or a positive whole number (a negative one reserves a negative sum). */
+const badCap = (n) => (n === null || (Number.isSafeInteger(n) && n > 0) ? null : 'the output cap (max_tokens, max_output_tokens) must be a positive whole number');
 
 function args(argv) {
     const o = {};
@@ -89,6 +105,7 @@ function args(argv) {
     for (const k of need) if (!o[k]) throw new Error(`proxy: need --${k.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`);
     if (!o.tokenFile === !o.tokenEnv) throw new Error('proxy: need --token-file or --token-env (one of them)');
     if (o.protocol && !PROTOCOLS[o.protocol]) throw new Error(`proxy: --protocol ${o.protocol} (anthropic or responses)`);
+    for (const k of ['maxConnections', 'maxPending']) if (o[k] !== undefined && !(Number.isInteger(+o[k]) && +o[k] > 0)) throw new Error(`proxy: --${k.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)} ${o[k]} is not a positive whole number`);
     return o;
 }
 
@@ -239,15 +256,18 @@ function main() {
     const o = args(process.argv.slice(2));
     if (o.meter) return meterMain(o);
     const iso = () => new Date().toISOString();
-    const logLine = (x) => fs.appendFileSync(o.log, JSON.stringify(Object.assign({ t: iso() }, x)) + '\n');
-    const ledger = (x) => fs.appendFileSync(o.ledger, JSON.stringify(Object.assign({ t: iso() }, x)) + '\n');
+    const logLine = (x) => fs.appendFileSync(o.log, JSON.stringify(Object.assign({ t: iso() }, clipAll(x))) + '\n');
+    // The proxy's own events (its start, why it can't start) say what the operator's files are: nothing a request wrote.
+    const logEvent = (x) => fs.appendFileSync(o.log, JSON.stringify(Object.assign({ t: iso() }, x)) + '\n');
+    const ledger = (x) => fs.appendFileSync(o.ledger, JSON.stringify(Object.assign({ t: iso() }, clipAll(x))) + '\n');
+    const maxPending = +o.maxPending || MAX_PENDING;
     const auth = require(path.resolve(o.auth));
     const proto = PROTOCOLS[o.protocol || 'anthropic'];
     // The login: one line (a token), or what the auth module's read() makes of the file, read again for each request.
     const dynamic = !!auth.read && !!o.tokenFile;
     let token;
     try { token = o.tokenEnv ? envToken(o.tokenEnv) : dynamic ? auth.read(o.tokenFile) : readToken(o.tokenFile); } catch (e) {
-        logLine({ event: 'no-login', why: e.message });
+        logEvent({ event: 'no-login', why: e.message });
         console.error(`proxy: the benchmark login can't be used: ${e.message}`);
         process.exit(3);
     }
@@ -264,7 +284,7 @@ function main() {
     // cut(): write its line now (at shutdown)}.
     const flights = new Map();
     const reservedBy = (but) => { let usd = 0; for (const [k, f] of flights) if (k !== but) usd += f.usd; return usd; };
-    let failedAt = null, limitWritten = false, n = 0;
+    let failedAt = null, limitWritten = false, n = 0, pending = 0;
 
     const refuse = (res, status, type, message) => {
         res.writeHead(status, { 'content-type': 'application/json' });
@@ -283,6 +303,13 @@ function main() {
     const server = http.createServer((req, res) => {
         const id = ++n, t0 = Date.now();
         const p = req.url.split('?')[0];
+        pending++;
+        res.on('close', () => { pending--; });
+        if (pending > maxPending) {
+            logLine({ id, method: req.method, path: p, status: 400, why: `too many requests at once (over ${maxPending})` });
+            req.resume();
+            return refuse(res, 400, 'invalid_request_error', `too many requests at once (more than ${maxPending}): wait for one to end`);
+        }
         if (req.method !== 'POST' || !proto.modelPath(p)) {
             logLine({ id, method: req.method, path: p, status: 404, why: 'not a model endpoint' });
             req.resume();
@@ -302,7 +329,11 @@ function main() {
             const shape = proto.badShape(j);
             if (shape) { logLine({ id, path: p, status: 400, why: `body: ${shape}` }); return refuse(res, 400, 'invalid_request_error', `the body can't be read: ${shape}`); }
             const count = proto.isCount(p);
-            const { effort, thinking: thinkingSent, maxTokens, compaction } = proto.describe(j);
+            const described = proto.describe(j);
+            const { maxTokens, compaction } = described;
+            const effort = textOrNull(described.effort), thinkingSent = textOrNull(described.thinking);
+            const capWhy = badCap(maxTokens);
+            if (capWhy) { logLine({ id, path: p, status: 400, why: capWhy }); return refuse(res, 400, 'invalid_request_error', capWhy); }
             const base = { id, path: p, model: j.model || null, effort, thinking: thinkingSent, maxTokens };
             if (compaction) base.compaction = true;
             if (fs.existsSync(closedFile)) {
@@ -310,7 +341,7 @@ function main() {
                 logLine(Object.assign(base, { status: 400, why: `closed: ${why}` }));
                 return refuse(res, 400, 'invalid_request_error', `the benchmark stopped requests for this turn: ${why}`);
             }
-            const bad = proto.refuseBody(j, allowed);
+            const bad = clip(proto.refuseBody(j, allowed));
             if (bad) {
                 logLine(Object.assign(base, { status: 400, why: `refused: ${bad}` }));
                 ledger({ type: 'blocked', why: bad }); // the model's side (the header): the turn goes on as the CLI takes the 400
@@ -319,13 +350,13 @@ function main() {
             if (o.model && j.model !== o.model) {
                 logLine(Object.assign(base, { status: 400, why: `off-model: this side runs ${o.model}` }));
                 ledger({ type: 'off-model', model: j.model || null, count });
-                return refuse(res, 400, 'invalid_request_error', `this side runs ${o.model} only (asked: ${j.model})`);
+                return refuse(res, 400, 'invalid_request_error', `this side runs ${o.model} only (asked: ${clip(j.model)})`);
             }
             const model = priceId(P, j.model);
             if (!model) {
                 logLine(Object.assign(base, { status: 400, why: 'no price row' }));
                 ledger({ type: 'infra', what: `a request for ${j.model}, which has no price row (design 7.1)` });
-                return refuse(res, 400, 'invalid_request_error', `no price row for ${j.model}`);
+                return refuse(res, 400, 'invalid_request_error', `no price row for ${clip(j.model)}`);
             }
             let gone = false;
             res.on('close', () => { gone = true; });
@@ -382,7 +413,7 @@ function main() {
                 const lastPrompt = sum && sum.lastPrompt;
                 let done = false;
                 if (!count) {
-                    const reserve = prices.estimate({ lastPrompt, bodyBytes: raw.length, output: Math.min(base.maxTokens || prices.RESERVE_OUTPUT, prices.RESERVE_OUTPUT) });
+                    const reserve = prices.estimate({ lastPrompt, bodyBytes: raw.length, output: Math.max(0, Math.min(base.maxTokens || prices.RESERVE_OUTPUT, prices.RESERVE_OUTPUT)) });
                     flights.set(id, { usd: prices.priceRequest(prices.row(P, model), reserve).usd, cut: () => {
                         // no answer has come yet: the prompt as estimated, no output
                         if (done) return; done = true; flights.delete(id);
@@ -451,11 +482,23 @@ function main() {
                         const msg = String((errBody && ((errBody.error && errBody.error.message) || (errBody.base_resp && errBody.base_resp.status_msg))) || '');
                         if (st === 429 || st === 529 || st >= 500) { failedAt = failedAt === null ? t0 : failedAt; ledger({ type: 'upstream-error', status: st }); }
                         if (st === 401 || st === 403) ledger({ type: 'infra', what: `the upstream refused the benchmark's login (${st}${msg ? `: ${msg.slice(0, 120)}` : ''})` });
-                        logLine(Object.assign(base, { status: st, ms, error: msg.slice(0, 300) }));
+                        logLine(Object.assign(base, { status: st, ms, error: msg.slice(0, CLIP) }));
                     });
                     ures.on('data', (d) => { if (isSse) sse.push(d.toString('utf8')); else body.push(d); res.write(d); });
                     ures.on('end', () => { finish(false); res.end(); }); // the ledger line first, then the reply
-                    ures.on('error', () => finish(true));
+                    // The upstream's stream is cut (its connection lost, or closed before the reply was whole): the line of what
+                    // came, an upstream error (the provider failing, not the model), and the client's reply ended at once.
+                    const cutUp = (why) => guarded(id, p, null, () => {
+                        if (done) return;
+                        finish(true);
+                        if (!count && st === 200) {
+                            failedAt = failedAt === null ? t0 : failedAt;
+                            ledger({ type: 'upstream-error', status: st, code: 'stream_cut', what: why });
+                        }
+                        if (!res.writableEnded) res.destroy();
+                    });
+                    ures.on('error', (e) => cutUp(`the upstream stream failed (${e.code || e.message})`));
+                    ures.on('close', () => { if (!ures.complete) cutUp('the upstream stream ended before its reply was whole'); });
                     res.on('close', () => { if (!res.writableFinished) { ures.destroy(); finish(true); } });
                     if (flights.has(id)) flights.get(id).cut = () => finish(true);
                 });
@@ -474,17 +517,26 @@ function main() {
     try { fs.unlinkSync(o.listen); } catch (e) { /* none */ }
     // A socket that can't listen (its path too long, its folder gone or not writable) ends the proxy at once with the
     // reason in its log, exit 4: the lane then fails the turn as our side's, instead of waiting for the socket.
+    server.maxConnections = +o.maxConnections || MAX_CONNECTIONS;
+    // More sockets than that are dropped by the server at once; the log says so, at most once a second.
+    let dropAt = 0, dropped = 0;
+    server.on('drop', () => {
+        dropped++;
+        if (Date.now() - dropAt < 1000) return;
+        dropAt = Date.now();
+        logLine({ event: 'connections-dropped', why: `over ${server.maxConnections} open sockets`, count: dropped });
+    });
     server.on('error', (e) => {
         if (server.listening) return;
         const long = Buffer.byteLength(o.listen) > sock.MAX ? `; ${sock.tooLong(o.listen)}` : '';
         const why = `can't listen on ${o.listen}: ${e.code || e.message}${long}`;
-        logLine({ event: 'no-listen', why });
+        logEvent({ event: 'no-listen', why });
         console.error(`proxy: ${why}`);
         process.exit(4);
     });
     server.listen(o.listen, () => {
         fs.chmodSync(o.listen, 0o600);
-        logLine({ event: 'up', upstream: up.socketPath ? 'unix socket (test)' : up.host, tokenSha256: tokenSha, limitUsd, tools: allowed });
+        logEvent({ event: 'up', upstream: up.socketPath ? 'unix socket (test)' : up.host, tokenSha256: tokenSha, limitUsd, tools: allowed });
         console.log('ready');
     });
     // A request still in flight writes its line first (what came of it, and the estimate), so no charge is lost.
@@ -495,4 +547,4 @@ function main() {
 }
 
 if (require.main === module) main();
-module.exports = { PROTOCOLS, MAX_BODY, MAX_DECODED, OWN_ERRORS, badShape, refuseBody, tokensOf, thinkingOf, sseUsage, priceId, readToken, envToken, upstreamOf };
+module.exports = { PROTOCOLS, MAX_BODY, MAX_DECODED, MAX_CONNECTIONS, MAX_PENDING, CLIP, OWN_ERRORS, clip, clipAll, badCap, badShape, refuseBody, tokensOf, thinkingOf, sseUsage, priceId, readToken, envToken, upstreamOf };

@@ -21,8 +21,8 @@
 //      refused the session write (the side's own failure).
 // The lane prints the tool log (`tool_use` lines) and bbn's own events to stdout, which the runner keeps as lane.out; the
 // message lines go to the session file only.
-// Settings, as claude-turn.js: the local settings' lanes["<kind>/<name>"] (upstream), with BB_CLAUDE_UPSTREAM over it (tests
-// point the upstream at a fake: unix:/path).
+// Settings, as claude-turn.js: the local settings' lanes["<kind>/<name>"] (upstream), with BB_CLAUDE_UPSTREAM over it on the
+// Messages protocol and BB_CODEX_UPSTREAM on the Responses protocol (tests point the upstream at a fake: unix:/path).
 const cp = require('child_process');
 const crypto = require('crypto');
 const fs = require('fs');
@@ -115,6 +115,14 @@ function effortFor(model, asked) {
     return { sent: map[a] };
 }
 
+/** Where the lane's proxy forwards: a test's override for the lane's own protocol, else the local settings, else the lane's file.
+ * The Messages protocol takes BB_CLAUDE_UPSTREAM and the Responses protocol BB_CODEX_UPSTREAM, never the other's: a key
+ * must only go to the provider it belongs to, even when an operator has exported the other lane's variable. */
+function upstreamFor(protocol, env, cfg, ln) {
+    const override = protocol === 'responses' ? env.BB_CODEX_UPSTREAM : env.BB_CLAUDE_UPSTREAM;
+    return override || cfg.upstream || ln.upstream;
+}
+
 /** One turn. `login` is the lane's, as claude-turn.js has it: { auth, secret: {env} | {file} | {error}, boxEnv, oneModel, meter }. */
 async function turn(login) {
     const fail = (what) => { ledger({ type: 'infra', what }); note(`our side failed: ${what}`); return 75; };
@@ -126,7 +134,7 @@ async function turn(login) {
     if (ef.error) return fail(ef.error);
     if (login.secret.error) return fail(login.secret.error);
     const lg = login.secret.env ? { args: ['--token-env', login.secret.env], from: 'env' } : { args: ['--token-file', expand(login.secret.file)], from: 'file' };
-    const upstream = E.BB_CLAUDE_UPSTREAM || laneCfg.upstream || lane.upstream;
+    const upstream = upstreamFor(lane.protocol, E, laneCfg, lane);
     if (await meterGate(login, upstream, lg)) return 0; // a plan's window nearly empty: the match is held before any request
 
     // The proxy, outside the box. Its socket folder holds the socket only (the box sees that folder as /run/proxy).
@@ -254,4 +262,4 @@ function run(login) {
     });
 }
 
-module.exports = { run, readMessages, sessionText, effortFor };
+module.exports = { run, readMessages, sessionText, effortFor, upstreamFor };

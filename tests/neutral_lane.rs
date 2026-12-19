@@ -91,6 +91,8 @@ struct Run {
     out: PathBuf,
     result: Value,
     fake_log: Vec<Value>,
+    /// What the other protocol's fake (with its own key) was asked: nothing, if the lane keeps to its own upstream.
+    decoy_log: Vec<Value>,
     runner_out: String,
 }
 
@@ -126,6 +128,36 @@ impl Lane {
             Lane::OpenAi => "OPENAI_API_KEY",
         }
     }
+    /// The variable that points this lane's proxy at its fake (a test hook; the supported way is the lane's `upstream` setting).
+    fn upstream_env(self) -> &'static str {
+        match self {
+            Lane::Claude => "BB_CLAUDE_UPSTREAM",
+            Lane::OpenAi => "BB_CODEX_UPSTREAM",
+        }
+    }
+    /// The other lane's variable and fake: set to a second fake that holds a second key, to show it is never asked.
+    fn other(self) -> Lane {
+        match self {
+            Lane::Claude => Lane::OpenAi,
+            Lane::OpenAi => Lane::Claude,
+        }
+    }
+}
+
+/// Starts a fake upstream of `lane`'s protocol on `dir/<name>.sock`: it answers `steps` and logs to `dir/<name>.log`.
+fn start_fake(lane: Lane, dir: &Path, name: &str, secret: &str, steps: &Value) -> (Fake, PathBuf, PathBuf) {
+    let sock = dir.join(format!("{name}.sock"));
+    let log = dir.join(format!("{name}.log"));
+    let script = json!({
+        "log": log, "tokenSha256": hex(&Sha256::digest(secret.as_bytes())),
+        "model": lane.model(), "byCall": true, "steps": steps, "meterFile": dir.join(format!("{name}-meter.json")), "logBodies": true,
+    });
+    std::fs::write(dir.join(format!("{name}.json")), script.to_string()).unwrap();
+    let mut child = Command::new("node").arg(repo().join(lane.fake())).arg(dir.join(format!("{name}.json"))).arg(&sock).stdout(Stdio::piped()).spawn().unwrap();
+    let mut first = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut first).unwrap();
+    assert_eq!(first.trim(), "ready");
+    (Fake(child), sock, log)
 }
 
 /// Plays one match: side A on the neutral lane against the fake, side B `house:still`. `steps` are the fake's answers,
@@ -171,17 +203,13 @@ fn play_on(lane: Lane, name: &str, steps: Value, build_s: u32) -> Option<(Run, S
                 .collect(),
         ),
     };
-    let sock = dir.join("fake.sock");
-    let script = json!({
-        "log": dir.join("fake.log"), "tokenSha256": hex(&Sha256::digest(secret.as_bytes())),
-        "model": lane.model(), "byCall": true, "steps": steps, "meterFile": dir.join("meter.json"), "logBodies": true,
-    });
-    std::fs::write(dir.join("script.json"), script.to_string()).unwrap();
-    let mut child = Command::new("node").arg(repo().join(lane.fake())).arg(dir.join("script.json")).arg(&sock).stdout(Stdio::piped()).spawn().unwrap();
-    let mut first = String::new();
-    BufReader::new(child.stdout.take().unwrap()).read_line(&mut first).unwrap();
-    assert_eq!(first.trim(), "ready");
-    let fake = Fake(child);
+    let (fake, sock, fake_log_file) = start_fake(lane, &dir, "fake", &secret, &steps);
+    // A second fake of the other protocol, with a second key. Its variable is set too, as an operator's might be for the
+    // other lane: a lane that picks the wrong one would send its key and its requests here.
+    let mut raw2 = [0u8; 24];
+    std::fs::File::open("/dev/urandom").unwrap().read_exact(&mut raw2).unwrap();
+    let decoy_secret = format!("bb1test-{}", hex(&raw2));
+    let (decoy, decoy_sock, decoy_log_file) = start_fake(lane.other(), &dir, "decoy", &decoy_secret, &json!([]));
 
     let mut cfg: Value = serde_json::from_str(&std::fs::read_to_string(repo().join("config.example.json")).unwrap()).unwrap();
     cfg["workbench"] = json!(dir.join("no-workbench"));
@@ -201,17 +229,21 @@ fn play_on(lane: Lane, name: &str, steps: Value, build_s: u32) -> Option<(Run, S
         .arg(&out)
         .env("BB_QUIET", "1")
         .env("BB_CONFIG", dir.join("config.json"))
-        .env("BB_CLAUDE_UPSTREAM", format!("unix:{}", sock.display()))
+        .env(lane.upstream_env(), format!("unix:{}", sock.display()))
+        .env(lane.other().upstream_env(), format!("unix:{}", decoy_sock.display()))
         .env(lane.key_env(), &secret)
+        .env(lane.other().key_env(), &decoy_secret)
         .env_remove("BB_HOOK")
         .output()
         .unwrap();
     drop(fake);
+    drop(decoy);
     let runner_out = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
     assert!(o.status.success(), "{runner_out}\n{}", std::fs::read_to_string(out.join("runner.log")).unwrap_or_default());
     let result: Value = serde_json::from_str(&std::fs::read_to_string(out.join("result.json")).unwrap()).unwrap();
-    let fake_log = jsonl(&dir.join("fake.log"));
-    Some((Run { dir, out, result, fake_log, runner_out }, secret))
+    let fake_log = jsonl(&fake_log_file);
+    let decoy_log = jsonl(&decoy_log_file);
+    Some((Run { dir, out, result, fake_log, decoy_log, runner_out }, secret))
 }
 
 const FIVE: [&str; 5] = ["edit_file", "end_turn", "read_file", "shell", "write_file"];
@@ -294,6 +326,7 @@ fn a_match_on_the_neutral_lane_plays_end_to_end() {
     // exactly the harness's five tools, adaptive thinking, and no Claude Code header
     let main: Vec<&Value> = r.fake_log.iter().filter(|x| x["main"] == true).collect();
     assert_eq!(main.len(), 9, "{:#?}", r.fake_log);
+    assert!(r.decoy_log.is_empty(), "the lane asked the other protocol's upstream (its key went there too): {:#?}", r.decoy_log);
     assert!(r.fake_log.iter().all(|x| x["authOk"] == true && x["authScheme"].is_null() && x["xApiKey"] == true), "{:#?}", r.fake_log);
     for x in &main {
         assert_eq!((x["answer"].as_u64(), x["effort"].as_str(), x["thinking"].as_str()), (Some(200), Some("low"), Some("adaptive")));
@@ -353,7 +386,7 @@ fn a_match_on_the_neutral_lane_plays_end_to_end() {
     for h in &hosts {
         assert!(!host.contains(h.as_str()), "a host path in the session: {h}");
     }
-    for k in ["ANTHROPIC_API_KEY", "BB_LEDGER", "BB_STATE", "BB_BBN_", "BB_MODEL", "BB_EFFORT", "BB_RESUME", "BB_CLAUDE_UPSTREAM"] {
+    for k in ["ANTHROPIC_API_KEY", "BB_LEDGER", "BB_STATE", "BB_BBN_", "BB_MODEL", "BB_EFFORT", "BB_RESUME", "BB_CLAUDE_UPSTREAM", "BB_CODEX_UPSTREAM"] {
         assert!(!host.contains(k), "{k} in the box");
     }
     // lane.out is the tool log the diagnostics read: Grounded, as for a Claude Code lane
@@ -388,6 +421,7 @@ fn a_match_on_the_neutral_openai_lane_plays_end_to_end() {
     // exactly the harness's five tools as function tools, and the box's own placeholder is gone
     let main: Vec<&Value> = r.fake_log.iter().filter(|x| x["main"] == true).collect();
     assert_eq!(main.len(), 9, "{:#?}", r.fake_log);
+    assert!(r.decoy_log.is_empty(), "the lane asked the other protocol's upstream (its key went there too): {:#?}", r.decoy_log);
     assert!(r.fake_log.iter().all(|x| x["authOk"] == true && x["authScheme"] == "Bearer" && x["apiKeyHeader"] == false), "{:#?}", r.fake_log);
     for x in &main {
         assert_eq!((x["answer"].as_u64(), x["effort"].as_str(), x["store"].as_bool(), x["path"].as_str()), (Some(200), Some("low"), Some(false), Some("/responses")));
@@ -450,7 +484,7 @@ fn a_match_on_the_neutral_openai_lane_plays_end_to_end() {
     for h in &hosts {
         assert!(!host.contains(h.as_str()), "a host path in the session: {h}");
     }
-    for k in ["OPENAI_API_KEY", "BB_LEDGER", "BB_STATE", "BB_BBN_", "BB_MODEL", "BB_EFFORT", "BB_RESUME", "BB_CLAUDE_UPSTREAM"] {
+    for k in ["OPENAI_API_KEY", "BB_LEDGER", "BB_STATE", "BB_BBN_", "BB_MODEL", "BB_EFFORT", "BB_RESUME", "BB_CLAUDE_UPSTREAM", "BB_CODEX_UPSTREAM"] {
         assert!(!host.contains(k), "{k} in the box");
     }
     assert!(!host.contains(key.as_str()), "the cache key is the lane's: the model's shell doesn't see it");

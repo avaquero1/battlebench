@@ -10,6 +10,8 @@
 //                                                          "stopReason" sets the stop reason (default tool_use or end_turn)
 //   { "status": 429, "headers": {...}, "body": {...} }     an error answer (a plan window that ran out...)
 //   { "sseError": { "type": "...", "message": "..." } }    a 200 stream: message_start (with usage), then an `error` event
+//   { "cutStream": true }                                  a 200 stream: message_start (with usage) and one text delta, then the
+//                                                          socket is destroyed (a connection lost mid-stream)
 //   any step may add "setMeter": {...} (written to the script's meterFile as JSON: a fake usage meter),
 //   "delayMs": N (wait before answering), "usage": {...} (this step's token counts),
 //   "window": true (a 5-hour usage window: the first time, the fake meter's window empties and the answer
@@ -176,6 +178,13 @@ const server = http.createServer((req, res) => {
             res.write(`event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: `msg_fake_${++served}`, model: j.model, usage: usageBlock(u) } })}\n\n`);
             res.write(`event: error\ndata: ${JSON.stringify({ type: 'error', error: step.sseError })}\n\n`);
             return res.end();
+        }
+        if (step.cutStream) {
+            log(Object.assign(entry, { main, step: n, answer: 200, sent: 'cut stream' }));
+            res.writeHead(200, { 'content-type': 'text/event-stream' });
+            res.write(`event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: `msg_fake_${++served}`, model: j.model, usage: usageBlock(u) } })}\n\n`);
+            res.write(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'x'.repeat(400) } })}\n\n`);
+            return setTimeout(() => res.socket.destroy(), 100);
         }
         const m = message(j.model, step, u);
         log(Object.assign(entry, { main, step: n, answer: 200, usage: u, sent: step.tool ? `tool:${step.tool}` : step.blocks ? 'blocks' : 'text' }));

@@ -276,6 +276,132 @@ test('proxy: a body of the wrong shape gets a 400 with nothing in the ledger, an
     px.stop(); fake.stop();
 });
 
+// ---- limits on what a request can make the proxy write or hold --------------------------------------------------------
+
+const lineLengths = (file) => fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => l.length);
+
+test('proxy: a long string in a request is cut to 200 characters in the ledger and the log, and both files stay small', async () => {
+    const fake = await startFake('p-long', { steps: [{ text: 'a' }], byCall: true });
+    const px = await startProxy('p-long', fake, { model: 'claude-haiku-5-5' });
+    const big = 'M'.repeat(2e6);
+    // a model name, a tool name, an effort and a thinking type, 2 MB each; the proxy forwards none of the first two
+    let r = await call(px.sock, msg({ model: big }));
+    assert.strictEqual(r.status, 400);
+    assert.ok(r.body.length < 1000, `the refusal echoes ${r.body.length} bytes`);
+    r = await call(px.sock, msg({ tools: [tool(big)] }));
+    assert.strictEqual(r.status, 400);
+    assert.ok(r.body.length < 1000, `the refusal echoes ${r.body.length} bytes`);
+    r = await call(px.sock, msg({ output_config: { effort: big }, thinking: { type: big } }));
+    assert.strictEqual(r.status, 200);
+    assert.strictEqual(fake.log().length, 1, 'only the last request was forwarded');
+    const led = path.join(px.dir, 'ledger.jsonl'), plog = path.join(px.dir, 'proxy.log');
+    assert.ok(fs.statSync(led).size < 5000, `the ledger is ${fs.statSync(led).size} bytes`);
+    assert.ok(fs.statSync(plog).size < 8000, `the log is ${fs.statSync(plog).size} bytes`);
+    assert.ok(Math.max(...lineLengths(led), ...lineLengths(plog)) < 1500, 'no line is long');
+    const off = px.ledger().find((x) => x.type === 'off-model');
+    assert.match(off.model, /^M{200}…\[\+1999800 chars\]$/);
+    const blocked = px.ledger().find((x) => x.type === 'blocked').why;
+    assert.ok(blocked.length < 260 && /…\[\+\d+ chars\]$/.test(blocked), blocked.slice(0, 300));
+    px.stop(); fake.stop();
+});
+
+test('proxy: more connections or pending requests than the caps are refused, not served, and the proxy keeps serving', async () => {
+    const net = require('net');
+    const fake = await startFake('p-caps', { steps: Array.from({ length: 4 }, () => ({ text: 'a', delayMs: 1500 })), byCall: true });
+    const px = await startProxy('p-caps', fake, { args: ['--max-connections', '4', '--max-pending', '2'] });
+    // pending: two requests wait for the upstream; a third is a 400 at once, and only two reach the upstream
+    const t0 = Date.now();
+    const rs = await Promise.all([0, 1, 2].map((i) => new Promise((resolve) => setTimeout(() => call(px.sock, msg()).then((r) => resolve(Object.assign(r, { ms: Date.now() - t0 }))), i * 100))));
+    const refused = rs.filter((r) => r.status === 400);
+    assert.deepStrictEqual(rs.map((r) => r.status).sort(), [200, 200, 400]);
+    assert.ok(refused[0].ms < 1000, `refused after ${refused[0].ms} ms`);
+    assert.match(refused[0].body, /too many requests at once/);
+    assert.strictEqual(fake.log().filter((x) => x.main).length, 2);
+    assert.ok(!px.ledger().some((x) => x.type === 'infra' || x.type === 'upstream-error'), 'a refusal is the model\'s own, not a void');
+    px.stop();
+    // connections: six idle sockets on a fresh proxy; it takes four and drops the rest
+    const px2 = await startProxy('p-caps2', fake, { args: ['--max-connections', '4', '--max-pending', '2'] });
+    const socks = [];
+    let closed = 0;
+    for (let i = 0; i < 6; i++) {
+        const c = net.connect(px2.sock);
+        c.on('error', () => {}); c.on('close', () => { closed++; });
+        socks.push(c);
+        await new Promise((r) => setTimeout(r, 50));
+    }
+    await new Promise((r) => setTimeout(r, 300));
+    assert.strictEqual(closed, 2, `${closed} of 6 sockets were dropped`);
+    for (const c of socks) c.destroy();
+    await new Promise((r) => setTimeout(r, 300));
+    assert.strictEqual(px2.child.exitCode, null, 'the proxy is still up');
+    assert.strictEqual((await call(px2.sock, msg())).status, 200);
+    px2.stop(); fake.stop();
+});
+
+test('proxy: an output cap that is not a positive whole number is a 400, and reserves nothing', async () => {
+    const fake = await startFake('p-cap8', { steps: [{ text: 'ok' }], byCall: true });
+    const px = await startProxy('p-cap8', fake, { usd: 0.003 });
+    for (const cap of [-1e12, -1, 1.5, 'lots', [8000], { n: 1 }, true, 1e300]) {
+        const r = await call(px.sock, msg({ max_tokens: cap }));
+        assert.strictEqual(r.status, 400, `${JSON.stringify(cap)}`);
+        assert.match(r.body, /max_tokens/);
+    }
+    assert.strictEqual(fake.log().length, 0, 'nothing was forwarded');
+    assert.deepStrictEqual(px.ledger(), [], 'nothing in the ledger: the model\'s own error');
+    assert.strictEqual((await call(px.sock, msg({ max_tokens: 8000 }))).status, 200);
+    assert.strictEqual((await call(px.sock, { ...msg(), max_tokens: undefined })).status, 200); // no cap at all is fine
+    px.stop(); fake.stop();
+});
+
+test('proxy: an upstream stream cut mid-way ends the client\'s reply at once and is an upstream error, not the model\'s', async () => {
+    const fake = await startFake('p-cutstream', { steps: [{ cutStream: true }, { text: 'ok' }], byCall: true });
+    const px = await startProxy('p-cutstream', fake);
+    const t0 = Date.now();
+    const seen = await new Promise((resolve) => {
+        const data = Buffer.from(JSON.stringify(msg()));
+        const ev = [];
+        const req = require('http').request({ socketPath: px.sock, method: 'POST', path: '/v1/messages', headers: { 'content-type': 'application/json', 'content-length': data.length } }, (res) => {
+            ev.push(`status ${res.statusCode}`);
+            res.on('data', () => {});
+            res.on('end', () => ev.push('end'));
+            res.on('aborted', () => ev.push('aborted'));
+            res.on('error', () => ev.push('error'));
+            res.on('close', () => { ev.push('close'); clearTimeout(timer); resolve(ev); });
+        });
+        req.on('error', () => ev.push('req-error'));
+        const timer = setTimeout(() => { req.destroy(); resolve(ev.concat('still waiting')); }, 3000);
+        req.end(data);
+    });
+    assert.ok(!seen.includes('still waiting'), `the client waited: ${seen}`);
+    assert.ok(Date.now() - t0 < 2500, `the client's reply ended after ${Date.now() - t0} ms`);
+    assert.ok(!seen.includes('end'), `a cut reply must not look complete: ${seen}`);
+    const l = px.ledger();
+    assert.deepStrictEqual(l.map((x) => x.type), ['request', 'upstream-error']);
+    assert.strictEqual(l[0].partial, true);
+    assert.ok(l[0].estimate && l[0].estimate.output > 0, 'the cut stream is estimated');
+    assert.deepStrictEqual([l[1].status, l[1].code], [200, 'stream_cut']);
+    // the next request that goes through is a `retry` line, as after any upstream error
+    assert.strictEqual((await call(px.sock, msg())).status, 200);
+    assert.deepStrictEqual(px.ledger().map((x) => x.type), ['request', 'upstream-error', 'retry', 'request']);
+    px.stop(); fake.stop();
+});
+
+test('neutral lanes: BB_CLAUDE_UPSTREAM sets the Messages protocol\'s upstream only, BB_CODEX_UPSTREAM the Responses protocol\'s', () => {
+    // neutral-turn.js reads its lane's folder when it is loaded, so it is loaded in a child, as laneLogin does
+    const code = `const nt = require(${JSON.stringify(path.join(LANES, 'lib', 'neutral-turn.js'))});
+        const E = { BB_CLAUDE_UPSTREAM: 'unix:/claude', BB_CODEX_UPSTREAM: 'unix:/openai' };
+        const cfg = { upstream: 'https://from-settings' }, ln = { upstream: 'https://from-lane' };
+        console.log(JSON.stringify([nt.upstreamFor('anthropic', E, cfg, ln), nt.upstreamFor(undefined, E, cfg, ln), nt.upstreamFor('responses', E, cfg, ln),
+            nt.upstreamFor('responses', { BB_CLAUDE_UPSTREAM: 'unix:/claude' }, cfg, ln), nt.upstreamFor('anthropic', { BB_CODEX_UPSTREAM: 'unix:/openai' }, {}, ln)]));`;
+    const dir = path.join(LANES, 'api-key', 'neutral-openai');
+    const env = { PATH: process.env.PATH, BB_LANE_DIR: dir, BB_LANE: 'api-key/neutral-openai', BB_MODEL: 'gpt-6.3-astra', BB_LEDGER: '/dev/null', BB_LOG: '/dev/null', BB_STATE: os.tmpdir() };
+    const r = spawnSync(process.execPath, ['-e', code], { encoding: 'utf8', env });
+    assert.strictEqual(r.status, 0, r.stderr);
+    // the Messages protocol takes the Claude variable (also when the lane names none), the Responses protocol the OpenAI one,
+    // and a variable of the other protocol is ignored: the settings, then the lane's file, decide
+    assert.deepStrictEqual(JSON.parse(r.stdout), ['unix:/claude', 'unix:/claude', 'unix:/openai', 'https://from-settings', 'https://from-lane']);
+});
+
 test('after the tests: the test login is in no file the proxies or the fake wrote', () => {
     assert.deepStrictEqual(tokenHits(TMP), []);
 });
