@@ -467,6 +467,10 @@ fn a_refused_hand_in_after_the_disk_cap_cut_keeps_the_disk_cap_as_the_reason() {
     let phases = r["sides"]["A"]["phases"].as_array().unwrap().clone();
     let row = phases.iter().find(|p| p["phase"] == "break-1").unwrap();
     assert_eq!(row["ended"], "disk-cap", "{row:#}");
+    // the stand-in links tank.js before it fills the disk, so the cut always meets a link: without this line the test
+    // would pass on a cut that came first, with no refused hand-in at all
+    let hit = row["limits_hit"].to_string();
+    assert!(hit.contains("host file refused: ") && hit.contains("symbolic link"), "the link was refused at the hand-in: {hit}");
     let log = std::fs::read_to_string(out.join("runner.log")).unwrap();
     assert!(log.contains("side A break-1: ended (disk-cap)"), "{log}");
     assert!(std::fs::read_to_string(out.join("sides/A/phases/break-1/check.txt")).unwrap().starts_with("the side went over its disk cap:"));
