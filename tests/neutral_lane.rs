@@ -592,7 +592,11 @@ fn the_neutral_harness_tests_pass() {
     };
     let out = String::from_utf8_lossy(&o.stdout);
     assert!(o.status.success(), "{out}{}", String::from_utf8_lossy(&o.stderr));
-    assert!(out.contains("pass 36") && out.contains("fail 0"), "{out}");
+    // every test in the file is in the report: a test that writes over node's stdout once dropped one (36 of 37)
+    let file = std::fs::read_to_string(repo().join("lanes/lib/test/neutral.test.js")).unwrap();
+    let n = file.lines().filter(|l| l.starts_with("test(")).count();
+    let said = |s: String| out.lines().any(|l| l.trim_start_matches(['ℹ', '#', ' ']).trim_end() == s);
+    assert!(n >= 37 && said(format!("tests {n}")) && said(format!("pass {n}")) && said("fail 0".into()), "{n} tests in the file\n{out}");
 }
 
 /// A link the model left where the lane puts the session in the box (home/.bbn/session.json): break 1's resume meets it.
