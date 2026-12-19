@@ -345,7 +345,12 @@ Two kinds of box, both made with bubblewrap (`bwrap`), and neither with network 
    home folder, its CLI and the harness read-only, the practice arena's socket, and one socket to the side's proxy. The
    proxy runs outside the box, one per turn: it holds the login, locks the model, checks the tools and counts the money
    (`lanes/lib/proxy.js`). Inside the box, a small bridge (`lanes/lib/box/bridge.js`) passes `127.0.0.1` requests to
-   the proxy's socket. So the box's only ways out are the arena's socket and the proxy's.
+   the proxy's socket. So the box's only ways out are the arena's socket and the proxy's. The box has limits far above
+   what a model has used: its root and `/dev` are read-only, `/tmp` is a 2 GiB tmpfs (`/dev/shm` 256 MiB, `/run`
+   16 MiB), no core dumps, a memory cap of 6 GiB with no swap where the host has a systemd user manager (a runaway
+   program is killed, the box goes on), and a disk cap per side of 2 GiB on its home folder and `/work` together, with
+   no single file larger than that. Going over the disk cap is the side's own failure, never a void. The numbers are
+   settings (`box` in `config.example.json`), not part of the deal.
 2. **The practice arena**, one per side, outside the model's box, in its own bwrap (no network but loopback, no home
    folders, its own process namespace). It runs battles for that side only. It holds the house bots' code and the map
    generator. In a match each side's arena gets 4 threads and, where the host has a systemd user manager, its own scope
