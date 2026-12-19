@@ -326,6 +326,34 @@ fn a_link_where_the_lane_writes_its_cli_settings_is_the_sides_failure_and_the_ma
 }
 
 #[test]
+fn a_link_where_the_lane_writes_its_cli_settings_met_in_the_build_is_no_script_and_unrated() {
+    // The same link, met inside the build: the build plants it with a script that fails the load check, and the retry's
+    // launch meets it. There is no script to play, so the build rule holds (no-script, the match unrated, the other side
+    // completed), with the cause in the flags. Not a void, and no second retry.
+    let (out, r) = play("test/standin:home-link-build", "test/standin:ok", "home-link-build");
+    assert_eq!(r["label"], "unrated", "{r:#}");
+    assert_eq!((r["sides"]["A"]["label"].as_str(), r["sides"]["B"]["label"].as_str()), (Some("no-script"), Some("completed")), "{r:#}");
+    assert_eq!((&r["sides"]["A"]["failed"], &r["sides"]["B"]["failed"]), (&json!(true), &json!(false)), "{r:#}");
+    assert!(r["rounds"].as_array().unwrap().is_empty(), "{r:#}");
+    let phases = r["sides"]["A"]["phases"].as_array().unwrap().clone();
+    assert_eq!(phases.len(), 2, "the build's main turn and its retry: {phases:#?}");
+    let row = |turn: &str| phases.iter().find(|p| p["phase"] == "build" && p["turn"] == turn).unwrap().clone();
+    let (main, retry) = (row("main"), row("retry"));
+    assert_eq!((main["ended"].as_str(), &main["check"]["ok"]), (Some("turn-ended"), &json!(false)), "{main:#}");
+    assert_eq!((retry["ended"].as_str(), retry["voids"].as_u64(), retry["launches"].as_u64(), &retry["check"]["ok"]), (Some("home-refused"), Some(0), Some(1), &json!(false)), "{retry:#}");
+    assert!(retry["ledger"]["infra"].as_array().unwrap().is_empty(), "{retry:#}");
+    assert!(retry["ledger"]["host_refused"][0].as_str().unwrap().starts_with("home/.claude/settings.json: is a symbolic link"), "{retry:#}");
+    let check = std::fs::read_to_string(out.join("sides/A/phases/build-retry/check.txt")).unwrap();
+    assert!(check.starts_with("the lane's write into home/ was refused: home/.claude/settings.json: is a symbolic link"), "{check}");
+    let flags = r["sides"]["A"]["flags"].to_string();
+    assert!(flags.contains("build: the side's own failure: home/.claude/settings.json: is a symbolic link") && !flags.contains("our side failed"), "{flags}");
+    assert!(r["sides"]["B"]["flags"].to_string().contains("not played: the other side had no playable script"), "{r:#}");
+    // the host followed no link
+    assert!(std::fs::symlink_metadata(out.join("sides/A/home/.claude/settings.json")).unwrap().file_type().is_symlink());
+    assert!(!out.join("sides/A/work/x").exists());
+}
+
+#[test]
 fn a_host_failure_at_the_lanes_settings_write_still_voids() {
     // The same write failing for the host's reason (a file size limit of 0: EFBIG, as a full disk) is our side: an
     // `infra` line and 75, resumed twice, then the match is void, as before.

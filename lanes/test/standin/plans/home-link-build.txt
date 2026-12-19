@@ -1,0 +1,5 @@
+# home-link-build: the build leaves a link where the lane writes its CLI's settings (home/.claude/settings.json) and a
+# script that fails the load check; the retry's launch (a relaunch inside the build) meets the link: the side's own
+# failure with no script in the build, so the build rule: no-script, the match unrated, no void (tests/match.rs)
+build main link-home-bad
+build retry home
