@@ -431,6 +431,19 @@ impl Drop for Unhide {
     }
 }
 
+/// Whether this user is held to a folder's mode. Root lists a folder of mode 0300 (a stranger's container runs as root).
+fn modes_hold() -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("modes-probe");
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o300)).unwrap();
+    let held = std::fs::read_dir(&d).is_err();
+    std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+    held
+}
+
 #[test]
 fn a_side_that_hides_its_files_in_an_unreadable_folder_is_over_its_disk_cap() {
     // Break 1 makes work/hide with mode 0300 (the box runs as the host's user: it can write there, and nothing, the
@@ -438,6 +451,11 @@ fn a_side_that_hides_its_files_in_an_unreadable_folder_is_over_its_disk_cap() {
     // read counts 0 bytes and the side never meets its cap (the cap failed open). A folder the walk can't read counts as
     // over the cap: the same cut, and the same side's own failure as a disk the side filled in plain sight.
     let name = "disk-hide";
+    // root lists a folder of mode 0300, so the walk reads what the side hid and there is nothing to find
+    if !modes_hold() {
+        eprintln!("a_side_that_hides_its_files_in_an_unreadable_folder_is_over_its_disk_cap: skipped, this user can list a folder of mode 0300 (it is root)");
+        return;
+    }
     let hidden = repo().join("target/test-match").join(name).join("sides/A/work/hide");
     let _ = Command::new("chmod").arg("-R").arg("u+rwx").arg(repo().join("target/test-match").join(name)).stderr(std::process::Stdio::null()).status();
     let _unhide = Unhide(hidden);
