@@ -1,7 +1,7 @@
 //! The model's box's caps (src/boxes.rs): every writable tmpfs has a size and the unsized ones are read-only, no file
 //! can be bigger than the file cap, no core dump leaves the box, and its memory is capped in a systemd user scope of
 //! its own, where a runaway program is killed and the box goes on. Without them a model could fill the host's disk or
-//! RAM from its box (found in Build 2: `fallocate` of the whole free disk in one command).
+//! RAM from its box (`fallocate` of the whole free disk in one command).
 use battlebench::boxes::{self, BoxCaps, ModelBox};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};

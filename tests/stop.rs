@@ -1,5 +1,5 @@
-//! A stopped match leaves no lane running (cycles.md, Stabilize 2 item 7a). A lane runs in a process group of its own, so
-//! a signal to the runner never reached it: on 12-18 a `kill -INT` to a match's runner left side B's lane (lane.js, its
+//! A stopped match leaves no lane running. A lane runs in a process group of its own, so
+//! a signal to the runner never reached it: once a `kill -INT` to a match's runner left side B's lane (lane.js, its
 //! proxy and bbn) running, re-parented to systemd, still able to spend the plan. Now SIGINT, SIGTERM or SIGHUP to the
 //! runner cuts every lane as a void does, waits until each has exited, ends both arenas, and the folder says the match
 //! was stopped: result.json's `stopped` (the signal, the time, the phase, each side's lane), the stat sheet and the
@@ -113,7 +113,7 @@ enum When {
     Break,
 }
 
-/// How the signal comes. `Runner`: `kill -SIG <runner>`. `HangUp`: the 12-18 16:16 case, a chat that started the
+/// How the signal comes. `Runner`: `kill -SIG <runner>`. `HangUp`: a chat that started the
 /// runner was restarted: the runner is a job of its own (a process group, with its arenas), the reader of its stdout
 /// and stderr is gone, and the signal goes to the whole job.
 #[derive(Clone, Copy, PartialEq)]
@@ -271,7 +271,7 @@ fn sigterm_in_a_break_cuts_every_lane_and_keeps_the_round_played() {
     stop_with("SIGTERM", 143, When::Break, How::Runner, "stop-term-break");
 }
 
-/// 12-18 16:16: a runner started from a chat died when the chat was restarted. The hang-up goes to the runner's whole
+/// A runner started from a chat died when the chat was restarted. The hang-up goes to the runner's whole
 /// job and nobody reads its output any more; it still cuts every lane, waits, and writes the folder.
 #[test]
 fn a_hang_up_of_the_runners_job_cuts_every_lane_and_waits_for_it() {

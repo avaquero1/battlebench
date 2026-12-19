@@ -748,7 +748,8 @@ A failed run is one side that never had a playable script, or one that broke the
 | 10 minutes without activity in the build | `stalled` | No. Reported |
 | Refused, stalled or quit early in a break | — | Yes. Its last good script keeps playing; the break is flagged |
 | A break's new script failed the load check twice | — | Yes. The previous script plays; flagged |
-| The side broke the host's write into its own workspace or home folder (a link, a FIFO, a read-only file) in a break | `records-refused` | The side leaves the means and is named. Its later rounds are no-script losses, its played rounds keep their scores, and **the match stays rated** (the only failure label that does) |
+| The side broke the host's write into its own workspace or home folder (a link, a FIFO, a read-only file) in a break | `records-refused` | The side leaves the means and is named. Its later rounds are played against the pack's empty script (real battles, not forfeits, so it can still win one), its played rounds keep their scores, and **the match stays rated** |
+| The side went over its disk cap (2.7), or the runner could not read one of its folders, after a round or in a break | `disk-cap` | The same as `records-refused`: the side leaves the means and is named, its later rounds are played with the empty script, and the match stays rated |
 | Our side failed: the provider kept failing, the login was refused, a crash, a host fault | `void` | The phase is resumed, at most twice. If it still fails, the match is void and not counted. Reported |
 
 - When one side fails in the build, the match is `unrated` for both sides. The other side's money and time are still

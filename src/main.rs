@@ -31,7 +31,7 @@ battlebench (bb1): the engine core and the script sandbox
       it is battle B of a round of N battles (the round's own summary then gives the score).
   battlebench match --a LANE:MODEL[:EFFORT]|house:BOT --b ... [--deal bb1|smoke|test|FILE] [--maps S1,..,S5 | --set FILE]
                     [--seed N] [--id ID] [--out DIR] [--wait]
-      Plays a whole match (design 4): the build, five rounds and four breaks, and writes the match folder (RUNNER.md).
+      Plays a whole match (design 4): the build, five rounds and four breaks, and writes the match folder.
       Exits 0 when the match ran to its end (result.json says rated, unrated or void), 1 when the run failed.
       SIGINT, SIGTERM or SIGHUP stops it: every lane
       is cut and waited for, the match is void with `stopped` in result.json, and the exit code is 128 + the signal

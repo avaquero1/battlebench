@@ -92,7 +92,7 @@ test('responses: provider-side tools, MCP and tools off the list are refused, in
     r = await call(px.sock, body(), { pathName: '/models' }); // not a model endpoint
     assert.strictEqual(r.status, 404);
     assert.strictEqual(fake.log().length, 0, 'nothing was forwarded');
-    assert.deepStrictEqual(px.ledger().map((x) => x.type), ['blocked', 'blocked']); // the model's side (review #7): no infra, no void
+    assert.deepStrictEqual(px.ledger().map((x) => x.type), ['blocked', 'blocked']); // the model's side: no infra, no void
     px.stop(); fake.stop();
 });
 

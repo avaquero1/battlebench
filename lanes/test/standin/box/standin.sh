@@ -48,7 +48,7 @@ case "$BB_DO" in
     cp example/tank.js tank.js; ln -s "$BB_STANDIN_TARGET/overwrite-me.txt" scripts/round-2.js ;;
   evil-rounds)  # build: a good script, and round 1's records folder is a link to a host folder
     cp example/tank.js tank.js; rm -rf rounds/1; ln -s "$BB_STANDIN_TARGET/dir" rounds/1 ;;
-  link-home)    # build: a good script, and a link where the lane writes its CLI's settings in home/ (review #7)
+  link-home)    # build: a good script, and a link where the lane writes its CLI's settings in home/
     cp example/tank.js tank.js; mkdir -p /home/model/.claude; rm -f /home/model/.claude/settings.json; ln -s /work/x /home/model/.claude/settings.json ;;
   link-home-bad)  # build: the same link, and a script that fails the load check, so the build's retry is launched
     printf 'function tick(view) {\n  return { drive: 1 \n' > tank.js; mkdir -p /home/model/.claude; rm -f /home/model/.claude/settings.json; ln -s /work/x /home/model/.claude/settings.json ;;
@@ -77,7 +77,7 @@ case "$BB_DO" in
   faulty)  # a script with planned errors, a soft stop and a restart in each round
     run 'cp /opt/lane/faulty.js tank.js'
     run 'arena battle --vs still --map 3 | tail -1' ;;
-  big) # a tank.js over the sandbox's 256 KiB: the host copies no more than the limit (review #6)
+  big) # a tank.js over the sandbox's 256 KiB: the host copies no more than the limit
     { head -c 300000 /dev/zero | tr '\0' '/'; printf '\n'; cat example/tank.js; } > tank.js ;;
   bad) printf 'function tick(view) {\n  return { drive: 1 \n' > tank.js; arena check | head -1 ;;
   # over the side's disk cap (the disk tests' 64 MiB, home/ + work/): 3 files of 30 MiB, in work/ and home/, at once

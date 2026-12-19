@@ -1,7 +1,8 @@
 //! Playing a neutral record again from what it says about itself (bots, seed, round, map), and comparing every file:
 //! the neutral record, both sides' views (`west/`, `east/`), the scripts beside it (`scripts/`, by their hash), and for a
 //! round of several battles the round's own `summary.json` and `summary.md`. A file the run would not write, and a file
-//! it would write that is missing, fail too. What is not checked is listed in the README ("What `replay` checks").
+//! it would write that is missing, fail too. Not checked: the match folder's other files (times, costs, `runner.log`, the
+//! sheet), and a side's own copies under `sides/<side>/work/`, which the model may change.
 //!
 //! A whole match folder (it has `match.json`) is checked as a match: every round as above, and then that the rounds
 //! are the match's. Each battle's seed is the one the match seed gives, its map is the match's map of that round, its

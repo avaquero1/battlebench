@@ -634,7 +634,7 @@ fn the_neutral_harness_tests_pass() {
 }
 
 /// A link the model left where the lane puts the session in the box (home/.bbn/session.json): break 1's resume meets it.
-/// The side's own failure (review #2): the break ends with no request and no void, round 2 plays the pack's empty
+/// The side's own failure: the break ends with no request and no void, round 2 plays the pack's empty
 /// script, and the match is rated. Were it a void, every resume would meet the link too.
 #[test]
 fn a_link_where_the_lane_puts_the_session_is_the_sides_failure() {
