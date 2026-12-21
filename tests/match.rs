@@ -369,6 +369,18 @@ fn a_link_where_the_lane_writes_its_cli_settings_is_the_sides_failure_and_the_ma
     assert_eq!(played[0].label, "rated", "the season rates the match");
     let left: Vec<String> = cells.values().flat_map(|c| c.failures.clone()).collect();
     assert_eq!(left, ["records-refused"], "the side is left out of the means and named");
+    // the sheet counts the one break the side had, as the runner's doing and not its edit, and invents no others
+    // (Astra's 12-19 review, #18: it showed four breaks, one changed script, three kept, with no time spent)
+    let sheet = json(&out.join("sheet.json"));
+    assert_eq!(sheet["match"]["A"]["script"]["breaks"], json!({"breaks": 1, "changed": 0, "kept": 0, "forced": 1, "hand_in_failed": 0, "lines_added": 0, "lines_removed": 0}), "{sheet:#}");
+    let before = |k: usize| sheet["rounds"][k - 1]["breaks_before"]["A"].clone();
+    assert_eq!((before(2)["forced"].clone(), before(2)["changed"].clone()), (json!(true), json!(false)), "{sheet:#}");
+    for k in 3..=5 {
+        assert!(before(k).is_null(), "round {k}: side A had no break before it: {sheet:#}");
+    }
+    assert!(sheet["rounds"][1]["breaks_before"]["B"].is_null(), "the house side has no breaks");
+    let page = std::fs::read_to_string(out.join("sheet.html")).unwrap();
+    assert!(page.contains("the runner took the script away") && page.contains("1 scripts taken away by the runner"), "the page says it");
 }
 
 #[test]

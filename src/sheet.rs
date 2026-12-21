@@ -718,7 +718,10 @@ pub fn sheet_data(dir: &Path) -> Result<Value, String> {
             }
             let tank = if i == west { "west" } else { "east" };
             let now = read_bytes(dir, &format!("{}/scripts/{tank}.js", dirs[0]))?;
-            if k > 1 {
+            // a break is counted when the side had one: a side whose records were refused (or that was cut for its disk)
+            // gets no more breaks, and the script it plays then is the runner's empty one, not its own edit
+            let had_break = k > 1 && res["sides"][slots[i]]["phases"].as_array().into_iter().flatten().any(|p| p["phase"] == format!("break-{}", k - 1).as_str());
+            if had_break {
                 let phase = format!("break-{}", k - 1);
                 let kept_flag = res["sides"][slots[i]]["flags"].as_array().into_iter().flatten().filter_map(Value::as_str).find_map(|f| f.strip_prefix(&format!("{phase}: kept the previous script")).map(|w| w.trim().trim_matches(|c| c == '(' || c == ')').to_string()));
                 let old = prev_script[i].clone().unwrap_or_default();
@@ -726,6 +729,9 @@ pub fn sheet_data(dir: &Path) -> Result<Value, String> {
                 let (plus, minus) = lines_changed(&String::from_utf8_lossy(&old), &String::from_utf8_lossy(&now));
                 let note = read_text_lines(dir, &format!("sides/{}/work/notes/round-{}.md", slots[i], k - 1));
                 let ph: Vec<&Value> = res["sides"][slots[i]]["phases"].as_array().into_iter().flatten().filter(|p| p["phase"] == phase.as_str()).collect();
+                // the break's own turn ended with the runner taking the script away (its disk cap, or a refused write into
+                // home/): the next round's script is the pack's empty one, which the side didn't write
+                let forced = ph.iter().any(|p| matches!(p["ended"].as_str(), Some("disk-cap" | "home-refused")));
                 let secs: f64 = ph.iter().map(|p| p["time_s"].as_f64().unwrap_or(0.0)).sum();
                 // a retry shares its phase's ledger: the phase's money is its last row's
                 let usd: f64 = ph.last().and_then(|p| p["ledger"]["usd"].as_f64()).unwrap_or(0.0);
@@ -734,6 +740,13 @@ pub fn sheet_data(dir: &Path) -> Result<Value, String> {
                     "hand_in_failed": kept_flag.is_some(), "failed_why": kept_flag.filter(|w| !w.is_empty()),
                     "note": note, "time_s": rnd(secs, 1), "usd": rnd(usd, 4),
                 });
+                if forced {
+                    // only a forced break has the key, so the sheet of any other match keeps its bytes
+                    brk[slots[i]]["forced"] = json!(true);
+                    brk[slots[i]]["changed"] = json!(false);
+                    brk[slots[i]]["plus"] = json!(0);
+                    brk[slots[i]]["minus"] = json!(0);
+                }
                 breaks.push((i, k - 1, brk[slots[i]].clone()));
             }
             prev_script[i] = Some(now);
@@ -761,9 +774,13 @@ pub fn sheet_data(dir: &Path) -> Result<Value, String> {
         }
         let mine: Vec<&Value> = breaks.iter().filter(|b| b.0 == i).map(|b| &b.2).collect();
         let changed = mine.iter().filter(|b| b["changed"] == true).count();
+        let forced = mine.iter().filter(|b| b["forced"] == true).count();
         let failed = mine.iter().filter(|b| b["hand_in_failed"] == true).count();
         let (plus, minus): (i64, i64) = mine.iter().fold((0, 0), |(p, m), b| (p + round_u(b, "plus"), m + round_u(b, "minus")));
-        match_block[slots[i]]["script"]["breaks"] = json!({"breaks": mine.len(), "changed": changed, "kept": mine.len() - changed, "hand_in_failed": failed, "lines_added": plus, "lines_removed": minus});
+        match_block[slots[i]]["script"]["breaks"] = json!({"breaks": mine.len(), "changed": changed, "kept": mine.len() - changed - forced, "hand_in_failed": failed, "lines_added": plus, "lines_removed": minus});
+        if forced > 0 {
+            match_block[slots[i]]["script"]["breaks"]["forced"] = json!(forced);
+        }
     }
     let score = |s: &str| res["score"].get(s).and_then(Value::as_i64).unwrap_or(0);
     let mut sides = JMap::new();
@@ -970,7 +987,7 @@ fn block(a: &Value, b: &Value, sh: &Value, whole: bool, out: &mut String) {
         if whole {
             let br = |x: &Value| {
                 let b = &x["breaks"];
-                if x.is_null() || b.is_null() { "—".to_string() } else { format!("changed at {} of {} breaks<small>+{} −{} lines{}</small>", i(&b["changed"]), i(&b["breaks"]), num(i(&b["lines_added"])), num(i(&b["lines_removed"])), if i(&b["hand_in_failed"]) > 0 { format!(" · {} hand-ins failed", i(&b["hand_in_failed"])) } else { String::new() }) }
+                if x.is_null() || b.is_null() { "—".to_string() } else { format!("changed at {} of {} breaks<small>+{} −{} lines{}{}</small>", i(&b["changed"]), i(&b["breaks"]), num(i(&b["lines_added"])), num(i(&b["lines_removed"])), if i(&b["hand_in_failed"]) > 0 { format!(" · {} hand-ins failed", i(&b["hand_in_failed"])) } else { String::new() }, if i(&b["forced"]) > 0 { format!(" · {} scripts taken away by the runner", i(&b["forced"])) } else { String::new() }) }
             };
             out.push_str(&row2("script_change", br(xa), br(xb)));
         }
@@ -1122,6 +1139,7 @@ fn story_html(d: &Value, slot: &str, n: usize, ph: &Value, change: Option<&Value
     let out = ph["tokens"]["output"].as_i64().map_or("—".to_string(), num);
     let script = &ph["script"];
     let what = match change {
+        Some(b) if b["forced"] == true => "the runner took its script away (its own failure)".to_string(),
         Some(b) if b["hand_in_failed"] == true => format!("kept the old script, the hand-in failed{}", b["failed_why"].as_str().map_or(String::new(), |w| format!(" ({})", html_escape(w)))),
         Some(b) if b["changed"] == true => format!("changed the script · +{} −{} lines", i(&b["plus"]), i(&b["minus"])),
         Some(_) => "kept the script".to_string(),
@@ -1305,6 +1323,8 @@ pub fn sheet_page(d: &Value, replay_link: Option<&str>) -> String {
                     let x = &b[s];
                     if x.is_null() {
                         "—".into()
+                    } else if x["forced"] == true {
+                        "the runner took the script away".into()
                     } else if x["hand_in_failed"] == true {
                         "kept, the hand-in failed".into()
                     } else if x["changed"] == true {
