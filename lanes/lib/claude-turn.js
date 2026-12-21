@@ -83,7 +83,7 @@ const SETTINGS = { attribution: { commit: '', pr: '' }, includeCoAuthoredBy: fal
 const BOX_ENV = (librt, loginEnv) => [
     'CLAUDE_CONFIG_DIR=/home/model/.claude', `ANTHROPIC_BASE_URL=http://127.0.0.1:${lane.bridgePort}`, ...loginEnv,
     'CLAUDE_CODE_DISABLE_AUTO_MEMORY=1', 'CLAUDE_CODE_DISABLE_CLAUDE_MDS=1', 'DISABLE_AUTOUPDATER=1', 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1',
-    'DISABLE_TELEMETRY=1', 'DISABLE_ERROR_REPORTING=1', `BB_BRIDGE_PORT=${lane.bridgePort}`, ...(librt ? ['LD_LIBRARY_PATH=/opt/claude-lib'] : []),
+    'DISABLE_TELEMETRY=1', 'DISABLE_ERROR_REPORTING=1', 'ENABLE_TOOL_SEARCH=false', `BB_BRIDGE_PORT=${lane.bridgePort}`, ...(librt ? ['LD_LIBRARY_PATH=/opt/claude-lib'] : []),
 ].flatMap((kv) => ['--env', kv]);
 
 /**

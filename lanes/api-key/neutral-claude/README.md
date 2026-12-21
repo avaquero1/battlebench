@@ -22,6 +22,8 @@ bridge to the proxy, runs the model's tool calls as plain processes in `/work`, 
 
 ## Where bbn differs from Claude Code (this is the variable the neutral track changes)
 
+(Measured on Claude Code 2.1.300. The lanes pin 2.1.354 since 2026-12-21: its request for Opus 5.5 is the same but for the beta `prompt-caching-scope-2026-01-05`, which it no longer sends; the bytes below were not measured again.)
+
 Measured by the dry run (`tests/neutral_dry.rs`, `a_dry_match_between_claude_code_and_the_neutral_harness`): the real Claude Code
 2.1.300 in the box and bbn on the same model, `claude-opus-5-5` at `medium`, each against its own fake upstream
 (`lib/test/fake-anthropic.js`, request bodies logged). Both got the same `TASK.md`. Numbers are the first main request,

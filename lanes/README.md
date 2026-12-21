@@ -74,11 +74,14 @@ for a moment: the host-safe fix is the matches on their own size-capped filesyst
 provider-side tool, an MCP server, a container or a tool off `lane.json`'s list: a 400 to the CLI and a `blocked` line
 (`why`), no `infra`. The CLI ends the turn on the 400, the turn is not void, and `result.json` flags the side per phase
 (`break-1: the proxy refused N requests for a tool the lane doesn't give (…)`). Why not a void: the pinned CLI with the
-lane's flags sends exactly the lane's tools, and what makes it send another comes from the model's own folders. With
-Claude Code 2.1.300, `env: {"ENABLE_TOOL_SEARCH": "true"}` in `work/.claude/settings.json`, `settings.local.json` or the
+lane's flags sends exactly the lane's tools, and what makes it send another comes from the model's own folders. Claude Code
+2.1.354 turns tool search on by itself (its first requests carry `DeferredToolPlaceholder`; the proxy refused them and
+would have flagged every side), so `lanes/lib/claude-turn.js` sets `ENABLE_TOOL_SEARCH=false` in the box's environment
+(2.1.300 had it off). With Claude Code 2.1.354 and 2.1.300, `env: {"ENABLE_TOOL_SEARCH": "true"}` in `work/.claude/settings.json`, `settings.local.json` or the
 CLI's own `home/.claude/.claude.json` adds `DeferredToolPlaceholder`, and `advisorModel` with
-`CLAUDE_CODE_ENABLE_EXPERIMENTAL_ADVISOR_TOOL` adds the provider-side `advisor_20260301`; both also work when the model
-writes them in the middle of a turn (the CLI reloads its settings). With Codex 0.178.0, a tool added to the session's
+`CLAUDE_CODE_ENABLE_EXPERIMENTAL_ADVISOR_TOOL` added the provider-side `advisor_20260301` on 2.1.300 (2.1.354 sends no
+advisor tool for it: probe 2026-12-21); the tool-search setting also works when the model
+writes it in the middle of a turn (the CLI reloads its settings). With Codex 0.178.0, a tool added to the session's
 rollout (`home/.codex/sessions/…`, its `additional_tools` item) is sent again on resume. A void would let a model void its
 own bad turns, and since the setting stays, every resume, and then the match. `tools/settings-probe.js` plants
 these and every other setting found in a side's folders and runs one real turn of each CLI against a fake upstream: run
@@ -91,19 +94,19 @@ The harness is the program that runs the model's turn (Claude Code, Codex, the n
 stand-in). It is a variable of every result, like the model and its effort, so every lane names it in `lane.json`:
 
 ```json
-"harness": { "name": "claude-code", "version": "2.1.300" }
+"harness": { "name": "claude-code", "version": "2.1.354" }
 "harness": { "name": "codex", "version": "0.178.0" }
 "harness": { "name": "bbn", "version": "1", "key": "bbn-1", "sha256": "<hash of bbn.js, its adapters and its fixed texts>" }
 ```
 
 `name` and `version` are required (the runner refuses a lane without them). A native lane's version is its pinned CLI's
 (`cli.version`; a test checks they agree). `key` is the part of the cell that splits players, and defaults to `name`:
-Claude Code 2.1.300 and 2.1.301 are one player with a recorded version, and `bbn` sets `bbn-1` so that bbn 2 is a new one
+Claude Code 2.1.300 and 2.1.354 are one player with a recorded version, and `bbn` sets `bbn-1` so that bbn 2 is a new one
 (`src/harness.rs`). A lane that wraps another CLI writes the version it really ran as `version` in `lane-info.json`; the runner records it
 as `seen`, shows it instead of the declared one, and flags a difference (`harness: the lane declares X and ran Y`).
 
 Where it goes: `match.json` and `result.json` (each side's `spec.harness`: name, version, key, label, and `seen` in
-`result.json`), `summary.md` ("claude-opus-5-5 · medium · Claude Code 2.1.300 (api-key/claude)"), the replay's side card, the
+`result.json`), `summary.md` ("claude-opus-5-5 · medium · Claude Code 2.1.354 (api-key/claude)"), the replay's side card, the
 stat sheet's Harness row (and the context, compactions and trims of each phase), the season page's Harness column and the
 report. A cell is `harness:model:effort`; the lane (the login route: API key or plan) is a column, so the same harness
 through two lanes is one player and two harnesses are two. A folder from before the field reads as the lane meant
