@@ -1,0 +1,34 @@
+{
+ "format": "bb1-prices/1",
+ "date": "2026-12-21",
+ "unit": "USD per million tokens, standard tier (no batch discount, no regional surcharge)",
+ "note": "Design 7.1: tokens of each kind x the public list price on the day. A session is priced with the file of its day; an old session can be re-priced with a later file. No row, no session. Token kinds in a ledger: input, output, cacheRead, cacheWrite_<lifetime>. A tier applies to the whole request when its prompt (input + cacheRead + every cacheWrite) is over 'abovePromptTokens'.",
+ "sources": {
+  "anthropic": { "url": "https://platform.claude.com/docs/en/about-claude/pricing", "read": "2026-12-21", "note": "Opus 5.6 and Sonnet 5.6 added 2026-12-21, at the same prices as 5.5; the other Anthropic rows were read 2026-12-13 and are unchanged." },
+  "openai": { "url": "https://developers.openai.com/api/docs/pricing", "read": "2026-12-13" },
+  "minimax": { "url": "https://platform.minimax.io/docs/guides/pricing-paygo", "read": "2026-12-17", "note": "MiniMax-M4 and MiniMax-M3.1-Flash unchanged since 2026-12-13. DeepSeek-Flash (a third-party model, version DeepSeek-V4.1-Flash-1214) has a peak and an off-peak price: its row is the peak price (Mon-Fri 01:00-04:00 and 06:00-10:00 UTC); off-peak (all other hours and weekends) is 50% off." }
+ },
+ "models": {
+  "claude-fable-5-2":   { "source": "anthropic", "input": 8,    "cacheWrite_5m": 10,    "cacheWrite_1h": 16,   "cacheRead": 0.20,  "output": 40,   "tiers": "none: the 1M context is at the standard price" },
+  "claude-opus-5-5":    { "source": "anthropic", "input": 4,    "cacheWrite_5m": 5,     "cacheWrite_1h": 8,    "cacheRead": 0.20,  "output": 20,   "tiers": "none" },
+  "claude-sonnet-5-5":  { "source": "anthropic", "input": 2,    "cacheWrite_5m": 2.50,  "cacheWrite_1h": 4,    "cacheRead": 0.10,  "output": 10,   "tiers": "none" },
+  "claude-opus-5-6":    { "source": "anthropic", "input": 4,    "cacheWrite_5m": 5,     "cacheWrite_1h": 8,    "cacheRead": 0.20,  "output": 20,   "tiers": "none: the 1M context is at the standard price" },
+  "claude-sonnet-5-6":  { "source": "anthropic", "input": 2,    "cacheWrite_5m": 2.50,  "cacheWrite_1h": 4,    "cacheRead": 0.10,  "output": 10,   "tiers": "none: the 1M context is at the standard price" },
+  "claude-haiku-5-5":   { "source": "anthropic", "input": 0.10, "cacheWrite_5m": 0.125, "cacheWrite_1h": 0.20, "cacheRead": 0.01,  "output": 0.50,
+                          "long": { "abovePromptTokens": 100000, "input": 0.50, "cacheWrite_5m": 0.625, "cacheWrite_1h": 1, "cacheRead": 0.05, "output": 2.50, "note": "cached tokens count toward the 100K" } },
+  "gpt-6.3-astra":      { "source": "openai", "input": 8,    "cacheWrite_30m": 10,    "cacheWrite_12h": 20,   "cacheRead": 0.40, "output": 40,
+                          "long": { "abovePromptTokens": 272000, "input": 16,  "cacheWrite_30m": 20,  "cacheWrite_12h": 40,  "cacheRead": 0.80, "output": 60 } },
+  "gpt-6.2-sol":        { "source": "openai", "input": 2,    "cacheWrite_30m": 2.50,  "cacheWrite_12h": 5,    "cacheRead": 0.10, "output": 10,
+                          "long": { "abovePromptTokens": 272000, "input": 4,   "cacheWrite_30m": 5,   "cacheWrite_12h": 10,  "cacheRead": 0.20, "output": 15 } },
+  "gpt-6-luna":         { "source": "openai", "input": 0.10, "cacheWrite_30m": 0.125, "cacheWrite_12h": 0.25, "cacheRead": 0.01, "output": 0.50,
+                          "long": { "abovePromptTokens": 272000, "input": 0.20, "cacheWrite_30m": 0.25, "cacheWrite_12h": 0.50, "cacheRead": 0.02, "output": 0.75 } },
+  "MiniMax-M4":         { "source": "minimax", "input": 0.80, "cacheRead": 0.05,  "output": 3.10, "tiers": "none listed; no cache-write price listed" },
+  "MiniMax-M3.1-Flash": { "source": "minimax", "input": 0.15, "cacheRead": 0.015, "output": 0.60, "tiers": "none listed; no cache-write price listed" },
+  "DeepSeek-Flash":     { "source": "minimax", "input": 0.30, "cacheRead": 0.006, "output": 1.20, "tiers": "peak price; off-peak 0.15 in, 0.003 cache read, 0.60 out; no cache-write price listed" }
+ },
+ "rules": [
+  "Reasoning (thinking) tokens are output tokens.",
+  "A token kind the row has no price for (say a cache write on MiniMax) is charged at the row's input price, and the row's 'warnings' say so.",
+  "OpenAI's 272K threshold is read here as the whole prompt (input + cached input), like Anthropic's; to be checked against a real usage report."
+ ]
+}

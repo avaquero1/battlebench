@@ -637,7 +637,7 @@ const present = LANES.filter(([k, n]) => fs.existsSync(path.join(laneDir(k, n), 
 
 test('every neutral lane pins the same harness, lets exactly the five tools through, and has an effort level for each of its models and a price', () => {
     assert.ok(present.length >= 2);
-    const P = prices.load(path.join(ROOT, 'prices', '2026-12-17.json'));
+    const P = prices.load(path.join(ROOT, 'prices', '2026-12-21.json'));
     for (const [k, n] of present) {
         const lane = readLane(k, n);
         assert.deepStrictEqual([lane.harness.name, lane.harness.version, lane.harness.sha256], [version.NAME, version.VERSION, version.sha256()], `${n}: node lanes/lib/neutral/version.js --pin lanes/*/neutral-*/lane.json`);

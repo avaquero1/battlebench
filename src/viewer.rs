@@ -905,6 +905,8 @@ mod tests {
     fn names() {
         assert_eq!(model_name("claude-opus-5-5"), "Opus 5.5");
         assert_eq!(model_name("claude-haiku-5-5"), "Haiku 5.5");
+        assert_eq!(model_name("claude-opus-5-6"), "Opus 5.6");
+        assert_eq!(model_name("claude-sonnet-5-6"), "Sonnet 5.6");
         assert_eq!(model_name("gpt-6.3-astra"), "gpt-6.3-astra");
     }
 
