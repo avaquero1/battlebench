@@ -2,6 +2,9 @@
 # One pattern a line, from the repository's root: a path, a folder ending in /, * (within a name), ** (any depth),
 # {a,b} (either). Anything not matched stays private; release/private.txt names what must never match.
 
+# The README (the development notes are DEVLOG.md, private)
+README.md
+
 # Build, licences, notices
 .gitignore
 Cargo.toml
