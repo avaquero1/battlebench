@@ -329,3 +329,62 @@ fn a_runner_error_in_a_phase_cuts_the_lane_that_is_running() {
     assert_eq!((rows.len(), rows[0]["phase"].as_str(), rows[0]["ended"].as_str()), (1, Some("build"), Some("runner-error")), "{rows:#?}");
     assert!(r["sides"]["B"]["phases"].as_array().unwrap().is_empty(), "side B's turn never launched: no row");
 }
+
+/// A house match to its last round, then a stop in that round's battles (Astra's 12-19 review, #2). `job`: the signal
+/// goes to the runner's whole process group, the battle child included (a chat's restart); else to the runner alone.
+/// Every lane is idle then (there are none): the rule is only that a stop that came before the match ended stops it.
+fn stop_in_the_last_round(job: bool, name: &str) {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let out = repo().join("target/test-match").join(name);
+    let _ = std::fs::remove_dir_all(&out);
+    let _ = std::fs::remove_dir_all(out.with_extension("settings"));
+    let config = settings(&out);
+    let mut c = Command::new(exe());
+    c.args(["match", "--a", "house:still", "--b", "house:wander", "--deal", "test", "--out"]).arg(&out);
+    c.env("BB_CONFIG", &config).env("BB_ROOT", repo()).env_remove("BB_HOOK").env("BB_QUIET", "1");
+    c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    if job {
+        c.process_group(0);
+    }
+    let mut runner = c.spawn().unwrap();
+    let log = || std::fs::read_to_string(out.join("runner.log")).unwrap_or_default();
+    // the first battle of round 5 is on the record: two more play (about a second each)
+    let t0 = Instant::now();
+    while !log().contains("round 5 battle 1:") {
+        assert!(runner.try_wait().unwrap().is_none(), "the runner exited before round 5:\n{}", log());
+        assert!(t0.elapsed() < Duration::from_secs(180), "round 5 didn't start:\n{}", log());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let target = if job { format!("-{}", runner.id()) } else { runner.id().to_string() };
+    assert!(Command::new("kill").args(["-TERM", "--", &target]).status().unwrap().success());
+    let t1 = Instant::now();
+    let st = loop {
+        if let Some(st) = runner.try_wait().unwrap() {
+            break st;
+        }
+        assert!(t1.elapsed() < Duration::from_secs(60), "the runner still runs 60 s after SIGTERM:\n{}", log());
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let log = log();
+    assert!(!log.contains("round 5 battle 3:") || !job, "the whole job's signal cut battle 3:\n{log}");
+    assert_eq!((st.code(), st.signal()), (Some(143), None), "a stop in the last round exits 143, not 0 (rated) or 1 (failed):\n{log}");
+    let r: Value = serde_json::from_str(&std::fs::read_to_string(out.join("result.json")).unwrap()).unwrap();
+    assert_eq!(r["label"], "void", "a match stopped in its last round is not rated: {r:#}");
+    assert_eq!(r["stopped"]["signal"], "SIGTERM", "{r:#}");
+    assert_eq!(r["stopped"]["phase"], "round-5", "{r:#}");
+    assert!(r["error"].as_str().unwrap().starts_with("stopped: SIGTERM"), "{r:#}");
+    // the round the stop cut is not on the record; one the stop only waited for is
+    let played = r["rounds"].as_array().unwrap().len();
+    assert_eq!(played, if job { 4 } else { 5 }, "{r:#}");
+    assert!(out.join("sheet.html").is_file() && out.join("summary.md").is_file(), "the folder of a stopped match is complete");
+}
+
+#[test]
+fn a_stop_in_the_last_round_is_a_stopped_match_not_a_rated_one() {
+    stop_in_the_last_round(false, "stop-last-round");
+}
+
+#[test]
+fn a_stop_that_also_kills_the_battle_child_is_a_stop_not_a_failed_battle() {
+    stop_in_the_last_round(true, "stop-last-round-job");
+}

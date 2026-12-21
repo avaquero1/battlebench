@@ -1058,16 +1058,20 @@ impl Runner {
         if t.paused.is_some() {
             return Ok(false);
         }
-        let ledger = std::fs::read_to_string(self.ledger_of(t)).unwrap_or_default();
-        let tp = self.sides[t.slot].lane.as_ref().and_then(|l| l.test_price().cloned());
-        t.sum = sum_ledger(&ledger, &self.prices, tp.as_ref());
-        if let Some(r) = &t.sum.refused {
-            t.refused.get_or_insert(r.clone());
-        }
+        self.sum_turn(t);
         let exited = match t.child.as_mut() {
             Some(c) => c.try_wait().map_err(|e| e.to_string())?,
             None => None,
         };
+        if exited.is_some() {
+            // the lane may have written its last lines (a host refusal, a refusal, the proxy's estimates) between the
+            // read above and the exit: read the whole ledger again, now that nothing writes it, before anything is
+            // classified or totalled from it
+            self.sum_turn(t);
+        }
+        if let Some(r) = &t.sum.refused {
+            t.refused.get_or_insert(r.clone());
+        }
         if let Some(st) = exited {
             let code = st.code().unwrap_or(128);
             let cut = t.cut.take();
@@ -1713,6 +1717,19 @@ impl Runner {
             self.clean_env(&mut c, &[]);
             let o = c.output().map_err(|e| e.to_string())?;
             if !o.status.success() {
+                // a signal to the whole job reaches the battle child as well as the runner: the child's death is the
+                // stop, not a failure of the battle. The runner's own handler may run a moment after the child's exit.
+                let mut sig = stop_asked();
+                for _ in 0..25 {
+                    if sig.is_some() || std::os::unix::process::ExitStatusExt::signal(&o.status).is_none() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                    sig = stop_asked();
+                }
+                if let Some(sig) = sig {
+                    return Err(self.stop_between(sig, format!("round-{k}"), &format!("during round {k}'s battles (battle {b} was cut: round {k} is not on the record)")));
+                }
                 return Err(format!("round {k} battle {b} didn't play: {}", String::from_utf8_lossy(&o.stderr)));
             }
             let s: Value = serde_json::from_str(&std::fs::read_to_string(bdir.join("summary.json")).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
@@ -1946,12 +1963,14 @@ impl Runner {
                 ab(&r["points"])["B"].as_str().unwrap_or("")
             ));
             self.rounds.push(round_entry(k, order, &summary));
+            // a stop in the battles of round k: the round is played and kept; the break doesn't start. The last round
+            // too: a match a stop reached before it ended is stopped (void, not rated), whatever the round count says.
+            if let Some(sig) = stop_asked() {
+                let words = if k == self.deal.rounds { format!("after round {k}, the last: the match is stopped, not rated") } else { format!("after round {k}, before break {k}") };
+                return Err(self.stop_between(sig, format!("round-{k}"), &words));
+            }
             if k == self.deal.rounds {
                 break;
-            }
-            // a stop in the battles of round k: the round is played and kept; the break doesn't start
-            if let Some(sig) = stop_asked() {
-                return Err(self.stop_between(sig, format!("round-{k}"), &format!("after round {k}, before break {k}")));
             }
             // the break after round k
             let next_west = if (k + 1) % 2 == 1 { 0 } else { 1 };
