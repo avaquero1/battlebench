@@ -317,7 +317,7 @@ fn common(r: &Run, secret: &str, scheme: &str, from: &str) {
     assert!(a["usd"].as_f64().unwrap() > 0.0);
     // lane-info: the pinned CLI, where the login came from, and only a prefix of its hash
     let li: Value = serde_json::from_str(&std::fs::read_to_string(side.join("lane/lane-info.json")).unwrap()).unwrap();
-    assert_eq!((li["version"].as_str(), li["login"].as_str()), (Some("2.1.300"), Some(from)));
+    assert_eq!((li["version"].as_str(), li["login"].as_str()), (Some("2.1.354"), Some(from)));
     assert_eq!(li["loginSha256"].as_str().unwrap(), &hex(&Sha256::digest(secret.as_bytes()))[..12]);
     // one session for the match: the build's, resumed at the break, its transcript in the side's own config folder
     let sid = |ph: &str| -> String {

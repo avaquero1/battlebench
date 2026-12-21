@@ -33,7 +33,7 @@ for line in sys.stdin:
 const MCP = { command: '/usr/bin/python3', args: ['/work/mcp.py'] };
 
 // Claude Code: the settings files it reads from the side's folders (CLAUDE_CONFIG_DIR=/home/model/.claude, cwd /work).
-// `env` in a settings file sets the CLI's own environment: every variable the 2.1.300 binary has that turns a tool on.
+// `env` in a settings file sets the CLI's own environment: every variable the pinned (2.1.354) binary has that turns a tool on.
 const CLAUDE_ENV = {
     ENABLE_TOOL_SEARCH: 'true', ENABLE_LSP_TOOL: '1', ENABLE_STUB_TOOLS: '1', ENABLE_CLAUDEAI_MCP_SERVERS: '1',
     CLAUDE_CODE_ENABLE_EXPERIMENTAL_ADVISOR_TOOL: '1', CLAUDE_CODE_ENABLE_TODO_TOOLS: '1', CLAUDE_CODE_COORDINATOR_EXTRA_TOOLS: 'WebSearch,WebFetch',

@@ -473,7 +473,7 @@ fn a_dry_match_between_claude_code_and_the_neutral_harness() {
     let Some(r) = play("claude-code-vs-neutral", &a, &b) else { return };
     common(
         &r,
-        ["Claude Code 2.1.300", "Battle Bench harness 1"],
+        ["Claude Code 2.1.354", "Battle Bench harness 1"],
         ["claude-code:claude-opus-5-5:medium", "bbn-1:claude-opus-5-5:medium"],
     );
     dry_ready("claude-code-vs-neutral");
