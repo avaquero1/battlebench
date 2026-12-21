@@ -4,14 +4,16 @@
  "name": "neutral-claude",
  "note": "Claude models through the Battle Bench neutral harness (bbn, lanes/lib/neutral), on the user's own API key (ANTHROPIC_API_KEY at run time), behind the per-turn proxy (lanes/lib/proxy.js). The same loop, prompt and five tools for every model.",
  "launch": "launch.sh",
- "models": ["claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"],
+ "models": ["claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-opus-5-6", "claude-sonnet-5-6"],
  "secret_env": ["ANTHROPIC_API_KEY"],
  "harness": { "name": "bbn", "version": "1", "key": "bbn-1", "sha256": "3498bd68414502a33d54d1afa67ea8d315aa7070f8bb257d93140c2a4c8e30a0" },
  "protocol": "anthropic",
  "effort_map": {
   "claude-fable-5-2": { "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max" },
   "claude-opus-5-5": { "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max" },
+  "claude-opus-5-6": { "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max" },
   "claude-sonnet-5-5": { "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max" },
+  "claude-sonnet-5-6": { "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max" },
   "claude-haiku-5-5": { "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max" }
  },
  "tools": ["shell", "read_file", "write_file", "edit_file", "end_turn"],

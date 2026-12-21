@@ -1,11 +1,13 @@
 {
  "format": "bb1-context-windows/1",
- "read": "2026-12-18",
+ "read": "2026-12-21",
  "note": "The context window of every model a lane runs, in tokens, and where each number came from (the neutral harness design, 5.1 and open question 3). The neutral harness's trim (lanes/lib/neutral/texts.js CAPS trimAbove, trimTo) must sit under the smallest window with room to spare: a test checks it. Measured by reading, not by a request: no model was called.",
  "trim": { "above": 160000, "to": 120000 },
  "models": {
   "claude-opus-5-5":    { "window": 1000000, "source": "claude-code 2.1.300's model table (id claude-opus-5-5: context.window 1e6, native_1m), the program itself", "price_tier": "none" },
   "claude-sonnet-5-5":  { "window": 1000000, "source": "claude-code 2.1.300's model table (native_1m)", "price_tier": "none" },
+  "claude-opus-5-6":    { "window": 1000000, "source": "claude-code 2.1.354's release note (\"1M context, $4/$20 per Mtok\"); 2.1.300 does not know the id and uses 200000 (probe-cc-2.1.300, models-5-6/plan.md). Not read from a request", "price_tier": "none" },
+  "claude-sonnet-5-6":  { "window": 1000000, "source": "claude-code 2.1.354's release note (\"1M context, $2/$10 per Mtok\"); 2.1.300 does not know the id and uses 200000 (probe-cc-2.1.300, models-5-6/plan.md). Not read from a request", "price_tier": "none" },
   "claude-haiku-5-5":   { "window": 1000000, "source": "claude-code 2.1.300's model table (native_1m)", "price_tier": "a request over 100,000 prompt tokens is priced at the long tier (prices/2026-12-17.json): 5 times the input rate" },
   "claude-fable-5-2":   { "window": 1000000, "source": "not in claude-code 2.1.300's table (its newest Fable is 5.1, 1e6, native_1m); prices/2026-12-17.json says 'the 1M context is at the standard price'. Not read from a request", "price_tier": "none" },
   "gpt-6.3-astra":      { "window": 272000, "max_window": 872000, "source": "codex 0.179.0's bundled model catalog (context_window 272000, max_context_window 872000); prices/2026-12-17.json prices a prompt over 272,000 at the long tier", "price_tier": "over 272,000: about 2x input, 1.5x output" },

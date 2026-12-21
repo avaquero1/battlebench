@@ -57,3 +57,38 @@ fn a_ledger_line_cut_at_an_emoji_is_read_whole() {
     assert_eq!(s.blocked.len(), 3, "{:?}", s.blocked);
     assert!(s.blocked[0].contains(&"a".repeat(190)) && s.blocked[0].ends_with(" chars]"), "{}", s.blocked[0]);
 }
+
+/// The runner starts a match only for a model that is in the lane's list and has a row in the price file ("no row, no
+/// match"). Opus 5.6 and Sonnet 5.6 (2026-12-21) are in all three Claude lanes, priced as 5.5, with a context window.
+#[test]
+fn the_5_6_models_are_in_the_claude_lanes_prices_and_windows() {
+    use battlebench::prices::{price_request, Prices};
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let json = |p: &str| serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(root.join(p)).unwrap()).unwrap();
+    let prices = Prices::load(&root.join("prices/2026-12-21.json")).unwrap();
+    let windows = json("lanes/context-windows.json");
+    for lane in ["api-key/claude", "api-key/neutral-claude", "plan/claude"] {
+        let f = format!("lanes/{lane}/lane.json");
+        if !root.join(&f).is_file() {
+            continue; // the public copy has no plan lanes
+        }
+        let l = json(&f);
+        for m in ["claude-opus-5-6", "claude-sonnet-5-6"] {
+            assert!(l["models"].as_array().unwrap().iter().any(|x| x == m), "{lane} lists {m}");
+            if lane == "api-key/neutral-claude" {
+                assert_eq!(l["effort_map"][m]["medium"], "medium", "{lane} maps effort for {m}");
+            }
+        }
+    }
+    for (m, input, output) in [("claude-opus-5-6", 4.0, 20.0), ("claude-sonnet-5-6", 2.0, 10.0)] {
+        let row = prices.row(m).unwrap_or_else(|| panic!("a price row for {m}"));
+        let tokens = serde_json::json!({"input": 1_000_000, "output": 1_000_000}).as_object().unwrap().clone();
+        assert_eq!(price_request(row, &tokens).0, input + output, "{m}: 1M in and 1M out at list price");
+        assert_eq!(windows["models"][m]["window"], 1_000_000, "{m} has a 1M window");
+    }
+    // the older rows are those of 2026-12-17, unchanged
+    let old = Prices::load(&root.join("prices/2026-12-17.json")).unwrap();
+    for m in ["claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "gpt-6.3-astra", "MiniMax-M4"] {
+        assert_eq!(prices.row(m), old.row(m), "{m}");
+    }
+}
