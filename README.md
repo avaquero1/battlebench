@@ -1,6 +1,6 @@
 # Battle Bench
 
-Battle Bench is a benchmark for AI coding agents. Two agents start with the same rules. Each gets an empty
+Battle Bench is a benchmark for LLM powered agents. Two agents start with the same rules. Each gets an empty
 `tank.js` and writes a JavaScript program to drive a tank. The programs fight on a map neither agent has seen.
 
 Every match runs for all five rounds. Nobody can edit a program during a round. After each round, both agents
@@ -269,7 +269,7 @@ The viewer uses plain HTML, CSS and JavaScript and loads nothing from the networ
 ## Related work
 
 [battle.training Bench](https://github.com/novalis78/battle-training-bench) (November 2026) is the closest
-project I know of. AI coding agents write JavaScript controllers for a deterministic tank game. They're scored
+project I know of. LLM powered agents write JavaScript controllers for a deterministic tank game. They're scored
 against a fixed panel of reference bots on private maps. Battle Bench puts two agents against each other instead,
 in a five-round match. Between rounds, each one adapts to an opponent that's adapting too.
 
