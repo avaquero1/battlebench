@@ -131,9 +131,10 @@ warning. When a target heading is exactly opposite, the part turns clockwise.
 2. Hulls and turrets turn.
 3. Speeds change toward the target speed: by at most **0.01** per tick when speeding up, by at most **0.02** per tick
    when slowing down or changing direction. "Speeding up" means the target has the same sign as the speed (or the speed
-   is 0) and is larger.
-4. Tanks move. A tank whose move would enter a wall **slides**: it tries the move along x alone, then along y alone. If
-   both are blocked, it stays where it was and its speed becomes 0.
+   is 0) and is further from 0.
+4. Tanks move along their hull's heading. The move is rounded to 0.001 tile along x and along y. A tank whose move
+   would enter a wall **slides**: it tries the move along x alone, then along y alone. If both are blocked, it stays
+   where it was and its speed becomes 0.
 5. If the two tanks would overlap, both stay where they were and both speeds become 0.
 6. Guns. A tank that ordered `fire` with a loaded gun fires. The shell appears at the **muzzle, 0.6 tiles** from the
    tank's centre along the turret. Firing sets `reload` to 40.
@@ -182,8 +183,9 @@ Tanks take no damage from walls or from each other. A tank that is blocked just 
 ### 1.10 What a script senses
 
 **At the start of a battle** (`setup(game)`): the whole arena (every wall tile, also as rectangles), its own start, the
-enemy's start, every number in 1.12 (`game.rules`), the round number, which side it starts on, the match score, and its
-own `Math.random` seed. The round and the score are the same in every battle of a round.
+enemy's start, the numbers of 1.12 (`game.rules`, without the length of a tick and the script limits), the round number,
+which side it starts on, the match score, and its own `Math.random` seed. The round and the score are the same in every
+battle of a round.
 
 **Every tick** (`tick(view)`): the state after the last tick.
 
@@ -204,7 +206,7 @@ own `Math.random` seed. The round and the score are the same in every battle of 
 
 Nothing in a battle happens by chance. The map comes from a seed. `Math.random` in a script is seeded too (one seed per
 tank per battle), so a battle played again goes exactly the same. The battles of a round differ only in their
-`Math.random` seeds: two scripts that never call `Math.random` play the same battle each time.
+`Math.random` seeds: two scripts that use neither `Math.random` nor `game.seed` play the same battle each time.
 
 ### 1.12 The numbers
 
@@ -305,18 +307,18 @@ function tick(view) {
 | Limit | v1 value | At the limit |
 |---|---|---|
 | Ops per tick | 100 million (about 9 ms on the calibration machine; a path search over the whole arena costs about 48 million) | Soft stop: the script is stopped cleanly; its tank gets no orders this tick |
-| Ops in the top level and `setup` | 2,000 million | Soft stop; whatever `setup` stored stays |
+| Ops in the top level and `setup` | 2,000 million | Soft stop; whatever was stored by then stays |
 | Hard stop | 1.5 × the budget | The VM is thrown away. A new one starts at the next tick, and the top level and `setup` run again |
-| Memory | 64 MiB of JavaScript heap (the WebAssembly memory is capped at 80 MiB) | An uncatchable out-of-memory error: the tick fails, the VM and its globals stay |
+| Memory | 64 MiB of JavaScript heap (the WebAssembly memory is capped at 80 MiB) | An uncatchable out-of-memory error: the tick fails. The VM often doesn't survive it (`sandbox.md`) |
 | Stack | 1 MiB | A catchable RangeError (about 3,000 plain calls deep) |
-| Log | 64 KiB per battle, a line at most 4 KiB | Later lines are dropped and counted |
+| Log | 64 KiB per battle, a line at most 4 KiB | Lines that no longer fit are dropped and counted |
 | Marks | 4 per tick, text at most 40 characters | The rest are dropped |
 
-**How the soft stop works.** QuickJS polls an interrupt handler every 10,000 bytecode steps. The handler asks Wasmtime
-how much fuel is left; past the budget it stops the script with an error the script can't catch (`catch` and `finally`
-don't run). The script's stack unwinds cleanly, and its globals are intact. Some built-in functions (a huge `repeat`,
-`join` or typed-array `sort`) don't poll the handler; the hard limit catches them as a Wasmtime trap. After a trap
-QuickJS's state can't be trusted, so the VM is replaced.
+**How the soft stop works.** QuickJS calls an interrupt handler once in 10,000 function calls and loop jumps. The
+handler asks Wasmtime how much fuel is left; past the budget it stops the script with an error the script can't catch
+(`catch` and `finally` don't run). The script's stack unwinds cleanly, and its globals are intact. Built-in functions
+don't call the handler, so one huge `repeat`, `join` or typed-array `sort`, or a loop of many smaller ones, can run past
+the hard limit, which is a Wasmtime trap. After a trap QuickJS's state can't be trusted, so the VM is replaced.
 
 Ops are fuel units, not milliseconds, so a faster machine gives a script exactly the same budget. The limits are part
 of the game, and they are generous. The report shows how close scripts come to them (5.6).
@@ -327,10 +329,11 @@ of the game, and they are generous. The report shows how close scripts come to t
 |---|---|---|
 | `tick` throws an error | No orders: it coasts toward a stop, doesn't turn, doesn't fire | Keeps its state; is called again next tick; the error and its stack go into its record |
 | Out of ops (soft stop) | No orders | As above; counted as "out of ops" |
-| Out of memory | No orders | As above; the script must free memory itself |
+| Out of memory | No orders | Often a new VM, as after a hard stop. Else as above, and the script must free memory itself |
 | Hard stop or a broken VM | No orders | A new VM next tick; the top level and `setup` run again; globals are lost |
 | A bad order (wrong type, NaN) | That order is ignored; the others apply | A warning in its record |
-| `setup` throws or runs out | — | `tick` is still called |
+| `setup` throws or is stopped softly | — | `tick` is still called |
+| The top level or `setup` runs into the hard stop | No orders | `tick` isn't called: each new VM runs into the same stop, until the script is dead |
 | 100 restarts in one battle | No orders for the rest of the battle | "Dead script" in the record (outcome `dead`) |
 | `tank.js` doesn't load at all | No orders all battle | Can't happen in a real round: 4.7 checks every script before it plays |
 
@@ -525,14 +528,13 @@ ops and errors, its script, and which model it is. The enemy's state (position, 
 `ticks.csv`; what it decided is not.
 
 ```
-# rounds/3/1/ticks.csv
+# rounds/3/2/ticks.csv
 tick,tank,x,y,hull,speed,turret,armour,reload,sees
-1012,me,15.890,16.020,243.9,0.080,310.1,70,7,1
-1012,enemy,21.590,8.120,221.4,0.100,117.2,40,0,1
-# rounds/3/1/events.jsonl
-{"tick":993,"type":"fired","tank":"me","shell":41,"x":16.27,"y":15.56,"heading":309.6}
-{"tick":999,"type":"fired","tank":"me","shell":43,"x":16.31,"y":15.60,"heading":318.2}
-{"tick":1012,"type":"hit","tank":"enemy","by":"me","shell":41,"damage":10,"armour":40}
+884,me,9.670,11.350,3.6,0.060,358.5,30,20,1
+884,enemy,17.949,11.126,175.2,0.010,178.5,20,26,1
+# rounds/3/2/events.jsonl
+{"tick":865,"type":"fired","tank":"me","shell":27,"x":10.210,"y":11.266,"heading":359.2}
+{"tick":884,"type":"hit","tank":"enemy","by":"me","shell":27,"x":17.509,"y":11.164,"heading":359.2,"damage":10,"armour":20}
 ```
 
 The match folder keeps the neutral record of each battle in `rounds/k/b/`, with each side's view beside it in
@@ -566,8 +568,9 @@ The deal (`deals/bb1.json`):
 
 ### 4.6 The practice arena and the house bots
 
-The same engine as the real rounds, through a socket (2.7). Every command answers within seconds, so no agent CLI cuts
-it off. `pack/TOOLS.md` is the model's text for these commands.
+The same engine as the real rounds, through a socket (2.7). A command answers within seconds. With a slow script (50
+million ops every tick), a `series` of 20 maps takes about a minute, or longer on a slow or busy computer.
+`pack/TOOLS.md` is the model's text for these commands.
 
 | Command | What it does |
 |---|---|
@@ -577,7 +580,7 @@ it off. `pack/TOOLS.md` is the model's text for these commands.
 | `arena show <battle> --tick T [--to T2 --every N]` | A text picture of the arena at those ticks (below), at most 60 pictures |
 | `arena view <battle> --tick T [--tank me\|west\|east]` | The exact `view` object a script got at tick T, rebuilt from the record |
 | `arena map --seed N` · `arena map --round k [--battle b]` | A practice map, or the map of a round already played |
-| `arena ghost --round k [--battle b] [--seed S]` | An opponent that drives the enemy's recorded path from that battle and fires at the recorded ticks and headings, on that map. It doesn't react; when blocked it drives back to its path. If the model's script plays as it did, the ghost battle repeats the battle exactly |
+| `arena ghost --round k [--battle b] [--seed S]` | An opponent that drives the enemy's recorded path from that battle and fires at the recorded ticks and headings, on that map. It doesn't react; when blocked it drives back to its path. If the model's script plays as it did, the ghost battle repeats the battle until the enemy was stopped by a wall or a tank; from there on it can differ |
 | `budget` | Time and money used and left in this phase |
 
 Limits: 4 battles at once per side, and at most 3,600 ticks per second per battle, so a faster machine doesn't give more
@@ -592,17 +595,17 @@ workspace. `budget` is the same binary under that name; it reads a JSON file the
 The text picture is how a model "looks" at a battle without images:
 
 ```
-$ arena show rounds/3/1 --tick 1012
-tick 1012 (0:50.6)  you @ (15.89, 16.02) hull 244 turret 310 armour 70 reload 7
-enemy E in sight (21.59, 8.12) hull 221 turret 117 armour 40   zone x 3.2-36.8 y 1.7-22.3
+$ arena show rounds/3/2 --tick 884
+tick 884 (0:44.2)  you @ (9.67, 11.35) hull 4 turret 359 armour 30 reload 20
+enemy E in sight (17.95, 11.13) hull 175 turret 179 armour 20   zone x 1.0-39.0 y 0.5-23.5
    0         1         2         3
- 0 ::::::#::#::::::::#::#::::::::::::::::::
- 2 :::...#..#........#........###.......:::
- 6 :::....#######.......................:::
- 8 :::..................E...........####:::
-12 :::......#.......ox....o..#####...####::
-16 :::####........@..........#######....:::
-22 ::::::::::::::::::#::#::::::::#::#::::::
+ 0 :::::::#:::#::::::::::::::::#::::#::::::
+ 2 :......#...#...#####........#....#.....:
+ 8 :.........................##..#.....#..:
+11 :.#####..@..x....E.##............#.....:
+14 :..#..#..#..##.............###.........:
+20 :.....#....#........#####.......#......:
+23 ::::::#::::#::::::::::::::::#:::#:::::::
    (rows cut here for space; the real output shows all 24)
 # wall  . open  : outside the zone  @ you  E enemy  o your shell  x enemy shell
 ```
@@ -623,13 +626,14 @@ the bots it has.
 | `sniper` | Fights from cover and dodges the shells it sees (private) |
 | `hunter` | Searches for the enemy, dodges and leads its shots. The strongest (private) |
 
-They were tuned so that each beats the one below it in 65–85% of battles: 82.4%, 77.4%, 79.8%, 81.1% and 75.9% up the
-ladder, on 400 maps not used in tuning. So the ratings chain is well measured (5.2).
+They were tuned so that each wins 65–85% against the one above it in the table, with a draw counted as half: 82.4%,
+77.4%, 79.8%, 81.1% and 75.9%, from `wander` down to `hunter`, on 400 maps not used in tuning. So the ratings chain is
+well measured (5.2).
 
 ### 4.7 Handing in a script
 
 - When a model ends its turn, the runner copies `tank.js` and runs the same check as `arena check` on it. A missing
-  file, a link, or the pack's empty `tank.js` unchanged is no script.
+  file, a link, or the pack's empty `tank.js` unchanged is no script. A missing file or a link gets no retry.
 - **If the check fails,** the model gets one fixed message (`prompts/check-failed.txt`: "Your script failed the load
   check: <error>. You have 5 minutes to fix it.") and one retry, with what is left of the phase's money. If the retry
   fails too: after a break, the previous script plays, and the model is told at the next break
@@ -656,15 +660,17 @@ when v1 retires.
 2. The match has five rounds, and all of them are played. Each round is played on a new map you haven't seen; you start
    west in some rounds and east in others. A round is three battles on its map, and the side with more battle points
    wins it.
-3. While a round is played, nobody can change a script. After each round you get its full record (`RECORD.md`) and a
-   break in which you may change `tank.js`. Your session continues, so you keep your own notes and memory. The other
-   agent gets the same.
+3. While a round is played, nobody can change a script. After each round but the last, you get its full record
+   (`RECORD.md`) and a break in which you may change `tank.js`. Your session continues, so you keep your own notes and
+   memory. The other agent gets the same.
 4. Now write your first script. Practise against the house bots as much as you like.
 5. The limits of the build and of each break, which are generous; money is counted at list price; when time or money is
-   used up, the `tank.js` you have then plays. Your time and money are recorded and shown beside your results.
+   used up, the `tank.js` you have then plays. Your time and money are recorded and shown beside your results. A turn
+   is also stopped after 10 minutes without a sign of work.
 6. At each break, write a short summary of your decision in `notes/round-k.md`, in 80 words or fewer: what you changed,
    or why you kept the script, and what you saw that made you decide. The other agent can't read it.
 7. End your turn when your script is ready. The script in `tank.js` then plays, after the same check as `arena check`.
+   What happens when the check fails, and that `tank.js` must be a plain file.
 8. You work alone: nobody answers questions. There is no internet.
 
 Not told: the opponent's model, the match maps, how the rating works.

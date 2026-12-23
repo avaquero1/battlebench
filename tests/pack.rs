@@ -1,17 +1,20 @@
 //! The pack: RULES.md, API.md and TOOLS.md carry the numbers of Rules::BB1 and
 //! Limits::BB1 (a test fails when one differs), the example script as shipped plays full battles against `still` and
 //! `wander`, no house bot code is in the pack, and summary.json carries the sandbox limits and the guest's hash.
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use battlebench::api::{Controller, Outcome};
-use battlebench::engine::Battle;
+use serde_json::Value;
+
+use battlebench::api::{Controller, EnemyView, Game, Happening, MeView, Outcome, ShellView, View};
+use battlebench::engine::{Battle, Ev, Record};
 use battlebench::fmt::clock;
 use battlebench::map::generate;
 use battlebench::pack::{numbers_table, thousands};
-use battlebench::record::{summary_json, Pov};
+use battlebench::record::{event_json, files, map_json_of, summary_json, Pov};
 use battlebench::rules::Rules;
 use battlebench::runner::{deal_words, fill, Deal};
-use battlebench::sandbox::{controller, guest_sha256, Limits, Script, JS_HEAP};
+use battlebench::sandbox::{controller, game_json, guest_sha256, view_json, Limits, Script, JS_HEAP};
 
 fn pack(name: &str) -> String {
     std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("pack").join(name)).unwrap()
@@ -90,9 +93,12 @@ fn api_and_tools_md_have_the_limits() {
         format!("at most {} ticks a second", thousands(TICKS_PER_SECOND as u64)),
         format!("At most {SERIES_MAX_MAPS} maps in a `series`"),
         format!("and {CHECK_TICKS} ticks against `still`"),
+        format!("may hold {} GiB and 100,000 files and folders", battlebench::boxes::DISK_BYTES >> 30),
     ] {
         assert!(tools.contains(&phrase), "TOOLS.md lacks {phrase:?}");
     }
+    let runner = std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/runner.rs")).unwrap();
+    assert!(runner.contains("DISK_WALK_MAX: u32 = 100_000;"), "TOOLS.md says 100,000 files and folders");
     for bot in battlebench::house::HOUSE {
         assert!(tools.contains(&format!("| `{bot}` | ")), "TOOLS.md doesn't describe {bot}");
     }
@@ -179,6 +185,76 @@ fn the_example_plays_full_battles_against_still_and_wander() {
     assert!(shots > 20, "the example fires at what it sees ({shots} shots)");
 }
 
+/// A document as one line of words, to look for a sentence wherever its lines break.
+fn words(doc: &str) -> String {
+    pack(doc).split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// What API.md says of scripts that hurt themselves, by small scripts that do.
+#[test]
+fn api_md_says_which_scripts_lose_their_vm() {
+    let rules = Rules::BB1;
+    let map = generate(&rules, 3);
+    let (me_start, enemy_start) = (map.starts[0], map.starts[1]);
+    let game = Game { rules, map, side: "west", me_start, enemy_start, round: 1, score: [0, 0], seed: 1 };
+    let view = |tick| View {
+        tick,
+        me: MeView { x: me_start.0, y: me_start.1, hull: 0, speed: 0, turret: 0, armour: 140, reload: 0 },
+        enemy: None,
+        shells: vec![],
+        zone: [0, 0, 40_000, 24_000],
+        ops: 0,
+        last: vec![],
+    };
+    // the outcomes of `setup` and of the first two ticks
+    let run = |src: &str| {
+        let mut s = Script::new("test", src.as_bytes(), Limits::BB1);
+        [s.setup(&game).outcome, s.tick(&view(0)).outcome, s.tick(&view(1)).outcome]
+    };
+    let copies = |n: u32| format!("const a = Array.from({{ length: {n} }}, (_, i) => i); let b; function copies() {{ for (;;) b = a.slice(); }}");
+    use Outcome::{Error, Ok, OutOfOps, Restart};
+    let api = words("API.md");
+    for (says, src, want) in [
+        ("Globals stay, with everything the tick had already written into them", "let n = 0; function tick() { for (;;) n++; }".to_string(), [Ok, OutOfOps, OutOfOps]),
+        ("A loop that copies or searches arrays again and again (`slice`, `[...a]`, `indexOf`, `JSON.stringify`) can too", copies(960) + " function tick() { copies(); }", [Ok, Restart, Restart]),
+        ("`tick` isn't called: each new VM runs into the same stop", copies(20_000) + " function setup() { copies(); } function tick() { return {}; }", [Restart, Restart, Restart]),
+        ("in `tick`, and about 100,000 in `setup`", copies(960) + " function setup() { copies(); } function tick() { return {}; }", [OutOfOps, Ok, Ok]),
+        ("and `setup` is never called, without a message", "const setup = () => { throw new Error('called'); }; function tick() { return {}; }".into(), [Ok, Ok, Ok]),
+        ("With a top-level `const` or `let` instead, `tick` fails every tick", "const tick = () => ({});".into(), [Ok, Error, Error]),
+        ("A value that can't be written so (an object that contains itself, a BigInt in an object, a Symbol) throws", "function tick() { const o = {}; o.o = o; console.log(o); return {}; }".into(), [Ok, Error, Error]),
+    ] {
+        assert!(api.contains(says), "API.md lacks {says:?}");
+        assert_eq!(run(&src), want, "{says}");
+    }
+}
+
+/// What TOOLS.md says of the ghost: with the same orders the battle is the same until the enemy was stopped.
+#[test]
+fn a_ghost_repeats_the_battle_until_the_enemy_was_stopped() {
+    let says = "the practice battle is the same up to the first tick in which the enemy was stopped by a wall or by your tank";
+    assert!(words("TOOLS.md").contains(says), "TOOLS.md lacks {says:?}");
+    let rules = Rules::BB1;
+    let src = pack("example/tank.js");
+    let me = || -> Box<dyn Controller> { Box::new(Script::new("js:example", src.as_bytes(), Limits::BB1)) };
+    let (mut whole, mut stopped) = (0, 0);
+    for seed in 1..=8u64 {
+        for bot in ["wander", "rush"] {
+            let map = generate(&rules, seed);
+            let real = Battle::new(&rules, &map, [me(), controller(bot).unwrap().0], seed, 1, [0, 0]).run();
+            let of = |rec: &Record| files(rec, Pov::Side(0)).into_iter().find(|(name, _)| *name == "ticks.csv").unwrap().1;
+            let ghost = battlebench::ghost::Ghost::from_replay(&json(&files(&real, Pov::Side(0)).into_iter().find(|(name, _)| *name == "replay.json").unwrap().1)).unwrap();
+            let again = Battle::new(&rules, &map, [me(), Box::new(ghost)], seed, 1, [0, 0]).run();
+            let stop = real.events.iter().find(|e| matches!(e.ev, Ev::Bump { tank: 1, .. })).map(|e| e.tick);
+            // a header, then two rows a tick
+            let rows = stop.map_or(usize::MAX, |t| 1 + 2 * t as usize);
+            let (a, b) = (of(&real), of(&again));
+            assert!(a.lines().take(rows).eq(b.lines().take(rows)), "{bot} on map {seed}: the ghost left the battle before {stop:?}");
+            if stop.is_some() { stopped += 1 } else { whole += 1 }
+        }
+    }
+    assert!(whole > 0 && stopped > 0, "both cases were played: {whole} without a stop, {stopped} with one");
+}
+
 #[test]
 fn summary_json_carries_the_sandbox_and_the_guest_hash() {
     let sandbox_md = std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("sandbox.md")).unwrap();
@@ -230,6 +306,11 @@ fn task_md_and_the_fixed_messages_say_the_deals_numbers() {
         ] {
             assert!(task.contains(&want), "TASK.md doesn't say {want:?} ({})", f.display());
         }
+        // the stall rule is a fixed number in the text: the same in every deal for a real match
+        if !deal.test {
+            let want = format!("stopped after {} without a sign of work", min(n("/stall_s")));
+            assert!(task.contains(&want), "TASK.md doesn't say {want:?} ({})", f.display());
+        }
         let mut vals = deal_words(&deal);
         vals.push(("error", "x".into()));
         let check = fill(&check_t, &vals);
@@ -262,7 +343,7 @@ fn tools_md_names_only_commands_the_workbench_image_has() {
     let tools = pack("TOOLS.md");
     let task = pack("TASK.md");
     let shell = tools.split("## Your shell").nth(1).unwrap().split("\n## ").next().unwrap();
-    let named: Vec<&str> = shell.split('`').skip(1).step_by(2).filter(|c| !matches!(*c, "arena" | "budget" | "tank.js")).collect();
+    let named: Vec<&str> = shell.split('`').skip(1).step_by(2).filter(|c| !matches!(*c, "arena" | "budget" | "tank.js" | "/tmp")).collect();
     assert!(named.len() >= 20 && named.contains(&"node") && named.contains(&"tsc"), "{named:?}");
     let versions = std::fs::read_to_string(root.join("workbench/VERSIONS.txt")).unwrap();
     let image = root.join("workbench/rootfs");
@@ -301,7 +382,7 @@ fn tools_md_promises_tsc_only_to_a_box_that_has_it() {
     let without = battlebench::pack::tools_md_for(&src, false);
     assert!(!without.contains("tsc") && !without.contains("TypeScript"), "{without}");
     assert_eq!(without.len() + line.len() + 1, battlebench::pack::tools_md_for(&src, true).len(), "only that line is gone");
-    assert!(without.contains("- `python3` (Python 3.14), with no extra packages\n\n## The house bots"), "{without}");
+    assert!(without.contains("- `python3` (Python 3.14), with no extra packages\n\nYour workspace and your home folder"), "{without}");
 }
 
 #[test]
@@ -403,4 +484,235 @@ fn the_bb1_deal_keeps_its_hash_so_new_matches_join_the_played_experiment() {
     // 881cc0df: the hash every bb1 match with three battles a round recorded
     assert_eq!(battlebench::season::deal_hash(&deal).as_deref(), Some("881cc0df"), "deals/bb1.json changed its hash");
     assert!(deal.get("disk_bytes").is_none(), "the disk cap is a setting (box.disk_bytes), not a deal field");
+}
+
+// ---- The pack's words against the engine: what a format is, which fields there are, and the example lines. ----
+
+/// The lines of the first fenced block after `mark`.
+fn block(doc: &str, mark: &str) -> Vec<String> {
+    let (_, rest) = doc.split_once(mark).unwrap_or_else(|| panic!("the document has no {mark:?}"));
+    rest.lines().skip_while(|l| !l.starts_with("```")).skip(1).take_while(|l| !l.starts_with("```")).map(String::from).collect()
+}
+
+/// The names in documented JavaScript: comments and strings are left out.
+fn names(js: &str) -> BTreeSet<String> {
+    let bare = js.lines().map(|l| l.split("//").next().unwrap().split('"').step_by(2).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join(" ");
+    let words = bare.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|w| w.starts_with(|c: char| c.is_ascii_alphabetic()));
+    words.map(String::from).collect()
+}
+
+/// Every key of a JSON value, at any depth.
+fn keys(v: &Value) -> BTreeSet<String> {
+    match v {
+        Value::Object(o) => o.iter().flat_map(|(k, v)| std::iter::once(k.clone()).chain(keys(v))).collect(),
+        Value::Array(a) => a.iter().flat_map(keys).collect(),
+        _ => BTreeSet::new(),
+    }
+}
+
+fn json(text: &str) -> Value {
+    serde_json::from_str(text).unwrap_or_else(|e| panic!("{e} in: {text}"))
+}
+
+fn set(words: &[&str]) -> BTreeSet<String> {
+    words.iter().map(|w| w.to_string()).collect()
+}
+
+/// The game as `setup` gets it, on a practice map.
+fn game_on(seed: u64) -> Game {
+    let rules = Rules::BB1;
+    let map = generate(&rules, seed);
+    Game { side: "west", me_start: map.starts[0], enemy_start: map.starts[1], round: 1, score: [0, 0], seed: 1, rules, map }
+}
+
+/// The tiles of a list of rectangles, read the way the document says: "as rectangles [x, y, w, h]".
+fn rect_tiles(doc: &str, rects: &Value) -> BTreeSet<(i64, i64)> {
+    let said = doc.split_once("as rectangles").expect("the document says what a rectangle is").1;
+    let said = said.split_once('[').unwrap().1.split_once(']').unwrap().0;
+    let four: Vec<&str> = said.split(',').map(str::trim).collect();
+    let mut tiles = BTreeSet::new();
+    for r in rects.as_array().unwrap() {
+        let [a, b, c, d] = std::array::from_fn(|i| r[i].as_i64().unwrap());
+        let (x_end, y_end) = match four[..] {
+            ["x", "y", "w", "h"] => (a + c, b + d),
+            ["x1", "y1", "x2", "y2"] => (c, d),
+            _ => panic!("a rectangle is [{said}]?"),
+        };
+        for tile in (a..x_end).flat_map(|x| (b..y_end).map(move |y| (x, y))) {
+            assert!(tiles.insert(tile), "two rectangles share the tile {tile:?}");
+        }
+    }
+    tiles
+}
+
+#[test]
+fn the_walls_are_where_the_pack_says_they_are() {
+    // The v0.9.0 text named a rectangle's numbers [x1, y1, x2, y2]; the engine gives [x, y, w, h]. A script that
+    // believed the text missed most walls and saw others that aren't there.
+    let sandbox_md = std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("sandbox.md")).unwrap();
+    let (api, record) = (pack("API.md"), pack("RECORD.md"));
+    for seed in 1..=40 {
+        let g = game_on(seed);
+        let (game, map) = (json(&game_json(&g)), json(&map_json_of(&g.map, "{}")));
+        for (name, doc, rows, rects) in [
+            ("API.md", &api, &game["walls"], &game["rects"]),
+            ("sandbox.md", &sandbox_md, &game["walls"], &game["rects"]),
+            ("RECORD.md", &record, &map["rows"], &map["rects"]),
+        ] {
+            let mut walls = BTreeSet::new();
+            for (y, row) in rows.as_array().unwrap().iter().enumerate() {
+                walls.extend(row.as_str().unwrap().chars().enumerate().filter(|(_, c)| *c == '#').map(|(x, _)| (x as i64, y as i64)));
+            }
+            assert!(rect_tiles(doc, rects) == walls, "practice map {seed}: the rectangles, read as {name} says, are not the walls");
+        }
+    }
+    // the example in API.md is a real map's
+    let g = json(&game_json(&game_on(8)));
+    let said = block(&api, "## `setup(game)`").join("\n");
+    assert!(said.contains(&format!("walls: [{}, ...]", g["walls"][0])), "{said}");
+    assert!(said.replace(", ", ",").contains(&format!("rects: [{},...]", g["rects"][0])), "{said}");
+}
+
+#[test]
+fn api_md_names_the_fields_a_script_gets_and_no_others() {
+    let api = pack("API.md");
+    let mut want = keys(&json(&game_json(&game_on(8))));
+    want.extend(set(&["game", "x1", "y1", "x2", "y2"])); // the block's own name, and the corners in zone_final
+    assert_eq!(names(&block(&api, "## `setup(game)`").join("\n")), want);
+
+    let view = View {
+        tick: 900,
+        me: MeView { x: 1, y: 2, hull: 3, speed: 4, turret: 5, armour: 6, reload: 7 },
+        enemy: Some(EnemyView { x: 1, y: 2, hull: 3, speed: 4, turret: 5, armour: 6 }),
+        shells: vec![ShellView { x: 1, y: 2, heading: 3, mine: true }],
+        zone: Rules::BB1.zone_at(899),
+        ops: 1,
+        last: vec![
+            Happening::Hit { damage: 1, heading: 2 },
+            Happening::ShellHit,
+            Happening::ShellBurst { x: 1, y: 2 },
+            Happening::StoppedByWall,
+            Happening::StoppedByTank,
+            Happening::Zone { damage: 1 },
+            Happening::ScriptFailed,
+        ],
+    };
+    let view = json(&view_json(&view));
+    let said = block(&api, "## `tick(view)`");
+    let mut want = keys(&view);
+    want.extend(set(&["view", "null"]));
+    assert_eq!(names(&said.join("\n")), want);
+    for h in view["last"].as_array().unwrap() {
+        let line = said.iter().find(|l| l.contains(&format!("{{type: {}", h["type"]))).unwrap_or_else(|| panic!("API.md lacks {h}"));
+        assert_eq!(names(line), keys(h), "{line}");
+    }
+}
+
+#[test]
+fn record_md_names_the_events_with_their_fields() {
+    let doc = pack("RECORD.md");
+    let section = doc.split_once("## `events.jsonl`").unwrap().1.split_once("\n## ").unwrap().0;
+    let rows: Vec<Vec<&str>> = section.lines().filter(|l| l.starts_with("| `") && !l.starts_with("| `type`")).map(|l| l.split('|').collect()).collect();
+    let evs = [
+        Ev::Fired { tank: 0, shell: 1, x: 2, y: 3, heading: 4 },
+        Ev::Hit { tank: 1, by: 0, shell: 1, x: 2, y: 3, heading: 4, damage: 5, armour: 6 },
+        Ev::Burst { tank: 0, shell: 1, x: 2, y: 3 },
+        Ev::Bump { tank: 0, by: "wall" },
+        Ev::Sight { seen: true },
+        Ev::Sight { seen: false },
+        Ev::Zone { tank: 0, damage: 1, armour: 2 },
+        Ev::Error { tank: 0, outcome: Outcome::Error, message: "m".into() },
+        Ev::Warning { tank: 0, message: "m".into() },
+        Ev::Destroyed { tank: 1 },
+        Ev::End { winner: Some(0), how: "time", armour: [2, 1], margin: 1 },
+    ];
+    let mut kinds = BTreeSet::new();
+    for ev in &evs {
+        let j = json(&event_json(7, ev, Pov::Side(0)));
+        let kind = format!("`{}`", j["type"].as_str().unwrap());
+        let row = rows.iter().find(|r| r[1].contains(&kind)).unwrap_or_else(|| panic!("RECORD.md lacks {kind}"));
+        // what stands in brackets is a remark: `by` (`wall` or `tank`)
+        let bare: String = row[2].split('(').map(|p| p.split_once(')').map_or(p, |(_, after)| after)).collect();
+        let said: BTreeSet<String> = bare.split('`').skip(1).step_by(2).map(String::from).collect();
+        let want: BTreeSet<String> = j.as_object().unwrap().keys().filter(|k| !matches!(k.as_str(), "tick" | "type")).cloned().collect();
+        assert_eq!(said, want, "{kind}");
+        kinds.insert(kind);
+    }
+    let said: BTreeSet<String> = rows.iter().flat_map(|r| r[1].split(',').map(|k| k.trim().to_string())).collect();
+    assert_eq!(said, kinds);
+}
+
+/// The battle of the documents' examples: the example script, as west, against `wander` on practice map 8,
+/// written as battle 2 of round 3 of a match.
+fn example_battle() -> Record {
+    let rules = Rules::BB1;
+    let me: Box<dyn Controller> = Box::new(Script::new("js:example", pack("example/tank.js").as_bytes(), Limits::BB1));
+    let mut rec = Battle::new(&rules, &generate(&rules, 8), [me, controller("wander").unwrap().0], 8, 3, [1, 1]).run();
+    (rec.meta.rounds, rec.meta.battle, rec.meta.battles) = (5, 2, 3);
+    rec
+}
+
+#[test]
+fn the_examples_in_the_documents_are_lines_of_a_real_battle() {
+    let doc = pack("RECORD.md");
+    let real: BTreeMap<String, String> = files(&example_battle(), Pov::Side(0)).into_iter().collect();
+    for name in real.keys() {
+        assert!(doc.contains(&format!("\n| `{name}` | ")), "RECORD.md's list of files lacks {name}");
+    }
+    for (name, mark) in [
+        ("ticks.csv", "## `ticks.csv`"),
+        ("shells.csv", "## `shells.csv`"),
+        ("orders.csv", "## `orders.csv`"),
+        ("my-log.txt", "## `my-log.txt` and `my-marks.csv`"),
+        ("my-marks.csv", "from 3.5 6.5\n```"), // the block after the log's
+    ] {
+        let said = block(&doc, mark);
+        if name != "my-log.txt" {
+            assert_eq!(Some(said[0].as_str()), real[name].lines().next(), "{name}'s columns");
+        }
+        for l in &said {
+            assert!(real[name].lines().any(|r| r == l), "{name} has no line {l:?}");
+        }
+    }
+    // DESIGN.md 4.4 shows lines of two of the files
+    let design = std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("DESIGN.md")).unwrap();
+    let said = block(&design, "`ticks.csv`; what it decided is not.");
+    assert!(said.iter().any(|l| l.contains("ticks.csv")) && said.iter().any(|l| l.contains("events.jsonl")), "{said:?}");
+    let mut name = "";
+    for l in &said {
+        match l.strip_prefix("# rounds/3/2/") {
+            Some(file) => name = file,
+            None => assert!(real[name].lines().any(|r| r == l), "DESIGN.md: {name} has no line {l:?}"),
+        }
+    }
+    // summary.json, whole: only its line breaks, the long hash and the canary's text are different in the document
+    let said: String = block(&doc, "## `summary.json`").iter().map(|l| l.trim_start()).collect();
+    let hash = guest_sha256();
+    let canary = format!("\"canary\":{}", json(&real["summary.json"])["canary"]);
+    assert_eq!(said, real["summary.json"].trim_end().replace(&hash[8..], "…").replace(&canary, "\"canary\":\"…\""));
+    // map.json, each line up to its ", ..."
+    for l in block(&doc, "## `map.json`") {
+        let part = l.trim_start().split(", ...").next().unwrap().to_string();
+        assert!(real["map.json"].contains(&part), "map.json has no {part:?}");
+    }
+    // replay.json's top level
+    let said = doc.split_once("## `replay.json`").unwrap().1.split_once("}`").unwrap().0;
+    let said: BTreeSet<String> = said.split('"').skip(1).step_by(2).filter(|w| !matches!(*w, "me" | "enemy")).map(String::from).collect();
+    let replay = json(&real["replay.json"]);
+    assert_eq!(said, replay.as_object().unwrap().keys().cloned().collect());
+    // the picture of `arena show`: its head and first rows, then the legend
+    let shown = battlebench::show::show_value(&replay, 884, 884, 1).unwrap();
+    let said = block(&pack("TOOLS.md"), "In your side's view:");
+    let cut = said.iter().position(|l| l == " ...").unwrap();
+    assert!(cut >= 5, "{said:?}");
+    for (a, b) in said[..cut].iter().zip(shown.lines()) {
+        assert_eq!(a, b.trim_end());
+    }
+    assert_eq!(said.last().map(String::as_str), shown.lines().last());
+    // and in DESIGN.md 4.6: some of its rows, in order
+    let said = block(&design, "The text picture is how a model");
+    let mut rows = shown.lines().map(str::trim_end);
+    for l in said.iter().filter(|l| !l.starts_with("$ arena show") && !l.starts_with("   (rows cut")) {
+        assert!(rows.any(|r| r == l), "DESIGN.md: `arena show` has no line {l:?} there");
+    }
 }
